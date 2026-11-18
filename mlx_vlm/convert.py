@@ -378,6 +378,9 @@ def convert(
                 calibration_data=calibration_data,
             )
 
+        if quant_method == "qat":
+            from .quant.qat import quantize_qat as quantize_model
+
         print("[INFO] Quantizing")
         config.setdefault("vision_config", {})
         target, config = quantize_model(
@@ -546,9 +549,13 @@ def configure_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--quant-method",
-        help="Weight quantization method.",
+        help=(
+            "Weight quantization method. qat keeps the 4-bit grid of a QAT "
+            "checkpoint such as *-qat-q4_0-unquantized; use it with "
+            "--q-group-size 32."
+        ),
         type=str,
-        choices=["rtn", "awq"],
+        choices=["rtn", "awq", "qat"],
         default="rtn",
     )
     parser.add_argument(
