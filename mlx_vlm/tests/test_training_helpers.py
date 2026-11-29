@@ -24,6 +24,14 @@ from mlx_vlm.trainer.common.utils import (
 
 
 class TrainingHelpersTest(unittest.TestCase):
+    def test_padding_imports_remain_compatible(self):
+        from mlx_vlm.batching import pad_arrays
+        from mlx_vlm.trainer import utils
+        from mlx_vlm.trainer.common import utils as common_utils
+
+        self.assertIs(utils.pad_arrays, pad_arrays)
+        self.assertIs(common_utils.pad_arrays, pad_arrays)
+
     def test_save_only_trainable_parameters_and_final_refresh(self):
         model = nn.Linear(2, 1)
         model.freeze(keys=["bias"])
