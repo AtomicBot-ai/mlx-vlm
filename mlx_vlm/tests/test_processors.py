@@ -5537,6 +5537,157 @@ def test_load_processor_keeps_processor_stop_ids():
     assert criteria.eos_token_ids == [5, 9]
 
 
+def _inkling_response_template(separator):
+    return {
+        "start_anchor": "<assistant>",
+        "fields": {
+            name: {
+                "open": opening,
+                "close": "</part>",
+                "content": "text",
+                "content_args": {"strip": False},
+                "repeats": True,
+                "join": separator,
+            }
+            for name, opening in (
+                ("reasoning_content", "<thought>"),
+                ("content", "<answer>"),
+            )
+        },
+    }
+
+
+@pytest.fixture
+def inkling_processor():
+    from mlx_vlm.models.inkling2 import Inkling2ImageProcessor, Inkling2Processor
+
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
+        response_template=_inkling_response_template(""),
+    )
+    return Inkling2Processor(Inkling2ImageProcessor(), tokenizer)
+
+
+@pytest.mark.parametrize("separator", ["", "\n", " / "])
+@pytest.mark.parametrize("chunk_size", [1, 7, 4096])
+@pytest.mark.parametrize("prefilled", [False, True])
+def test_inkling2_response_parsing(inkling_processor, separator, chunk_size, prefilled):
+    processor = inkling_processor
+    tokenizer = processor.tokenizer
+    template = _inkling_response_template(separator)
+    original = deepcopy(template)
+    tokenizer.response_template = template
+
+    text = (
+        "<thought>First.</part><thought>Second.</part>"
+        "<answer>Hello.</part><answer></part><answer>Again.</part>"
+    )
+    prefix = "<assistant><thought>" if prefilled else ""
+    if prefilled:
+        text = text.removeprefix("<thought>")
+    expected = {
+        "reasoning_content": separator.join(["First.", "Second."]),
+        "content": separator.join(["Hello.", "", "Again."]),
+    }
+    parsed = processor.parse_response(text, prefix=prefix)
+    assert all(parsed[key] == value for key, value in expected.items())
+    assert processor.parse_response([text, text], prefix=[prefix, prefix]) == [
+        parsed,
+        parsed,
+    ]
+
+    parser = processor.get_response_parser(prefix=prefix)
+    events = []
+    for offset in range(0, len(text), chunk_size):
+        events.extend(parser.feed(text[offset : offset + chunk_size]))
+    finalized, final_events = parser.finalize()
+    events.extend(final_events)
+    assert finalized == parsed
+    for field, expected_text in expected.items():
+        assert (
+            "".join(
+                event["text"]
+                for event in events
+                if event["type"] == "region_chunk" and event["field"] == field
+            )
+            == expected_text
+        )
+    assert tokenizer._tokenizer.response_template is template
+    assert template == original
+    assert "parse_response" not in tokenizer.__dict__
+    assert "get_response_parser" not in tokenizer.__dict__
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_inkling2_explicit_response_schema(inkling_processor, legacy):
+    processor = inkling_processor
+    tokenizer = processor.tokenizer
+    template = _inkling_response_template(" / ")
+    if not legacy:
+        for field in template["fields"].values():
+            field.pop("join")
+    template["fields"]["tool_calls"] = {
+        "open": "<tool>",
+        "close": "</tool>",
+        "content": "json",
+        "repeats": True,
+    }
+    original = deepcopy(template)
+    tokenizer.response_template = _inkling_response_template("WRONG")
+    tool = {"type": "function", "function": {"name": "count", "arguments": {"n": "7"}}}
+    text = "<answer>A</part><answer>B</part><tool>" + json.dumps(tool) + "</tool>"
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "count",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"n": {"type": "integer"}},
+                },
+            },
+        }
+    ]
+    parsed = processor.parse_response(text, template, prefix="", tools=tools)
+    assert parsed["content"] == ("A / B" if legacy else ["A", "B"])
+    assert parsed["tool_calls"][0]["function"]["arguments"] == {"n": 7}
+    parser = processor.get_response_parser(template, prefix="", tools=tools)
+    parser.feed(text)
+    assert parser.finalize()[0] == parsed
+    assert template == original
+
+
+def test_inkling2_tokenizer_round_trip(inkling_processor, tmp_path):
+    from mlx_vlm.models.inkling2 import Inkling2Processor
+
+    processor = inkling_processor
+    tokenizer = processor.tokenizer
+    original = _inkling_response_template(" / ")
+    tokenizer.response_template = deepcopy(original)
+    tokenizer.padding_side = "left"
+    assert tokenizer._tokenizer.padding_side == "left"
+    assert tokenizer("word")["input_ids"] == tokenizer.encode("word")
+    assert len(tokenizer) == len(tokenizer._tokenizer)
+
+    text = "<answer>A</part><answer>B</part>"
+    tokenizer.add_tokens([text])
+    assert (
+        processor.parse_response(tokenizer.encode(text), prefix=[])["content"]
+        == "A / B"
+    )
+    processor.save_pretrained(tmp_path)
+    saved = json.loads((tmp_path / "tokenizer_config.json").read_text())
+    assert saved["response_template"] == original
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "inkling2", "eos_token_id": 0})
+    )
+    restored = Inkling2Processor.from_pretrained(tmp_path)
+    assert restored.parse_response(text, prefix="")["content"] == "A / B"
+    assert restored.tokenizer._tokenizer.response_template == original
+    reused = Inkling2Processor(restored.image_processor, restored.tokenizer)
+    assert reused.parse_response(text, prefix="")["content"] == "A / B"
+
+
 def test_inkling2_image_padding_transparency_and_placeholder_counts():
     from transformers.processing_utils import ProcessorMixin
 

@@ -217,12 +217,14 @@ class _ResponseTemplateTokenizer:
     def __init__(self, template):
         self.response_template = copy.deepcopy(template)
 
-    def parse_response(self, response, schema=None, *, prefix=None):
-        return parse_response(response, schema or self.response_template, prefix=prefix)
+    def parse_response(self, response, schema=None, *, prefix=None, tools=None):
+        return parse_response(
+            response, schema or self.response_template, prefix=prefix, tools=tools
+        )
 
-    def get_response_parser(self, response_template=None, *, prefix=None):
+    def get_response_parser(self, response_template=None, *, prefix=None, tools=None):
         return ResponseParser(
-            response_template or self.response_template, prefix=prefix
+            response_template or self.response_template, prefix=prefix, tools=tools
         )
 
 
@@ -261,6 +263,25 @@ _INKLING_RESPONSE_TEMPLATE = {
         },
     },
 }
+
+
+def _inkling_processor(template=_INKLING_RESPONSE_TEMPLATE, **attributes):
+    from mlx_vlm.models.inkling2.processing_inkling2 import (
+        Inkling2Processor,
+        _Inkling2Tokenizer,
+    )
+
+    processor = Inkling2Processor.__new__(Inkling2Processor)
+    processor.tokenizer = _Inkling2Tokenizer(_ResponseTemplateTokenizer(template))
+    for name, value in attributes.items():
+        setattr(processor, name, value)
+    return processor
+
+
+def _template_processor(template):
+    if template is _INKLING_RESPONSE_TEMPLATE:
+        return _inkling_processor(template)
+    return NS(tokenizer=_ResponseTemplateTokenizer(template))
 
 
 def _harmony_processor():
@@ -3803,7 +3824,7 @@ def test_response_template_tool_text(
     chunks = [output[i : i + 9] for i in range(0, len(output), 9)]
     tokens = [*map(_token, chunks), _token(finish_reason="stop")]
     with _endpoint(
-        processor=NS(tokenizer=_ResponseTemplateTokenizer(template)),
+        processor=_template_processor(template),
         result=_result(output),
         chunks=[
             _result(token.text, finish_reason=token.finish_reason) for token in tokens
@@ -3833,10 +3854,7 @@ def _stream_inkling(client, api, chunks, finish_reason, continuous=True):
     ]
     with _endpoint(
         config=config,
-        processor=NS(
-            config=config,
-            tokenizer=_ResponseTemplateTokenizer(_INKLING_RESPONSE_TEMPLATE),
-        ),
+        processor=_inkling_processor(config=config),
         parser=load_tool_module("inkling"),
         chunks=chunks,
         generator=_streaming(chunks) if continuous else None,
@@ -7725,7 +7743,7 @@ def test_response_template_undecodable_tool_call(
     if api == "messages":
         payload.update(thinking=dict(type="enabled", budget_tokens=4), max_tokens=8)
     with _endpoint(
-        processor=NS(tokenizer=_ResponseTemplateTokenizer(case.template)),
+        processor=_template_processor(case.template),
         result=_result(output, finish_reason=finish["chat"]),
         chunks=[
             _result(token.text, finish_reason=token.finish_reason) for token in tokens
@@ -7811,7 +7829,7 @@ def test_response_template_tool_call_without_arguments(client, stream, alone):
     start = _INKLING_CALL.index("<|message_model|>get_weather") if alone else 0
     output = _INKLING_CALL[start:].replace(',"args":{"city":"Warsaw"}', "")
     with _endpoint(
-        processor=NS(tokenizer=_ResponseTemplateTokenizer(_INKLING_RESPONSE_TEMPLATE)),
+        processor=_inkling_processor(),
         result=_result(output),
         generator=_streaming([_token(output), _token(finish_reason="stop")]),
         parser=load_tool_module("inkling"),
@@ -7831,7 +7849,7 @@ def test_response_template_tool_call_without_tools(client, stream):
     # or not the response is streamed.
     call = _INKLING_CALL[_INKLING_CALL.index("<|message_model|>get_weather") :]
     with _endpoint(
-        processor=NS(tokenizer=_ResponseTemplateTokenizer(_INKLING_RESPONSE_TEMPLATE)),
+        processor=_inkling_processor(),
         result=_result(call),
         generator=_streaming([_token(call), _token(finish_reason="stop")]),
     ):
@@ -7858,7 +7876,7 @@ def test_response_template_keeps_valid_calls_beside_errors(
     if api == "messages":
         payload.update(thinking=dict(type="enabled", budget_tokens=4), max_tokens=8)
     with _endpoint(
-        processor=NS(tokenizer=_ResponseTemplateTokenizer(case.template)),
+        processor=_template_processor(case.template),
         result=_result(output, finish_reason=finish_reason),
         chunks=[_result(t.text, finish_reason=t.finish_reason) for t in tokens],
         generator=_streaming(tokens) if batched else None,
@@ -7953,6 +7971,46 @@ def test_tool_parse_failure_without_response_template(client, api, stream, batch
         response = _post(client, api, stream=stream, tools=[_tool(api=api)])
     _assert_tool_parse_error(response, api, stream)
     assert "{broken}" not in response.text and "<tool_call>" not in response.text
+
+
+@pytest.mark.parametrize("separator", ["", "\n", " / "])
+@pytest.mark.parametrize("chunk_size", [1, 7, 4096])
+@pytest.mark.parametrize("prefilled", [False, True])
+def test_inkling_processor_legacy_join(separator, chunk_size, prefilled):
+    template = {
+        "start_anchor": "<assistant>",
+        "fields": {
+            name: {
+                "open": opening,
+                "close": "</part>",
+                "content": "text",
+                "content_args": {"strip": False},
+                "repeats": True,
+                "join": separator,
+            }
+            for name, opening in (
+                ("reasoning_content", "<thought>"),
+                ("content", "<answer>"),
+            )
+        },
+    }
+    processor = _inkling_processor(template)
+    text = (
+        "<thought>First.</part><thought>Second.</part>"
+        "<answer>Hello.</part><answer></part><answer>Again.</part>"
+    )
+    prompt = "<assistant><thought>" if prefilled else ""
+    if prefilled:
+        text = text.removeprefix("<thought>")
+    expected = (
+        separator.join(["First.", "Second."]),
+        separator.join(["Hello.", "", "Again."]),
+    )
+    state = server.make_response_stream_state(processor, prompt=prompt)
+    chunks = [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)]
+    assert _thoughts(_feed_thinking(state, chunks, last=True)) == expected
+    assert server._split_thinking(text, processor=processor, prompt=prompt) == expected
+    assert processor.tokenizer._tokenizer.response_template == template
 
 
 def test_response_template_thinking_stream():
