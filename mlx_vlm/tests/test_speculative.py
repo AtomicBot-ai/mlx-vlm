@@ -3447,6 +3447,90 @@ def test_load_registered_native_drafter(
     equal(actual, dict(tree_flatten(standalone.parameters())))
 
 
+@parametrize("prefix", ["mtp.", "language_model.mtp.", "model.mtp."])
+def test_load_bundled_qwen4_exp_mtp_per_layer_quantization(tmp_path, prefix):
+    text = deepcopy(model_case("qwen4_exp")["config"]["text_config"])
+    text.update(
+        hidden_size=128,
+        shared_expert_intermediate_size=64,
+        moe_intermediate_size=64,
+        head_dim=32,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        indexer_head_dim=32,
+    )
+    arch = module("speculative.drafters.qwen4_exp_mtp")
+    reference = arch.Model(arch.ModelConfig.from_dict({"text_config": text}))
+    reference.set_dtype(mx.bfloat16)
+
+    base_quant = dict(group_size=64, bits=8, mode="affine")
+    q_proj_quant = dict(group_size=128, bits=8, mode="affine")
+    fc_quant = dict(group_size=64, bits=4, mode="affine")
+
+    def predicate(path, layer):
+        if (
+            path.endswith("layers.0.mlp.gate")
+            or not hasattr(layer, "to_quantized")
+            or layer.weight.shape[-1] % base_quant["group_size"] != 0
+        ):
+            return False
+        if path == "layers.0.self_attn.q_proj":
+            return q_proj_quant
+        if path == "fc_embedding":
+            return fc_quant
+        return True
+
+    nn.quantize(reference, **base_quant, class_predicate=predicate)
+
+    config = dict(
+        model_type="qwen4_exp",
+        text_config=text,
+        quantization={
+            **base_quant,
+            # Unrelated target-model override must not interfere with MTP remap.
+            "language_model.model.layers.0.self_attn.q_proj": base_quant,
+            f"{prefix}layers.0.self_attn.q_proj": q_proj_quant,
+            f"{prefix}fc_embedding": fc_quant,
+            f"{prefix}layers.0.mlp.gate": False,
+        },
+    )
+    weights = {
+        prefix + key: value for key, value in tree_flatten(reference.parameters())
+    }
+    weights["model.unused.weight"] = mx.ones((2, 2))
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), weights, metadata={"format": "mlx"}
+    )
+
+    draft, kind = load_drafter(str(tmp_path))
+    assert kind == "mtp" and draft.config.model_type == "qwen4_exp_mtp"
+    assert draft.layers[0].self_attn.q_proj.group_size == 128
+    assert draft.layers[0].self_attn.k_proj.group_size == 64
+    assert draft.fc_embedding.bits == 4
+    assert draft.fc_hidden.bits == 8
+    assert not isinstance(draft.layers[0].mlp.gate, nn.QuantizedLinear)
+    equal(
+        dict(tree_flatten(draft.parameters())),
+        dict(tree_flatten(reference.parameters())),
+    )
+
+    output = split_mtp(str(tmp_path), str(tmp_path / "draft"))
+    standalone, standalone_kind = load_drafter(str(output))
+    assert standalone_kind == kind
+    assert standalone.layers[0].self_attn.q_proj.group_size == 128
+    assert standalone.fc_embedding.bits == 4
+    assert not isinstance(standalone.layers[0].mlp.gate, nn.QuantizedLinear)
+    equal(
+        dict(tree_flatten(draft.parameters())),
+        dict(tree_flatten(standalone.parameters())),
+    )
+
+
 def nemotron_target_and_drafter():
     config = model_case("nemotron_super_vl")["config"]
     target = module("models.nemotron_h_nano_omni")
