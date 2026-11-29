@@ -3696,14 +3696,17 @@ def _make_distributed_test_model(family, dtype, quant_mode="none"):
     return model
 
 
-def _distributed_model_outputs(model, stage, barrier=None):
+def _distributed_model_outputs(model, stage, barrier=None, *, warmup=False):
+    assert not warmup or barrier is None, "Sharded checks require the full workload"
     outputs = {}
     config = getattr(model, "args", None) or model.config
+    chunks = ([1, 7, 9, 3, 11, 15, 2, 6, 8, 10, 12, 14], [13], [17], [19], [2, 4, 6])
+    if warmup:
+        # Prefill, one-token decode, and chunked decode cover the input shapes.
+        chunks = chunks[:2] + chunks[-1:]
     for batch in (1, 4):
         cache = make_prompt_cache(model)
-        for step, tokens in enumerate(
-            ([1, 7, 9, 3, 11, 15, 2, 6, 8, 10, 12, 14], [13], [17], [19], [2, 4, 6])
-        ):
+        for step, tokens in enumerate(chunks):
             stage(f"batch={batch} step={step}")
             ids = mx.array(
                 [
@@ -3722,7 +3725,7 @@ def _distributed_model_outputs(model, stage, barrier=None):
     if getattr(config, "model_type", None) == "ernie5_5_moe":
         from mlx_vlm.tests.test_speculative import distributed_echo_outputs
 
-        outputs.update(distributed_echo_outputs(model, stage, barrier))
+        outputs.update(distributed_echo_outputs(model, stage, barrier, warmup=warmup))
     # Copy only after every rank has finished all GPU work. Interleaving CPU
     # transfers with another rank's next GPU collective can deadlock Metal.
     # FP32 preserves the BF16 values that NumPy cannot represent directly.
@@ -3776,11 +3779,11 @@ def _distributed_model_worker(family, dtype_name, quant_mode="none"):
                     sharded.shard(group)
             stage("evaluating sharded weights")
             mx.eval(sharded.parameters())
-            # Metal kernels are initialized per process. Warm each rank with
-            # the reference while its peers are idle, before any rank can
-            # enqueue a collective that waits on a still-compiling peer.
-            stage("reference outputs")
-            expected = _distributed_model_outputs(reference, stage)
+            # Only rank 0 supplies the reference. Other ranks still warm their
+            # process-local Metal kernels while peers are idle, but need not
+            # repeat the full reference and generation checks.
+            stage("reference outputs" if rank == 0 else "warming kernels")
+            expected = _distributed_model_outputs(reference, stage, warmup=rank != 0)
             if rank == 0:
                 np.savez(barrier_dir / "reference.npz", **expected)
             del expected
@@ -3942,21 +3945,37 @@ def test_distributed_output_validation_preserves_tolerances():
         _check_distributed_model_outputs(expected, ranks, 0)
 
 
-def test_distributed_outputs_finish_gpu_steps_before_cpu_transfers():
+@pytest.mark.parametrize("warmup", [False, True])
+def test_distributed_outputs_finish_gpu_steps_before_cpu_transfers(warmup):
     barriers = []
+    stages = []
     model = MagicMock(args=NS(vocab_size=32))
     model.make_cache.return_value = []
     model.side_effect = lambda ids, cache: NS(logits=ids.astype(mx.bfloat16))
     to_numpy = np.array
 
     def copy_output(value):
-        assert len(barriers) == 10, "CPU transfer overlaps a peer's next GPU step"
+        assert len(stages) == (6 if warmup else 10), "CPU transfer overlaps GPU work"
+        if not warmup:
+            assert len(barriers) == 10, "CPU transfer overlaps a peer's next GPU step"
         return to_numpy(value)
 
     with patch.object(np, "array", side_effect=copy_output):
-        outputs = _distributed_model_outputs(model, lambda _: None, barriers.append)
-    assert list(outputs) == barriers
-    assert outputs["batch=4-step=4"].shape == (4, 3)
+        outputs = _distributed_model_outputs(
+            model, stages.append, None if warmup else barriers.append, warmup=warmup
+        )
+    if not warmup:
+        assert list(outputs) == barriers
+    assert [value.shape for value in outputs.values()] == [
+        (batch, length)
+        for batch in (1, 4)
+        for length in ((12, 1, 3) if warmup else (12, 1, 1, 1, 3))
+    ]
+
+
+def test_distributed_warmup_rejects_sharded_checks():
+    with pytest.raises(AssertionError, match="full workload"):
+        _distributed_model_outputs(None, None, barrier=lambda _: None, warmup=True)
 
 
 def test_distributed_worker_missing_output_preserves_diagnostics():

@@ -5245,8 +5245,9 @@ def test_ernie_echo_projects_only_the_next_proposal(length, batch, dtype):
     assert all(cache.offset == length for cache in draft._cache)
 
 
-def distributed_echo_outputs(target, stage, barrier=None):
+def distributed_echo_outputs(target, stage, barrier=None, *, warmup=False):
     """Real ECHO draft/verify/rollback collectives for the shared TP harness."""
+    assert not warmup or target.sharding_group is None
     from mlx_vlm.generate.ar import _make_cache, generate_step
     from mlx_vlm.models.ernie5_5_moe import Model as TargetModel
     from mlx_vlm.speculative.drafters.ernie5_5_mtp import Model, ModelConfig
@@ -5279,7 +5280,9 @@ def distributed_echo_outputs(target, stage, barrier=None):
     sampler = lambda logits: mx.argmax(logits, axis=-1)
     for batch in (1, 2):
         prompt = mx.broadcast_to(mx.arange(8)[None], (batch, 8))
-        for accepted in (0, 1, 2):
+        # Warm one partial acceptance; the reference and every sharded rank
+        # still check all acceptance lengths and repeated generation below.
+        for accepted in ((1,) if warmup else (0, 1, 2)):
             prefix = f"echo-batch={batch}-accepted={accepted}"
             caches = _make_cache(target, [2, 0]) if batch == 2 else target.make_cache()
             prefill = target(prompt, cache=caches, return_hidden=True)
@@ -5322,7 +5325,8 @@ def distributed_echo_outputs(target, stage, barrier=None):
     wrapper.language_model = target
     wrapper.eval()
     previous = {}
-    for repeat, temperature in enumerate((0.0, 0.7, 0.0, 0.7)):
+    temperatures = (0.0, 0.7) if warmup else (0.0, 0.7, 0.0, 0.7)
+    for repeat, temperature in enumerate(temperatures):
         mx.random.seed(17)
         tokens = []
         for step, (token, _) in enumerate(
@@ -5331,7 +5335,7 @@ def distributed_echo_outputs(target, stage, barrier=None):
                 wrapper,
                 None,
                 None,
-                max_tokens=9,
+                max_tokens=3 if warmup else 9,
                 temperature=temperature,
                 draft_model=draft,
                 draft_kind="mtp",
@@ -5359,7 +5363,7 @@ def distributed_echo_outputs(target, stage, barrier=None):
             {},
             prompt_tokens=prompt,
             first_bonus=sampler(prefill.logits[:, -1]),
-            max_tokens=8,
+            max_tokens=3 if warmup else 8,
             sampler=sampler,
             draft_block_size=3,
             greedy_sampling=True,

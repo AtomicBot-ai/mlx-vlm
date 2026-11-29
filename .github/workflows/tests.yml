@@ -212,24 +212,60 @@ jobs:
         run: |
           read -r -a tests <<< "$TEST_FILES"
           python -m pytest -q -n 3 --dist=worksteal --durations=30 \
-            -k 'not test_distributed_model' \
-            --junitxml=../test-results/${{ matrix.group }}.xml "${tests[@]}"
+            -k 'not test_distributed_model' "${tests[@]}"
 
-      # Each distributed case launches multiple GPU processes. Keep these out
-      # of the xdist pool to avoid oversubscribing the runner's single GPU.
-      # Stop on the first failure, including a worker timeout, rather than
-      # repeatedly launching ranks on an unhealthy runner.
-      - name: Run distributed model tests
-        if: matrix.group == 'models'
-        working-directory: mlx_vlm
-        run: |
-          python -m pytest -v -s tests/test_models.py -k test_distributed_model \
-            --maxfail=1 --durations=16 --junitxml=../test-results/models-distributed.xml
+  distributed:
+    name: Distributed models (${{ matrix.dtype }}, ${{ matrix.family }})
+    runs-on: macos-15
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        dtype: [float32, bfloat16]
+        # Ernie's quantized and echo-decoder cases take most of the time.
+        family: [ernie, not ernie]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-      - name: Upload test timings
-        if: always()
-        uses: actions/upload-artifact@v4
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v6
         with:
-          name: test-timings-${{ matrix.group }}
-          path: test-results/${{ matrix.group }}*.xml
-          retention-days: 14
+          version: '0.12.24'
+          python-version: '3.10.22'
+          activate-environment: true
+          enable-cache: true
+          cache-dependency-glob: |
+            requirements.txt
+            pyproject.toml
+
+      - name: Install package and dependencies
+        run: uv pip install -e ".[test]"
+
+      - name: Locate Metal compiler cache
+        id: metal
+        run: |
+          echo "path=$(getconf DARWIN_USER_CACHE_DIR)" >> "$GITHUB_OUTPUT"
+          echo "version=$(sw_vers -buildVersion)-$(python -c 'import importlib.metadata; print(importlib.metadata.version("mlx"))')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Metal compilation
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.metal.outputs.path }}/com.apple.metal
+            ${{ steps.metal.outputs.path }}/com.apple.metalfe
+          key: metal-${{ runner.arch }}-${{ steps.metal.outputs.version }}-distributed-${{ matrix.dtype }}-${{ matrix.family }}-${{ hashFiles('mlx_vlm/**/*.py', 'mlx_vlm/**/*.json', '.github/workflows/tests.yml') }}
+          restore-keys: |
+            metal-${{ runner.arch }}-${{ steps.metal.outputs.version }}-distributed-${{ matrix.dtype }}-${{ matrix.family }}-
+            metal-${{ runner.arch }}-${{ steps.metal.outputs.version }}-models-
+            metal-${{ runner.arch }}-${{ steps.metal.outputs.version }}-
+
+      # Each case launches multiple GPU ranks. Parallelize across runners,
+      # keeping cases sequential on each GPU and stopping at its first failure.
+      - name: Run distributed model tests
+        working-directory: mlx_vlm
+        env:
+          TEST_SELECTION: test_distributed_model and ${{ matrix.dtype }} and (${{ matrix.family }})
+        run: |
+          python -m pytest -v -s tests/test_models.py -k "$TEST_SELECTION" \
+            --maxfail=1 --durations=16
