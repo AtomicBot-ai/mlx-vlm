@@ -8,6 +8,20 @@ from ..mtp_split import MTPSplitter
 from .qwen4_exp_mtp import Qwen4ExpMTPDraftModel
 
 
+_QWEN4_EXP_MTP_PREFIXES = ("language_model.mtp.", "model.mtp.", "mtp.")
+
+
+def _remap_mtp_quantization(quantization: dict) -> dict:
+    """Remap prefixed MTP per-layer quantization entries to drafter-relative keys."""
+    remapped = {}
+    for key, value in quantization.items():
+        for prefix in _QWEN4_EXP_MTP_PREFIXES:
+            if key.startswith(prefix):
+                remapped[key[len(prefix) :]] = value
+                break
+    return {**quantization, **remapped}
+
+
 class Qwen4ExpMTPSplitter(MTPSplitter):
     output_model_type = "qwen4_exp_mtp"
     draft_model_cls = Qwen4ExpMTPDraftModel
@@ -17,7 +31,7 @@ class Qwen4ExpMTPSplitter(MTPSplitter):
 
     def select_keys(self, key: str, text_config: dict) -> bool:
         del text_config
-        return key.startswith(("mtp.", "language_model.mtp.", "model.mtp."))
+        return key.startswith(_QWEN4_EXP_MTP_PREFIXES)
 
     def should_quantize_key(self, key: str) -> bool:
         return super().should_quantize_key(key) and not key.endswith(
@@ -36,6 +50,8 @@ class Qwen4ExpMTPSplitter(MTPSplitter):
         quantization = source_config.get("quantization")
         if quantization is None:
             quantization = make_quantization_config(source_config)
+        if quantization is not None:
+            quantization = _remap_mtp_quantization(quantization)
         return quantization
 
 
