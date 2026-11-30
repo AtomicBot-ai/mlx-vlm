@@ -94,8 +94,14 @@ class TextConfig(BaseModelConfig):
                 for i in range(self.num_hidden_layers)
             ]
         else:
+            # The released checkpoint names the QSA layers `full_attention`;
+            # configs saved by transformers name them `indexed_attention`.
             self.layer_types = [
-                "qwen_sparse_attention" if kind == "full_attention" else kind
+                (
+                    "qwen_sparse_attention"
+                    if kind in {"full_attention", "indexed_attention"}
+                    else kind
+                )
                 for kind in self.layer_types
             ]
 
