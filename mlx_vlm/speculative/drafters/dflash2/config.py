@@ -125,7 +125,6 @@ class DFlash2Config(DFlashConfig):
             "block_size",
             "mask_token_id",
             "target_layer_ids",
-            "num_target_layers",
             "runtime_block_size",
             "draft_window_size",
             "final_logit_softcapping",
@@ -138,6 +137,16 @@ class DFlash2Config(DFlashConfig):
         ):
             if key in dflash:
                 flat[key] = dflash[key]
+
+        if dflash.get("num_target_layers") is not None:
+            flat["num_target_layers"] = dflash["num_target_layers"]
+
+        if dflash.get("use_swa"):
+            if not flat.get("layer_types"):
+                num_layers = flat.get("num_hidden_layers", cls.num_hidden_layers)
+                flat["layer_types"] = ["sliding_attention"] * num_layers
+            if flat.get("sliding_window") is None:
+                flat["sliding_window"] = dflash.get("swa_window_size")
 
         rope_parameters = flat.pop("rope_parameters", None)
         if isinstance(rope_parameters, Mapping):

@@ -22,7 +22,7 @@ from mlx_vlm.generate.ar import BatchGenerator, _make_cache, generate_step
 from mlx_vlm.models import fast_ops
 from mlx_vlm.models import quantized_verifier as quantized
 from mlx_vlm.models.base import InputEmbeddingsFeatures, LanguageModelOutput
-from mlx_vlm.models.cache import ArraysCache, BatchKVCache, KVCache
+from mlx_vlm.models.cache import ArraysCache, BatchKVCache, KVCache, RotatingKVCache
 from mlx_vlm.models.linear import native_batch_linear
 from mlx_vlm.models.switch_layers import QuantizedSwitchLinear, SwitchGLU
 from mlx_vlm.quantization.nvfp4 import ScaledQuantizedLinear
@@ -5074,6 +5074,49 @@ def test_dflash2_target_depth(depth):
     target.model.layers = [None] * 37
     with pytest.raises(ValueError, match="layer"):
         validate_dflash_target(cfg, target, "DFlash2")
+
+
+def test_dflash2_null_nested_depth_preserves_target_check():
+    raw = dflash_config("dflash2")
+    raw["num_target_layers"] = 3
+    raw["dflash_config"]["num_target_layers"] = None
+    arch = module("speculative.drafters.dflash2")
+    drafter = arch.Model(arch.ModelConfig.from_dict(raw))
+    with pytest.raises(ValueError, match="layer-count mismatch: draft=3, target=2"):
+        drafter.bind(dflash_target("dflash2"))
+
+
+@parametrize(
+    "use_swa,top_level,expected_windows",
+    [
+        (True, {}, [2048, 2048]),
+        (False, {}, [None, None]),
+        (
+            True,
+            {
+                "layer_types": ["sliding_attention", "full_attention"],
+                "sliding_window": 8,
+            },
+            [8, None],
+        ),
+    ],
+)
+def test_dflash2_converted_attention_caches(use_swa, top_level, expected_windows):
+    raw = dflash_config("dflash2")
+    del raw["layer_types"]
+    raw.update(num_hidden_layers=2, **top_level)
+    raw["dflash_config"].update(use_swa=use_swa, swa_window_size=2048)
+    arch = module("speculative.drafters.dflash2")
+    drafter = arch.Model(arch.ModelConfig.from_dict(raw))
+    for layer, cache, window in zip(
+        drafter.layers, drafter.make_cache(), expected_windows, strict=True
+    ):
+        assert layer.self_attn.sliding_window == window
+        if window is None:
+            assert isinstance(cache, KVCache)
+        else:
+            assert isinstance(cache, RotatingKVCache)
+            assert cache.max_size == window - 1
 
 
 def test_dspark_keeps_checkpoint_output_head():
