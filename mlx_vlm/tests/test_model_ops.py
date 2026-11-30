@@ -1642,6 +1642,12 @@ def test_yarn_rope_runs_on_a_thread_it_was_not_built_on():
     _build_on_worker(lambda: YarnRoPE(dims=8, traditional=False, base=10000.0))
 
 
+def test_deepseekocr_yarn_rope_runs_on_a_thread_it_was_not_built_on():
+    from mlx_vlm.models.deepseekocr.language import DeepseekV2YarnRotaryEmbedding
+
+    _build_on_worker(lambda: DeepseekV2YarnRotaryEmbedding(dim=8, scaling_factor=4.0))
+
+
 # Weight quantization
 
 # FP8 weights

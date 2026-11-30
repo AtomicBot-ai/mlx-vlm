@@ -73,7 +73,7 @@ from mlx_vlm.server.responses_state import (
     strip_protocol_markers,
 )
 from mlx_vlm.server.runtime_config import RuntimeConfig
-from mlx_vlm.tests.test_processors import MINICPM_MULTICALL
+from mlx_vlm.tests.test_processors import MINICPM_MULTICALL, fast_tokenizer
 from mlx_vlm.tokenizer_utils import SPMStreamingDetokenizer, _ServerTokenStreamer
 from mlx_vlm.tools import load_tool_module, process_tool_calls
 
@@ -6648,6 +6648,40 @@ class TestResponseGenerator:
             gen.generate("prompt", args=Args(max_tokens=4))
         assert gen.requests.empty()
         image_hash.assert_not_called()
+
+    @pytest.mark.parametrize("apc_mode", [None, "exact"], ids=["apc-off", "apc-on"])
+    def test_unlimited_ocr_inputs_survive_request_thread(self, apc_mode):
+        from mlx_vlm.models.unlimited_ocr import UnlimitedOCRProcessor
+
+        processor = UnlimitedOCRProcessor(
+            tokenizer=fast_tokenizer(
+                ("[UNK]", "[PAD]", "<image>", "hello"), split=False
+            )
+        )
+        gen = _generator(
+            model=NS(config=NS(model_type="unlimited-ocr")),
+            processor=processor,
+            apc_mode=apc_mode,
+        )
+        gen._ready.set()
+        queued = _capture_requests(gen)
+        with ThreadPoolExecutor(max_workers=1) as caller:
+            _, tokens = caller.submit(
+                gen.generate,
+                "<image>hello",
+                images=[Image.new("RGB", (32, 32), "white")],
+                args=Args(max_tokens=1),
+            ).result()
+        tokens.close()
+
+        inputs = queued[0].raw_inputs
+        mx.eval(inputs)
+        patches, pages = inputs["pixel_values"]
+        assert patches[0, 0, 0, 0].item() == 0
+        assert pages[0, 0, 0, 0].item() == 1
+        assert mx.array_equal(
+            inputs["images_seq_mask"], inputs["input_ids"] == processor.image_token_id
+        ).item()
 
     def test_tokenizer_and_budget_criteria_share_lock(self):
         gen = _ready_generator(_tokenizer_lock=Lock())
