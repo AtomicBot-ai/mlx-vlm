@@ -3053,7 +3053,7 @@ def test_custom_drafter_with_mtp_backbone(tmp_path):
         str(tmp_path / "model.safetensors"), expected, metadata={"format": "mlx"}
     )
 
-    draft, kind = load_drafter(str(tmp_path))
+    draft, kind = load_drafter(str(tmp_path), trust_remote_code=True)
     assert isinstance(draft, arch.Model)
     assert kind == resolve_drafter_kind(tmp_path) == "dflash"
     assert get_mtp_splitter(source_config=config) is None

@@ -4869,7 +4869,7 @@ def _write_checkpoint(path, config_extra=None):
 def test_load_model_uses_checkpoint_model_file(tmp_path):
     _write_checkpoint(tmp_path)
 
-    model = load_model(tmp_path)
+    model = load_model(tmp_path, trust_remote_code=True)
 
     # the class must come from the checkpoint's model.py, not the registry
     # (the registry would have raised: model_type does not exist there)
@@ -4919,7 +4919,9 @@ def test_sharded_load_resolves_checkpoint_model_file(
     monkeypatch.setattr(mx.distributed, "all_sum", lambda value, **k: value)
     with patch.object(mx.distributed, "init", return_value=group) as initialize:
         options = {} if mode == "auto" else {mode + "_group": group}
-        model, actual_processor = utils.sharded_load(str(tmp_path), **options)
+        model, actual_processor = utils.sharded_load(
+            str(tmp_path), trust_remote_code=True, **options
+        )
     assert model.loaded_via_model_file
     assert actual_processor is processor
     assert initialize.call_count == (mode == "auto")
@@ -4952,7 +4954,7 @@ def test_load_keeps_loader_options_out_of_processor_kwargs(tmp_path, lazy):
         model, _ = utils.load(
             str(tmp_path),
             sharding_group=group,
-            trust_remote_code=False,
+            trust_remote_code=True,
             lazy=lazy,
             progress_callback=events.append,
         )
@@ -4960,7 +4962,7 @@ def test_load_keeps_loader_options_out_of_processor_kwargs(tmp_path, lazy):
     for call in (processor.call_args, image_processor.call_args):
         assert "sharding_group" not in call.kwargs
         assert "progress_callback" not in call.kwargs
-        assert call.kwargs["trust_remote_code"] is False
+        assert call.kwargs["trust_remote_code"] is True
 
     assert events[0]["stage"] == "resolving_model"
     assert events[-1]["stage"] == "loaded" and events[-1]["lazy"] is lazy
@@ -4978,6 +4980,79 @@ def test_load_keeps_loader_options_out_of_processor_kwargs(tmp_path, lazy):
         with pytest.raises(ValueError, match="bad weights"):
             utils.load(str(tmp_path), progress_callback=events.append)
     assert events[-1]["stage"] == "failed"
+
+
+SENTINEL_MODEL_PY = textwrap.dedent("""
+    from pathlib import Path
+
+    Path(__file__).with_name("imported.sentinel").write_text("imported")
+
+
+    class ModelConfig:
+        pass
+
+
+    class Model:
+        source = "checkpoint"
+    """)
+
+
+class TestModelFileTrustGate:
+    """A config.json ``model_file`` runs checkpoint code, so it needs consent."""
+
+    @staticmethod
+    def _checkpoint(path):
+        config = {
+            "model_type": "does-not-exist-in-registry",
+            "model_file": "custom_model.py",
+        }
+        (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        (path / "custom_model.py").write_text(SENTINEL_MODEL_PY, encoding="utf-8")
+        return path / "imported.sentinel"
+
+    def test_refuses_by_default_without_importing(self, tmp_path):
+        # Catches: the check placed after exec_module, or missing.
+        sentinel = self._checkpoint(tmp_path)
+
+        with pytest.raises(ValueError, match="trust_remote_code=True"):
+            get_model_and_args(load_config(tmp_path), model_path=tmp_path)
+
+        assert not sentinel.exists()
+
+    def test_imports_checkpoint_module_when_trusted(self, tmp_path):
+        # Catches: the check refusing even when trust_remote_code=True.
+        sentinel = self._checkpoint(tmp_path)
+
+        module, model_type = get_model_and_args(
+            load_config(tmp_path), model_path=tmp_path, trust_remote_code=True
+        )
+
+        assert (module.Model.source, model_type) == ("checkpoint", "custom")
+        assert sentinel.read_text() == "imported"
+
+    def test_sharded_load_refuses_before_importing(self, tmp_path):
+        # Catches: sharded_load's trust_remote_code default flipped to True.
+        sentinel = self._checkpoint(tmp_path)
+
+        with pytest.raises(ValueError, match="trust_remote_code=True"):
+            sharded_load(str(tmp_path))
+
+        assert not sentinel.exists()
+
+    def test_load_refuses_by_default_without_importing(self, tmp_path):
+        # Catches: load_model's trust_remote_code default flipped to True, or
+        # load passing trust_remote_code=True down on its own.
+        sentinel = self._checkpoint(tmp_path)
+        mx.save_safetensors(
+            str(tmp_path / "model.safetensors"),
+            {"proj.weight": mx.zeros((4, 4))},
+            metadata={"format": "mlx"},
+        )
+
+        with pytest.raises(ValueError, match="trust_remote_code=True"):
+            load(str(tmp_path))
+
+        assert not sentinel.exists()
 
 
 def test_layer_loading_progress_follows_evaluation(monkeypatch):
@@ -5024,7 +5099,7 @@ def test_loading_cancellation_skips_remaining_files_and_layers(tmp_path, stage):
         patch.object(utils, "load_image_processor", return_value=None),
     ):
         with pytest.raises(ModelLoadCancelled):
-            utils.load(str(tmp_path), progress_callback=cancel)
+            utils.load(str(tmp_path), progress_callback=cancel, trust_remote_code=True)
     assert read.call_count == (stage == "loaded")
     assert events[-1]["stage"] == "cancelled"
 

@@ -83,7 +83,12 @@ def load_local_drafter(target, path, kind, block_size):
         return None, None
     from ..speculative.drafters import load_drafter, validate_drafter_compatibility
 
-    draft, resolved_kind = load_drafter(path, kind=kind)
+    trust_remote_code = (
+        os.environ.get("MLX_TRUST_REMOTE_CODE", "false").lower() == "true"
+    )
+    draft, resolved_kind = load_drafter(
+        path, kind=kind, trust_remote_code=trust_remote_code
+    )
     try:
         validate_drafter_compatibility(target, draft, resolved_kind)
     except ValueError as exc:
