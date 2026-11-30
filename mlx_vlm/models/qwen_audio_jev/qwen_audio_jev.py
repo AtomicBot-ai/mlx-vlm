@@ -8,7 +8,7 @@ from ..qwen3_5.language import Qwen3_5Model
 from ..qwen3_5.qwen3_5 import NORM_WEIGHT_SUFFIXES, should_shift_norm_weights
 from .audio import AudioAdaptor, AudioEncoder
 from .decision import Question
-from .processing import decode_audio
+from .processing import HOP_LENGTH, decode_audio
 
 
 @dataclass
@@ -235,7 +235,7 @@ class Model(nn.Module):
         if pad_final_chunk:
             raise ValueError("pad_final_chunk requires streaming=True")
         waves = [decode_audio(clip) for clip in clips]
-        counts = [self.audio_token_count(len(w) // 160) for w in waves]
+        counts = [self.audio_token_count(len(w) // HOP_LENGTH) for w in waves]
         prepared = {}
         for name, spec in questions.items():
             q = Question.prepare(name, spec, self.config)

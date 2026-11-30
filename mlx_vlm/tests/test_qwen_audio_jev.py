@@ -92,6 +92,7 @@ def checkpoint(tmp_path_factory):
 
 def test_generated_filterbank_matches_jev(checkpoint):
     _, processor = checkpoint
+    assert isinstance(processor.filters, mx.array)
     assert processor.filters.shape == (128, 201)
     # Coefficients sampled from the published mel_128 bank, from low to high Hz.
     np.testing.assert_allclose(
@@ -100,6 +101,23 @@ def test_generated_filterbank_matches_jev(checkpoint):
         rtol=0,
         atol=1e-7,
     )
+
+
+@pytest.mark.parametrize("length", [201, 2560, 2641])
+def test_mlx_log_mel_matches_numpy(checkpoint, length):
+    _, processor = checkpoint
+    # Reversed NumPy inputs exercise the external-array boundary as well.
+    wave = np.random.default_rng(23).standard_normal(length).astype(np.float32)[::-1]
+    frames = np.lib.stride_tricks.sliding_window_view(
+        np.pad(wave, 200, mode="reflect"), 400
+    )[::160][:-1]
+    window = np.hanning(401)[:-1].astype(np.float32)
+    power = np.abs(np.fft.rfft(frames * window)) ** 2
+    log = np.log10(np.maximum(power @ np.asarray(processor.filters).T, 1e-10))
+    expected = (np.maximum(log, log.max() - 8) + 4) / 4
+    features = processor.log_mel(decode_audio(wave))
+    assert isinstance(features, mx.array) and features.dtype == mx.float32
+    np.testing.assert_allclose(np.asarray(features), expected, rtol=0, atol=1e-5)
 
 
 def test_prompt_and_window_lengths(checkpoint):
@@ -204,7 +222,7 @@ def test_stereo_wav_from_path_buffer_and_url(tmp_path, monkeypatch):
     url = "https://example.test/stereo.wav"
     for source in (path, BytesIO(encoded), url):
         samples = decode_audio(source)
-        assert samples.dtype == np.float32
+        assert isinstance(samples, mx.array) and samples.dtype == mx.float32
         assert samples.shape == (320,)
         np.testing.assert_allclose(samples, 0.25, atol=1 / 32768)
     get.assert_called_once_with(url, timeout=10)
@@ -302,8 +320,14 @@ def test_stream_packet_boundaries_and_causal_cache(checkpoint):
         pad_final_chunk=True,
     )
     session = JevStreamingSession(model, processor, "q", spec)
-    assert session.push(wave[:15]) == []
-    steps = session.push(wave[15:CHUNK_SAMPLES])
+    first_packet = wave[:15].copy()
+    assert session.push(first_packet) == []
+    first_packet[:] = 0
+    assert isinstance(session.buffer, mx.array)
+    np.testing.assert_array_equal(np.asarray(session.buffer), wave[:15])
+    with pytest.raises(ValueError, match="finite"):
+        session.push(mx.array([float("nan")]))
+    steps = session.push(mx.array(wave[15:CHUNK_SAMPLES]))
     steps += session.push(wave[CHUNK_SAMPLES:])
     with pytest.raises(ValueError, match="partial|Partial"):
         session.finish()

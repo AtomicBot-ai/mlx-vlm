@@ -1,9 +1,8 @@
 import mlx.core as mx
-import numpy as np
 
 from ..cache import ArraysCache, KVCache
 from .decision import Question
-from .processing import CHUNK_SAMPLES, SAMPLE_RATE
+from .processing import CHUNK_SAMPLES, SAMPLE_RATE, as_float32
 
 
 class JevStreamingSession:
@@ -25,7 +24,7 @@ class JevStreamingSession:
             for layer in model.language_model.layers
         ]
         self.chunks = 0
-        self.buffer = np.empty(0, dtype=np.float32)
+        self.buffer = mx.zeros((0,), dtype=mx.float32)
         self.closed = False
 
     def _advance(self, samples, padding=0):
@@ -33,7 +32,8 @@ class JevStreamingSession:
         count = len(chunks)
         if len(self.prefix) + 2 * (self.chunks + count) > self.processor.max_length:
             raise ValueError("Streaming input exceeds the configured context length")
-        speech = [self.processor.log_mel(chunk) for chunk in chunks]
+        # The packet was checked for finite samples before chunking.
+        speech = [self.processor._log_mel(chunk) for chunk in chunks]
         acoustic = self.model.encode_audio(speech)
         if any(x.shape[0] != 1 for x in acoustic):
             raise ValueError("Jev streaming requires one audio token per 160 ms")
@@ -66,7 +66,7 @@ class JevStreamingSession:
                 },
             }
             if self.question.kind == "score":
-                step["score_level"] = int(np.argmax(prob))
+                step["score_level"] = prob.index(max(prob))
             steps.append(step)
         if padding:
             steps[-1]["padded_samples"] = padding
@@ -76,13 +76,18 @@ class JevStreamingSession:
     def push(self, samples):
         if self.closed:
             raise ValueError("Streaming session is closed")
-        samples = np.asarray(samples, dtype=np.float32)
-        if samples.ndim != 1 or not np.isfinite(samples).all():
+        samples = as_float32(samples)
+        if samples.ndim != 1:
             raise ValueError("push expects finite mono 16 kHz samples")
-        pending = np.concatenate([self.buffer, samples])
+        pending = mx.concatenate([self.buffer, samples])
         end = len(pending) // CHUNK_SAMPLES * CHUNK_SAMPLES
+        tail = mx.asarray(pending[end:], copy=True)
+        finite = mx.isfinite(samples).all()
+        mx.eval(finite, tail)
+        if not finite.item():
+            raise ValueError("push expects finite mono 16 kHz samples")
         steps = self._advance(pending[:end]) if end else []
-        self.buffer = pending[end:].copy()
+        self.buffer = tail
         return steps
 
     def finish(self, *, pad_final_chunk=False):
@@ -95,20 +100,20 @@ class JevStreamingSession:
             if not pad_final_chunk:
                 raise ValueError("Partial 160 ms chunk requires pad_final_chunk=True")
             padding = CHUNK_SAMPLES - len(self.buffer)
-            steps = self._advance(np.pad(self.buffer, (0, padding)), padding)
+            steps = self._advance(mx.pad(self.buffer, (0, padding)), padding)
         self.closed = True
         self.cache = []
         return steps
 
 
 def predict_stream(model, processor, name, question, role, wave, pad_final_chunk):
-    if wave.ndim != 1 or not len(wave) or not np.isfinite(wave).all():
+    if wave.ndim != 1 or not len(wave) or not mx.isfinite(wave).all().item():
         raise ValueError("Expected nonempty finite mono audio")
     padding = -len(wave) % CHUNK_SAMPLES
     if padding and not pad_final_chunk:
         raise ValueError("Partial 160 ms chunk requires pad_final_chunk=True")
     session = JevStreamingSession(model, processor, name, question, audio_role=role)
-    steps = session._advance(np.pad(wave, (0, padding)), padding)
+    steps = session._advance(mx.pad(wave, (0, padding)), padding)
     return {
         "streaming": True,
         "sample_rate": SAMPLE_RATE,

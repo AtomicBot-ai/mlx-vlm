@@ -4,25 +4,32 @@ from io import BytesIO
 from pathlib import Path
 
 import mlx.core as mx
-import numpy as np
 import requests
 from miniaudio import DecodeError
 from mlx_audio.audio_io import read as read_audio
-from mlx_audio.dsp import mel_filters
+from mlx_audio.dsp import hanning, mel_filters, stft
 from transformers import PreTrainedTokenizerFast
 
 from ..base import install_auto_processor_patch
 
 SAMPLE_RATE = 16000
 N_FFT = 400
+HOP_LENGTH = 160
 CHUNK_SAMPLES = 2560
 _SYSTEM = "You are an audio decision model. Base each answer on the supplied audio."
 
 
-def decode_audio(source, *, streaming=False):
+def as_float32(values):
+    # MLX's DLPack importer cannot read views with negative strides.
+    if any(stride < 0 for stride in getattr(values, "strides", ())):
+        values = values.copy() if hasattr(values, "copy") else values.tolist()
+    return mx.asarray(values, dtype=mx.float32)
+
+
+def decode_audio(source, *, streaming=False) -> mx.array:
     """Decode files and URLs to mono 16 kHz. In-memory waveforms are already 16 kHz."""
-    if isinstance(source, (np.ndarray, mx.array)):
-        samples = np.asarray(source, dtype=np.float32)
+    if isinstance(source, mx.array) or hasattr(source, "__array_interface__"):
+        samples = as_float32(source)
         if samples.ndim != 1:
             raise ValueError("Jev expects a mono 16 kHz waveform")
         return samples
@@ -58,7 +65,7 @@ def decode_audio(source, *, streaming=False):
                 ]
         except (wave.Error, EOFError):
             pass
-    return samples
+    return mx.asarray(samples, dtype=mx.float32)
 
 
 class JevProcessor:
@@ -68,9 +75,9 @@ class JevProcessor:
             filters = mel_filters(
                 SAMPLE_RATE, N_FFT, 128, norm="slaney", mel_scale="slaney", precise=True
             )
-        self.filters = np.asarray(filters)
+        self.filters = as_float32(filters)
         self.max_length = max_length
-        self.window = np.hanning(N_FFT + 1)[:-1].astype(np.float32)
+        self.window = hanning(N_FFT, periodic=True)
         self.audio_start = self._token("<|audio_start|>")
         self.audio_end = self._token("<|audio_end|>")
         self.decide = self._token("<decide>")
@@ -92,18 +99,20 @@ class JevProcessor:
 
     def log_mel(self, waveform):
         """Centered Whisper STFT, dropping the final frame as in the Jev frontend."""
-        x = np.asarray(waveform, dtype=np.float32)
-        if x.ndim != 1 or len(x) <= N_FFT // 2 or not np.isfinite(x).all():
+        x = as_float32(waveform)
+        if x.ndim != 1 or len(x) <= N_FFT // 2 or not mx.isfinite(x).all().item():
             raise ValueError(
                 "Expected finite mono 16 kHz audio longer than 200 samples"
             )
-        frames = np.lib.stride_tricks.sliding_window_view(
-            np.pad(x, N_FFT // 2, mode="reflect"), N_FFT
-        )
-        frames = frames[::160][:-1]
-        power = np.abs(np.fft.rfft(frames * self.window)) ** 2
-        log = np.log10(np.maximum(power @ self.filters.T, 1e-10))
-        return mx.array((np.maximum(log, log.max() - 8) + 4) / 4, dtype=mx.float32)
+        return self._log_mel(x)
+
+    def _log_mel(self, x):
+        spectrum = stft(x, n_fft=N_FFT, hop_length=HOP_LENGTH, window=self.window)
+        power = mx.square(mx.abs(spectrum[:-1]))
+        # A matrix-vector product per frame preserves FP32 precision on M5.
+        mel = (self.filters @ power[..., None]).squeeze(-1)
+        log = mx.log10(mx.maximum(mel, 1e-10))
+        return (mx.maximum(log, log.max() - 8) + 4) / 4
 
     def prefix(self, name, question, roles):
         request = {
