@@ -3220,6 +3220,105 @@ def test_dense_model(name):
     ModelChecks().forward_cache(model, config["vocab_size"])
 
 
+@pytest.fixture
+def omoikane_model():
+    from mlx_vlm.models import omoikane
+
+    mx.random.seed(42)
+    model = omoikane.Model(omoikane.ModelConfig.from_dict(DATA["dense"]["omoikane"]))
+    model.eval()
+    return model
+
+
+def test_omoikane_padding_and_cached_decode(omoikane_model):
+    model = omoikane_model
+    ids = mx.array([[3, 7, 12]])
+    mask = mx.array([[0, 0, 1, 1, 1], [1, 1, 1, 0, 0]])
+    padded = mx.array([[2, 2, 3, 7, 12], [3, 7, 12, 2, 2]])
+    expected = model(ids).logits[0]
+    cache = model.make_cache()
+    for prompt_cache in (None, cache):
+        logits = model(padded, mask=mask, cache=prompt_cache).logits
+        for actual in (logits[0, 2:], logits[1, :3]):
+            assert mx.allclose(actual, expected, atol=1e-4).item()
+    # Subsequent decode has no caller-supplied mask.
+    next_logits = model(mx.array([[8], [8]]), cache=cache).logits[:, -1]
+    expected = model(mx.array([[3, 7, 12, 8]])).logits[:, -1]
+    assert mx.allclose(next_logits, expected, atol=1e-4).item()
+
+
+@pytest.mark.parametrize("scheme", ["uniform", "turboquant"])
+def test_omoikane_quantized_generation_preserves_latent_cache(omoikane_model, scheme):
+    from mlx_vlm.generate.ar import generate_step
+    from mlx_vlm.models.cache import BatchKVCache
+
+    model = omoikane_model
+    batch_cache = _make_cache(
+        model.language_model, [2, 0], kv_bits=4, kv_quant_scheme=scheme
+    )
+    assert isinstance(batch_cache[1], BatchKVCache)
+    padded = mx.array([[2, 2, 3, 7], [5, 6, 3, 7]])
+    batched = model(padded, cache=batch_cache).logits[0, -1]
+    unpadded = mx.array([[3, 7]])
+    assert mx.allclose(batched, model(unpadded).logits[0, -1], atol=1e-4).item()
+
+    def tokens(ids, mask, **kwargs):
+        return [
+            token
+            for token, _ in generate_step(
+                ids,
+                model,
+                None,
+                mask,
+                temperature=0,
+                max_tokens=3,
+                prefill_step_size=1,
+                **kwargs,
+            )
+        ]
+
+    baseline = tokens(unpadded, None)
+    cache = model.make_cache()
+    assert (
+        tokens(
+            padded[:1],
+            mx.array([[0, 0, 1, 1]]),
+            prompt_cache=cache,
+            kv_bits=4,
+            kv_quant_scheme=scheme,
+            quantized_kv_start=0,
+        )
+        == baseline
+    )
+    assert isinstance(cache[1], KVCache)
+
+
+def test_omoikane_moe_defaults_and_top1():
+    from mlx_vlm.models.omoikane import ModelConfig
+    from mlx_vlm.models.omoikane.language import OmoikaneMoEGate
+
+    config = ModelConfig()
+    assert config.moe_config["n_routed_experts"] == 16
+    assert config.moe_config["moe_intermediate_size"] == 96
+    assert config.moe_config["group_limited_routing"] == {"n_group": 4, "topk_group": 2}
+    assert ModelConfig(moe_config={}).moe_config == {}
+
+    for normalize, expected in ((True, 3.0), (False, 1.5)):
+        config = ModelConfig(
+            hidden_size=8,
+            moe_config={
+                "n_routed_experts": 4,
+                "num_experts_per_tok": 1,
+                "norm_topk_prob": normalize,
+                "group_limited_routing": {"n_group": 4, "topk_group": 1},
+                "routed_scaling_factor": 3.0,
+            },
+        )
+        gate = OmoikaneMoEGate(config)
+        _, weights = gate(mx.ones((1, 1, 8)))
+        assert weights.item() == expected
+
+
 def test_omoikane_training_checkpoint_layout():
     from mlx_vlm.models import omoikane
 

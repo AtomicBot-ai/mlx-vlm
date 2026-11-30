@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from ..base import BaseModelConfig
 
@@ -43,7 +43,7 @@ class ModelConfig(BaseModelConfig):
     # Gated DeltaNet, MLA and MoE settings, as nested dicts in config.json.
     gdn_config: Dict[str, Any] = field(default_factory=dict)
     mla_config: Dict[str, Any] = field(default_factory=dict)
-    moe_config: Dict[str, Any] = field(default_factory=dict)
+    moe_config: Optional[Dict[str, Any]] = None
     # Layers with a dense SwiGLU FFN, and layers with MLA instead of GDN.
     dense_layer_indices: List[int] = field(default_factory=lambda: [0, 9])
     mla_layer_indices: List[int] = field(default_factory=lambda: [3, 7])
@@ -52,5 +52,11 @@ class ModelConfig(BaseModelConfig):
         self.gdn_config = {**GDN_DEFAULTS, **self.gdn_config}
         self.mla_config = {**MLA_DEFAULTS, **self.mla_config}
         # An empty MoE config makes every FFN dense.
+        if self.moe_config is None:
+            self.moe_config = {
+                "n_routed_experts": 16,
+                "moe_intermediate_size": 96,
+                "group_limited_routing": {"n_group": 4, "topk_group": 2},
+            }
         if self.moe_config:
             self.moe_config = {**MOE_DEFAULTS, **self.moe_config}

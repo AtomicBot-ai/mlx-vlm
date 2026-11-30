@@ -56,7 +56,12 @@ PADDING_MASK_MODEL_TYPES = frozenset(
 
 
 def model_uses_padding_mask(model: nn.Module) -> bool:
-    return _model_type(model) in PADDING_MASK_MODEL_TYPES
+    return (
+        getattr(
+            getattr(model, "language_model", model), "uses_token_padding_mask", False
+        )
+        or _model_type(model) in PADDING_MASK_MODEL_TYPES
+    )
 
 
 def _model_type(model: nn.Module) -> str | None:

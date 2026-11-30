@@ -33,7 +33,7 @@ class Model(nn.Module):
         cache=None,
         **kwargs,
     ) -> LanguageModelOutput:
-        return self.language_model(input_ids, cache=cache, **kwargs)
+        return self.language_model(input_ids, cache=cache, mask=mask, **kwargs)
 
     def sanitize(self, weights):
         if any(k.startswith("language_model.") for k in weights):

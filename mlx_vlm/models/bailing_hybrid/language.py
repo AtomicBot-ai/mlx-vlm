@@ -54,12 +54,23 @@ class MLP(nn.Module):
         return out
 
 
-def route_experts(x, weight, bias, top_k, n_group, topk_group, normalize, scaling):
+def route_experts(
+    x,
+    weight,
+    bias,
+    top_k,
+    n_group,
+    topk_group,
+    normalize,
+    scaling,
+    *,
+    normalize_top1=False,
+):
     scores = mx.sigmoid(x.astype(mx.float32) @ weight.astype(mx.float32).T)
     routing = scores + bias
     if n_group > 1 and topk_group < n_group:
         grouped = mx.unflatten(routing, -1, (n_group, -1))
-        group_scores = mx.topk(grouped, 2, axis=-1).sum(-1)
+        group_scores = mx.topk(grouped, min(2, grouped.shape[-1]), axis=-1).sum(-1)
         groups = mx.argpartition(-group_scores, topk_group - 1, axis=-1)
         keep = mx.any(
             mx.arange(n_group) == groups[..., :topk_group, None],
@@ -69,7 +80,7 @@ def route_experts(x, weight, bias, top_k, n_group, topk_group, normalize, scalin
     indices = mx.argpartition(-routing, top_k - 1, axis=-1)
     indices = mx.stop_gradient(indices[..., :top_k])
     weights = mx.take_along_axis(scores, indices, axis=-1)
-    if top_k > 1 and normalize:
+    if normalize and (top_k > 1 or normalize_top1):
         weights = weights / (weights.sum(-1, keepdims=True) + 1e-20)
     return indices, weights * scaling
 
