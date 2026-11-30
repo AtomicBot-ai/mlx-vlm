@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 from itertools import accumulate
+from typing import Optional, Union
 
 import numpy as np
 from PIL import Image
@@ -31,7 +32,18 @@ class GraniteDoclingImageKwargs(ImagesKwargs, total=False):
     dense_max_scale: float
     dense_min_aspect: float
     dense_max_aspect: float
-    fine_route: bool
+    fine_route: Union[bool, str]
+
+
+def _fine_route_key(fine_route) -> Optional[str]:
+    """The model input that carries fine_route: tile_fine_mask, auto_fine_route or none."""
+    if isinstance(fine_route, str):
+        if fine_route != "auto":
+            raise ValueError(
+                f'fine_route must be True, False or "auto", got {fine_route!r}.'
+            )
+        return "auto_fine_route"
+    return "tile_fine_mask" if fine_route else None
 
 
 @lru_cache(maxsize=32)
@@ -201,8 +213,14 @@ class GraniteDoclingImageProcessor(PilBackend):
             "rows": [[r for r, c in sample] for sample in grids],
             "cols": [[c for r, c in sample] for sample in grids],
         }
-        if fine_route:
-            data["tile_fine_mask"] = np.ones(len(images), dtype=bool)
+        # "auto": the model's density router chooses the path during generation.
+        route_key = _fine_route_key(fine_route)
+        if route_key == "auto_fine_route" and len(grids) == 1 and len(grids[0]) > 1:
+            data["image_tiles_per_page"] = np.array(
+                [r * c + int(r * c > 1) for r, c in grids[0]], dtype=np.int32
+            )
+        if route_key is not None:
+            data[route_key] = np.ones(len(images), dtype=bool)
         return BatchFeature(
             data, tensor_type=return_tensors, skip_tensor_conversion=["rows", "cols"]
         )
@@ -237,10 +255,79 @@ class GraniteDoclingProcessor(ProcessorMixin):
             AutoTokenizer.from_pretrained(pretrained_model_name_or_path, **kwargs),
         ]
 
-    def __call__(self, images=None, text=None, *, fine_route=None, **kwargs):
+    def __call__(
+        self,
+        images=None,
+        text=None,
+        *,
+        fine_route=None,
+        truncation=None,
+        max_length=None,
+        **kwargs,
+    ):
         if fine_route is not None:
             kwargs["fine_route"] = fine_route
-        return super().__call__(images=images, text=text, **kwargs)
+        if truncation is not None:
+            kwargs["truncation"] = truncation
+        if max_length is not None:
+            kwargs["max_length"] = max_length
+
+        route = kwargs.get("images_kwargs", {}).get(
+            "fine_route", kwargs.get("fine_route", self.image_processor.fine_route)
+        )
+        if route != "auto" or images is None or text is None:
+            return super().__call__(images=images, text=text, **kwargs)
+
+        options = self._merge_kwargs(
+            self.valid_processor_kwargs,
+            tokenizer_init_kwargs=self.tokenizer.init_kwargs,
+            **kwargs,
+        )["text_kwargs"]
+        padding, truncation, limit, _ = (
+            self.tokenizer._get_padding_truncation_strategies(
+                padding=options.get("padding", False),
+                truncation=options.get("truncation"),
+                max_length=options.get("max_length"),
+                verbose=False,
+            )
+        )
+        if limit is None or (
+            truncation == "do_not_truncate" and padding != "max_length"
+        ):
+            return super().__call__(images=images, text=text, **kwargs)
+
+        # Record the order in which the tokenizer can discard positions if routing
+        # adds tokens later. Padding goes first; tokenizer-added BOS/EOS stay put.
+        text_kwargs = dict(kwargs.get("text_kwargs", {}))
+        for key in ("return_attention_mask", "return_special_tokens_mask"):
+            kwargs.pop(key, None)
+            text_kwargs[key] = True
+        outputs = super().__call__(
+            images=images, text=text, **{**kwargs, "text_kwargs": text_kwargs}
+        )
+        if len(outputs["input_ids"]) == 1:
+            attention = np.asarray(outputs["attention_mask"][0], dtype=bool)
+            special = np.asarray(outputs["special_tokens_mask"][0], dtype=bool)
+            order = np.flatnonzero(~attention)
+            if truncation != "do_not_truncate":
+                content = np.flatnonzero(attention & ~special)
+                if self.tokenizer.truncation_side == "right":
+                    content = content[::-1]
+                order = np.concatenate((order, content))
+            outputs.update(
+                BatchFeature(
+                    {
+                        "route_max_length": limit,
+                        "route_trim_order": order.astype(np.int32),
+                    },
+                    tensor_type=options.get("return_tensors"),
+                )
+            )
+        if not options.get("return_special_tokens_mask", False):
+            del outputs["special_tokens_mask"]
+        if options.get("return_attention_mask") is False:
+            del outputs["attention_mask"]
+        return outputs
 
     def prepare_inputs_layout(
         self, images=None, text=None, videos=None, audio=None, **kwargs
@@ -295,7 +382,11 @@ class GraniteDoclingProcessor(ProcessorMixin):
     def _get_num_multimodal_tokens(self, image_sizes=None, **kwargs):
         if image_sizes is None:
             return MultiModalData()
-        fine = kwargs.get("fine_route", self.image_processor.fine_route)
+        # With "auto" the prompt has the image tokens of the coarse path.
+        fine = (
+            _fine_route_key(kwargs.get("fine_route", self.image_processor.fine_route))
+            == "tile_fine_mask"
+        )
         counts, patches = [], []
         for height, width in image_sizes:
             rows, cols = self.image_processor.get_tile_grid(height, width, kwargs)

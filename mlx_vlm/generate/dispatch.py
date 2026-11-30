@@ -918,22 +918,32 @@ def stream_generate(
         )
         return
 
-    # Vision feature caching: reuse cached image features across turns
-    if vision_cache is not None and image is not None and pixel_values is not None:
-        image_key = processed_image_key(pixel_values, **kwargs)
-        cached = vision_cache.get(image_key)
-        if cached is not None:
-            kwargs["cached_image_features"] = cached
-        elif hasattr(model, "encode_images"):
-            features = model.encode_images(pixel_values, **kwargs)
-            mx.eval(*features)
-            vision_cache.put(image_key, features)
-            kwargs["cached_image_features"] = features
-        elif hasattr(model, "encode_image"):
-            features = model.encode_image(pixel_values)
-            mx.eval(features)
-            vision_cache.put(image_key, features)
-            kwargs["cached_image_features"] = features
+    vision_time = 0.0
+    if pixel_values is not None:
+        vision_start = time.perf_counter()
+        # Vision feature caching: reuse cached image features across turns
+        if vision_cache is not None and image is not None:
+            image_key = processed_image_key(pixel_values, **kwargs)
+            cached = vision_cache.get(image_key)
+            if cached is not None:
+                kwargs["cached_image_features"] = cached
+            elif hasattr(model, "encode_images"):
+                features = model.encode_images(pixel_values, **kwargs)
+                mx.eval(*features)
+                vision_cache.put(image_key, features)
+                kwargs["cached_image_features"] = features
+            elif hasattr(model, "encode_image"):
+                features = model.encode_image(pixel_values)
+                mx.eval(features)
+                vision_cache.put(image_key, features)
+                kwargs["cached_image_features"] = features
+
+        # A model may fit the prompt to its encoded images: the density router of
+        # Granite Docling chooses how many image tokens a page gets.
+        resolve_inputs = getattr(model, "resolve_generation_inputs", None)
+        if callable(resolve_inputs):
+            input_ids, mask = resolve_inputs(input_ids, pixel_values, mask, kwargs)
+        vision_time = time.perf_counter() - vision_start
 
     # Prompt cache reuse: skip common prefix from previous turn
     reused_prefix_len = 0
@@ -1132,8 +1142,8 @@ def stream_generate(
             verbose=verbose,
             **kwargs,
         )
-        tic = time.perf_counter()
 
+        tic = time.perf_counter() - vision_time
         generated_tokens = []
         finish_reason: Optional[str] = None
         for n, (token, logprobs) in enumerate(gen):
