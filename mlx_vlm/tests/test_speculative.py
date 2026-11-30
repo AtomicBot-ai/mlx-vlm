@@ -3448,7 +3448,10 @@ def test_load_registered_native_drafter(
 
 
 @parametrize("prefix", ["mtp.", "language_model.mtp.", "model.mtp."])
-def test_load_bundled_qwen4_exp_mtp_per_layer_quantization(tmp_path, prefix):
+@parametrize("quantize_down", [True, False])
+def test_load_bundled_qwen4_exp_mtp_per_layer_quantization(
+    tmp_path, prefix, quantize_down
+):
     text = deepcopy(model_case("qwen4_exp")["config"]["text_config"])
     text.update(
         hidden_size=128,
@@ -3468,21 +3471,27 @@ def test_load_bundled_qwen4_exp_mtp_per_layer_quantization(tmp_path, prefix):
     reference.set_dtype(mx.bfloat16)
 
     base_quant = dict(group_size=64, bits=8, mode="affine")
-    q_proj_quant = dict(group_size=128, bits=8, mode="affine")
-    fc_quant = dict(group_size=64, bits=4, mode="affine")
+    wide_group = dict(group_size=128, bits=8, mode="affine")
+    four_bit = dict(group_size=64, bits=4, mode="affine")
+    down_quant = four_bit if quantize_down else False
+    switch_mlp = "layers.0.mlp.switch_mlp"
+    experts = "layers.0.mlp.experts"
+    overrides = {
+        "layers.0.self_attn.q_proj": wide_group,
+        "fc_embedding": four_bit,
+        "layers.0.mlp.gate": False,
+        f"{switch_mlp}.gate_proj": wide_group,
+        f"{switch_mlp}.up_proj": wide_group,
+        f"{switch_mlp}.down_proj": down_quant,
+    }
 
     def predicate(path, layer):
         if (
-            path.endswith("layers.0.mlp.gate")
-            or not hasattr(layer, "to_quantized")
+            not hasattr(layer, "to_quantized")
             or layer.weight.shape[-1] % base_quant["group_size"] != 0
         ):
             return False
-        if path == "layers.0.self_attn.q_proj":
-            return q_proj_quant
-        if path == "fc_embedding":
-            return fc_quant
-        return True
+        return overrides.get(path, True)
 
     nn.quantize(reference, **base_quant, class_predicate=predicate)
 
@@ -3493,14 +3502,26 @@ def test_load_bundled_qwen4_exp_mtp_per_layer_quantization(tmp_path, prefix):
             **base_quant,
             # Unrelated target-model override must not interfere with MTP remap.
             "language_model.model.layers.0.self_attn.q_proj": base_quant,
-            f"{prefix}layers.0.self_attn.q_proj": q_proj_quant,
-            f"{prefix}fc_embedding": fc_quant,
+            f"{prefix}layers.0.self_attn.q_proj": wide_group,
+            f"{prefix}fc_embedding": four_bit,
             f"{prefix}layers.0.mlp.gate": False,
+            f"{prefix}{experts}.gate_up_proj": wide_group,
+            f"{prefix}{experts}.down_proj": down_quant,
         },
     )
-    weights = {
-        prefix + key: value for key, value in tree_flatten(reference.parameters())
-    }
+    weights = dict(tree_flatten(reference.parameters()))
+    for param in ("weight", "scales", "biases"):
+        weights[f"{experts}.gate_up_proj.{param}"] = mx.concatenate(
+            [
+                weights.pop(f"{switch_mlp}.{proj}.{param}")
+                for proj in ("gate_proj", "up_proj")
+            ],
+            axis=-2,
+        )
+        down_key = f"{switch_mlp}.down_proj.{param}"
+        if down_key in weights:
+            weights[f"{experts}.down_proj.{param}"] = weights.pop(down_key)
+    weights = {prefix + key: value for key, value in weights.items()}
     weights["model.unused.weight"] = mx.ones((2, 2))
     (tmp_path / "config.json").write_text(json.dumps(config))
     mx.save_safetensors(
@@ -3520,6 +3541,11 @@ def test_load_bundled_qwen4_exp_mtp_per_layer_quantization(tmp_path, prefix):
     )
 
     output = split_mtp(str(tmp_path), str(tmp_path / "draft"))
+    exported = json.loads((output / "config.json").read_text())["quantization"]
+    assert exported["layers.0.mlp.gate"] is False
+    assert exported[f"{switch_mlp}.gate_proj"] == wide_group
+    assert exported[f"{switch_mlp}.up_proj"] == wide_group
+    assert exported[f"{switch_mlp}.down_proj"] == down_quant
     standalone, standalone_kind = load_drafter(str(output))
     assert standalone_kind == kind
     assert standalone.layers[0].self_attn.q_proj.group_size == 128
