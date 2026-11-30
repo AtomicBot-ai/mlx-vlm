@@ -1326,6 +1326,10 @@ class ResponseGenerator:
         prompt_tokens = _count_prompt_tokens(raw_inputs)
         _check_configured_context_budget(prompt_tokens, args.max_tokens)
 
+        # Evaluate lazy processor outputs (including nested crops and masks)
+        # on the request thread whose MLX streams own them.
+        mx.eval(raw_inputs)
+
         apc_semantic_hash = None
         if getattr(self, "apc_mode", None) is not None:
             pixel_values = raw_inputs.get("pixel_values")
