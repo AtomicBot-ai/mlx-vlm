@@ -1639,6 +1639,51 @@ def test_stream_generate_stores_checkpoint_only_before_decode(reused_prefix):
     assert all(call.kwargs == {"extra_hash": 0} for call in calls)
 
 
+def test_stream_generate_counts_route_resolution_in_prompt_time(monkeypatch):
+    now = 1.0
+
+    def resolve(ids, pixels, mask, kwargs):
+        nonlocal now
+        now += 2.0
+        return ids, mask
+
+    def decode(*args, **kwargs):
+        nonlocal now
+        now += 1.0
+        yield 7, mx.zeros((4,))
+
+    def stop(token):
+        nonlocal now
+        now += 1.0
+        return True
+
+    model = SimpleNamespace(config=MockConfig(), resolve_generation_inputs=resolve)
+    processor = SimpleNamespace(stopping_criteria=stop)
+    monkeypatch.setattr(
+        dispatch_module, "time", SimpleNamespace(perf_counter=lambda: now)
+    )
+    monkeypatch.setattr(
+        dispatch_module, "wired_limit", lambda *args: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        dispatch_module,
+        "make_streaming_detokenizer",
+        lambda _: MagicMock(last_segment=""),
+    )
+    monkeypatch.setattr(dispatch_module, "generate_step", decode)
+    result = list(
+        dispatch_module.stream_generate(
+            model,
+            processor,
+            "",
+            input_ids=mx.array([[1, 2, 3]]),
+            pixel_values=mx.zeros((1,)),
+            prompt_cache=[],
+        )
+    )[-1]
+    assert result.prompt_tps == pytest.approx(1.0)
+
+
 @pytest.mark.parametrize(
     "geometry",
     ["image_grid_thw", "image_grid_hw", "image_permutations", "image_position_ids"],

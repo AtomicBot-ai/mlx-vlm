@@ -47,14 +47,16 @@ python -m mlx_vlm.generate --model ./granite-for-docling-500m-mlx \
 In Python, pass `fine_route=True` to `generate`. For `batch_generate`, set
 `processor.image_processor.fine_route = True` before the call.
 
-The 500M checkpoint also has a density router, which tells from the vision
-encoder output if a page needs the fine path. Pass `fine_route="auto"`
-(`--processor-kwargs '{"fine_route": "auto"}'`) to let it choose for each page:
-`generate` and `stream_generate` run the vision encoder once, ask the router
-and use the image tokens of the path it chooses. `batch_generate` does not
-support `"auto"`; there, `Model.predict_fine_route(pixel_values,
-pixel_attention_mask)` returns the router's choice for each page. The 2B
-checkpoint has no fine path and no router.
+Pass `fine_route="auto"` in Python or `--processor-kwargs '{"fine_route": "auto"}'`
+on the CLI to use the 500M density router. For a multi-page prompt, `generate`
+and `stream_generate` encode the tiles once and choose a connector path
+independently for each page. With truncation enabled, the final prompt respects
+the tokenizer's maximum length and truncation side. Increase `max_length` if
+truncation would remove image tokens.
+
+For batch generation, call `Model.predict_fine_route(pixel_values,
+pixel_attention_mask)` with one page per batch row and group pages by the
+returned route. Automatic routing requires the 500M checkpoint.
 
 ## Speculative decoding
 

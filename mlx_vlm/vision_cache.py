@@ -25,7 +25,8 @@ def processed_image_key(pixel_values, image_grid_thw=None, **kwargs) -> str:
     image_inputs = {
         key: value
         for key, value in kwargs.items()
-        if key.startswith("image_") or key in ("tile_fine_mask", "auto_fine_route")
+        if key.startswith("image_")
+        or key in ("pixel_attention_mask", "tile_fine_mask", "auto_fine_route")
     }
     image_inputs.update(pixel_values=pixel_values, image_grid_thw=image_grid_thw)
     return f"processed:{semantic_extra_hash(media=image_inputs)}"

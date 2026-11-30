@@ -8377,6 +8377,60 @@ class TestGraniteDocling:
         for key in ("inputs_embeds", "deepstack_visual_embeds"):
             assert mx.allclose(getattr(routed, key), getattr(expected, key), atol=1e-6)
 
+    @pytest.mark.parametrize("routes", [[True, False], [False, True]])
+    def test_auto_routes_pages_independently(self, routes):
+        model = self._model(use_fine_route=True, router=True)
+        pixels = mx.random.normal((1, 3, 3, 16, 16))
+        ids = self._prompt(4, 3)
+        page_sizes = [1, 2]
+        options = {
+            "auto_fine_route": mx.array([True]),
+            "image_tiles_per_page": mx.array(page_sizes),
+        }
+        logits = mx.array([8.0 if fine else -8.0 for fine in routes])
+        encode = type(model.vision_model).encode
+        with (
+            patch.object(
+                type(model.density_router), "__call__", return_value=logits
+            ) as router,
+            patch.object(
+                type(model.vision_model), "encode", autospec=True, side_effect=encode
+            ) as encoder,
+        ):
+            for cached in (False, True):
+                kwargs = dict(options)
+                if cached:
+                    kwargs["cached_image_features"] = features
+                routed_ids, _ = model.resolve_generation_inputs(
+                    ids, pixels, None, kwargs
+                )
+                features = kwargs["cached_image_features"]
+                routed = model.get_input_embeddings(
+                    routed_ids, pixel_values=pixels, **kwargs
+                )
+            assert encoder.call_count == router.call_count == 1
+            assert router.call_args.args[-1] == page_sizes
+
+        expected_pages = [
+            model.encode_images(
+                page, **({"tile_fine_mask": mx.array([True])} if fine else {})
+            )
+            for page, fine in zip((pixels[:, :1], pixels[:, 1:]), routes)
+        ]
+        positions = np.flatnonzero(np.asarray(routed_ids[0]) == self.IMAGE_TOKEN)
+        counts = [
+            len(span)
+            for span in np.split(positions, np.flatnonzero(np.diff(positions) > 1) + 1)
+        ]
+        assert counts == [
+            16 if fine else 4 for fine in (routes[0], routes[1], routes[1])
+        ]
+        for index, key in enumerate(("inputs_embeds", "deepstack_visual_embeds")):
+            expected = mx.concatenate([page[index] for page in expected_pages])
+            assert mx.allclose(
+                getattr(routed, key)[0, mx.array(positions)], expected, atol=1e-6
+            )
+
     def test_auto_fine_route_is_resolved_before_the_embeddings(self):
         model = self._model(use_fine_route=True, router=True)
         pixel_values = mx.random.normal((1, 1, 3, 16, 16))

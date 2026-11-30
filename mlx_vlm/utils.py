@@ -2239,6 +2239,7 @@ def prepare_inputs(
             images=images,
             audio=audio,
             prompts=prompts,
+            padding=padding,
             add_special_tokens=add_special_tokens,
             **extra,
             **kwargs,

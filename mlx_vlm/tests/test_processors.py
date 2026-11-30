@@ -3917,6 +3917,89 @@ def test_granite_docling_auto_fine_route(granite_docling_processor):
         processor(images=[image], text="<image>", fine_route="always")
 
 
+def test_granite_docling_auto_page_boundaries(granite_docling_processor):
+    result = prepare_inputs(
+        granite_docling_processor,
+        images=[Image.new("RGB", (64, 32)), Image.new("RGB", (32, 32))],
+        prompts="<image><image>",
+        fine_route="auto",
+    )
+    assert result["image_tiles_per_page"].tolist() == [3, 1]
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("words", [2, 50])
+def test_granite_docling_auto_token_budget(granite_docling_processor, side, words):
+    from tokenizers.processors import TemplateProcessing
+
+    from mlx_vlm.models.granite_docling.granite_docling import _expand_routed_prompt
+
+    processor = granite_docling_processor
+    tokenizer = processor.tokenizer
+    tokenizer.truncation_side = tokenizer.padding_side = side
+    tokenizer.backend_tokenizer.post_processor = TemplateProcessing(
+        single="[UNK] $A [UNK]", special_tokens=[("[UNK]", tokenizer.unk_token_id)]
+    )
+    image = Image.new("RGB", (32, 32))
+    text = "hello " * words
+    prompt = text + "<image>" if side == "left" else "<image>" + text
+    options = dict(
+        images=[image],
+        text=prompt,
+        return_tensors="np",
+        truncation=True,
+        padding="max_length",
+        max_length=32,
+    )
+    auto = prepare_inputs(
+        processor,
+        images=[image],
+        prompts=prompt,
+        fine_route="auto",
+        truncation=True,
+        padding="max_length",
+        max_length=32,
+    )
+    fixed = processor(**options, fine_route=True)
+    assert "special_tokens_mask" not in auto
+    args = (
+        mx.array(auto["input_ids"]),
+        mx.array(auto["attention_mask"]),
+        processor.image_token_id,
+        processor.image_seq_len,
+        np.array([True]),
+    )
+    ids, mask = _expand_routed_prompt(
+        *args, auto["route_max_length"], auto["route_trim_order"]
+    )
+    np.testing.assert_array_equal(ids, fixed["input_ids"])
+    np.testing.assert_array_equal(mask, fixed["attention_mask"])
+
+
+def test_granite_docling_auto_truncation_cannot_cut_image(granite_docling_processor):
+    from mlx_vlm.models.granite_docling.granite_docling import _expand_routed_prompt
+
+    p = granite_docling_processor
+    auto = prepare_inputs(
+        p,
+        images=[Image.new("RGB", (32, 32))],
+        prompts="<image>",
+        fine_route="auto",
+        truncation=True,
+        max_length=12,
+    )
+    with pytest.raises(ValueError, match="Increase max_length"):
+        _expand_routed_prompt(
+            auto["input_ids"],
+            auto["attention_mask"],
+            p.image_token_id,
+            p.image_seq_len,
+            np.array([True]),
+            auto["route_max_length"],
+            auto["route_trim_order"],
+        )
+
+
 def test_granite_docling_tile_limits_and_transparency(granite_docling_processor):
     processor = granite_docling_processor.image_processor
     assert processor.get_tile_grid(19, 800) == (1, 16)

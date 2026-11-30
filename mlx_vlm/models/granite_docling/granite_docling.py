@@ -10,6 +10,37 @@ from .language import LanguageModel
 from .vision import VisionModel
 
 
+def _expand_routed_prompt(
+    input_ids,
+    mask,
+    image_token_id,
+    coarse_tokens_per_tile,
+    tile_routes,
+    limit,
+    trim_order,
+):
+    """Expand each tile and apply the processor's truncation order to IDs and mask."""
+    ids = np.asarray(input_ids)
+    image_positions = np.flatnonzero(ids[0] == image_token_id)
+    if len(image_positions) != len(tile_routes) * coarse_tokens_per_tile:
+        raise ValueError("The prompt must contain all image tokens before routing.")
+    repeats = np.ones(ids.shape[1], dtype=int)
+    repeats[image_positions] = np.repeat(
+        np.where(tile_routes, 4, 1), coarse_tokens_per_tile
+    )
+    if limit is not None:
+        excess = max(0, int(repeats.sum()) - int(limit))
+        trim = np.asarray(trim_order)[:excess]
+        if np.any(ids[0, trim] == image_token_id):
+            raise ValueError(
+                "Truncation would remove routed image tokens. Increase max_length."
+            )
+        repeats[trim] = 0
+    indices = np.repeat(np.arange(ids.shape[1]), repeats)
+    indices = mx.array(indices, dtype=mx.uint32)
+    return input_ids[:, indices], mask[:, indices] if mask is not None else None
+
+
 class DensityRouter(nn.Module):
     """Predicts from the vision features of a sample's tiles if it needs the fine path."""
 
@@ -68,28 +99,43 @@ class Model(nn.Module):
         tiles, tiles_per_sample = self._real_tiles(
             pixel_values, kwargs.get("pixel_attention_mask")
         )
-        # The processor returns tile_fine_mask only when it was called with fine_route=True.
         fine = kwargs.get("tile_fine_mask") is not None
         if kwargs.get("auto_fine_route") is None:
-            image_features, deepstack_features = self.vision_model(tiles, fine=fine)
-        else:
-            # fine_route="auto": one pass of the vision encoder gives the router
-            # decision and the image tokens of the path it chooses.
-            if fine:
-                raise ValueError("Pass either tile_fine_mask or auto_fine_route.")
-            if len(tiles_per_sample) != 1:
-                raise ValueError(
-                    'fine_route="auto" takes one sample; route a batch with '
-                    "predict_fine_route."
-                )
-            hidden_states, deepstack_hidden_states = self.vision_model.encode(
-                tiles.astype(self.vision_model.embeddings.patch_embedding.weight.dtype)
+            features, deepstack = self.vision_model(tiles, fine=fine)
+            return [features, mx.stack(deepstack, axis=1), mx.array(fine)]
+
+        if fine:
+            raise ValueError("Pass either tile_fine_mask or auto_fine_route.")
+        if len(tiles_per_sample) != 1:
+            raise ValueError('fine_route="auto" takes one sample at a time.')
+        if "density_router" not in self:
+            raise ValueError("This checkpoint has no density router.")
+        page_sizes = kwargs.get("image_tiles_per_page")
+        page_sizes = (
+            tiles_per_sample if page_sizes is None else np.asarray(page_sizes).tolist()
+        )
+        if not page_sizes or min(page_sizes) < 1 or sum(page_sizes) != tiles.shape[0]:
+            raise ValueError(
+                "Page tile counts must account for every valid image tile."
             )
-            fine = bool(self._route(hidden_states, tiles_per_sample)[0].item())
-            image_features, deepstack_features = self.vision_model.connector(
-                hidden_states, deepstack_hidden_states, fine=fine
+
+        hidden, taps = self.vision_model.encode(
+            tiles.astype(self.vision_model.embeddings.patch_embedding.weight.dtype)
+        )
+        page_routes = self._route(hidden, page_sizes).tolist()
+        features, deepstack = [], []
+        start = 0
+        for count, fine in zip(page_sizes, page_routes):
+            end = start + count
+            page, page_taps = self.vision_model.connector(
+                hidden[start:end], [tap[start:end] for tap in taps], fine=fine
             )
-        return [image_features, mx.stack(deepstack_features, axis=1), mx.array(fine)]
+            features.append(page)
+            deepstack.append(mx.stack(page_taps, axis=1))
+            start = end
+        # The prompt has one coarse block per valid tile, in this same order.
+        tile_routes = mx.array(np.repeat(page_routes, page_sizes))
+        return [mx.concatenate(features), mx.concatenate(deepstack), tile_routes]
 
     def resolve_generation_inputs(self, input_ids, pixel_values, mask, kwargs: dict):
         """Resolve fine_route="auto" before the prompt is processed.
@@ -101,21 +147,30 @@ class Model(nn.Module):
         """
         if kwargs.get("auto_fine_route") is None or pixel_values is None:
             return input_ids, mask
+        if mask is None:
+            mask = kwargs.pop("attention_mask", None)
         cached = kwargs.get("cached_image_features")
-        if cached is None:
+        # Fixed-route cache entries contain a scalar flag, with no router decisions.
+        if cached is None or cached[2].ndim == 0:
             cached = self.encode_images(pixel_values, **kwargs)
             mx.eval(cached)
             kwargs["cached_image_features"] = cached
         del kwargs["auto_fine_route"]
-        if not bool(cached[2].item()):
+        limit = kwargs.pop("route_max_length", None)
+        trim_order = kwargs.pop("route_trim_order", None)
+        tile_routes = np.asarray(cached[2]).reshape(-1)
+        if not tile_routes.any():
             return input_ids, mask
-        kwargs["tile_fine_mask"] = mx.array([True])
-        ids = np.array(input_ids)
-        repeats = np.where(ids[0] == self.config.image_token_id, 4, 1)
-        input_ids = mx.array(np.repeat(ids, repeats, axis=1))
-        if mask is not None:
-            mask = mx.array(np.repeat(np.array(mask), repeats, axis=1))
-        return input_ids, mask
+        kwargs["tile_fine_mask"] = cached[2]
+        return _expand_routed_prompt(
+            input_ids,
+            mask,
+            self.config.image_token_id,
+            self.vision_model.connector.coarse.grid_size**2,
+            tile_routes,
+            limit,
+            trim_order,
+        )
 
     def get_input_embeddings(
         self,
@@ -139,7 +194,17 @@ class Model(nn.Module):
         if cached is None and vision_cache is not None and image_key is not None:
             cached = vision_cache.get(image_key)
         # Use a cached entry only when it has the requested route.
-        if cached is None or bool(cached[2].item()) != fine:
+        if cached is not None:
+            routes = cached[2]
+            if routes.ndim == 0:  # Fixed-route entry (one path for the whole batch).
+                matches_route = bool(routes.item()) == fine
+            elif fine:
+                matches_route = mx.array_equal(routes, kwargs["tile_fine_mask"]).item()
+            else:
+                matches_route = not mx.any(routes).item()
+            if not matches_route:
+                cached = None
+        if cached is None:
             cached = self.encode_images(pixel_values, **kwargs)
             if vision_cache is not None and image_key is not None:
                 mx.eval(cached)
