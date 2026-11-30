@@ -15,6 +15,7 @@ from transformers import PreTrainedTokenizer
 from .. import apc as _apc
 from .._generation_stream import on_generation_stream
 from ..kv_quant import from_legacy as kv_quant_from_legacy
+from ..kv_quant import kv_bits_for_model
 from ..models import cache
 from ..prompt_utils import apply_chat_template
 from ..speculative.utils import format_speculative_stats
@@ -1052,7 +1053,7 @@ def stream_generate(
                 kwargs.pop("cached_image_features", None)
                 apc_blocks_in_use = matched_blocks
                 _quant_policy = kv_quant_from_legacy(
-                    kwargs.get("kv_bits"),
+                    kv_bits_for_model(model, kwargs.get("kv_bits")),
                     kwargs.get("kv_quant_scheme"),
                     kwargs.get("kv_group_size", 64),
                     kwargs.get("kv_key_bits"),
