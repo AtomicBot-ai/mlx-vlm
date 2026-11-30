@@ -1,5 +1,4 @@
 import json
-import shutil
 import wave
 from io import BytesIO
 
@@ -175,9 +174,9 @@ def test_sanitizer_shifts_only_decoder_norms_and_is_idempotent(checkpoint):
     assert not model.quant_predicate("jev_decision_head.choice", None)
 
 
-@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="FFmpeg decodes file inputs")
-def test_pcm_duration_at_mel_hop_boundary(checkpoint):
+def test_pcm_duration_at_mel_hop_boundary(checkpoint, monkeypatch):
     _, processor = checkpoint
+    monkeypatch.setenv("PATH", "")
     source = BytesIO()
     with wave.open(source, "wb") as wav:
         wav.setparams((1, 2, 48000, 0, "NONE", ""))
@@ -188,6 +187,27 @@ def test_pcm_duration_at_mel_hop_boundary(checkpoint):
     features = processor.log_mel(clip)
     assert features.shape == (15, 128)
     np.testing.assert_allclose(np.array(features), -1.5, atol=1e-6)
+
+
+def test_stereo_wav_from_path_buffer_and_url(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    path = tmp_path / "stereo.wav"
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((2, 2, 16000, 0, "NONE", ""))
+        pcm = np.tile(np.array([4096, 12288], dtype="<i2"), (320, 1))
+        wav.writeframes(pcm.tobytes())
+    encoded = path.read_bytes()
+    response = Mock(content=encoded)
+    get = Mock(return_value=response)
+    monkeypatch.setattr("mlx_vlm.models.qwen_audio_jev.processing.requests.get", get)
+    url = "https://example.test/stereo.wav"
+    for source in (path, BytesIO(encoded), url):
+        samples = decode_audio(source)
+        assert samples.dtype == np.float32
+        assert samples.shape == (320,)
+        np.testing.assert_allclose(samples, 0.25, atol=1 / 32768)
+    get.assert_called_once_with(url, timeout=10)
 
 
 def test_named_decisions_and_mapping(checkpoint):

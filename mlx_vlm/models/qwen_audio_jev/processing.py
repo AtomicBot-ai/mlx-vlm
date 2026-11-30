@@ -1,5 +1,4 @@
 import json
-import subprocess
 import wave
 from io import BytesIO
 from pathlib import Path
@@ -7,6 +6,8 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 import requests
+from miniaudio import DecodeError
+from mlx_audio.audio_io import read as read_audio
 from mlx_audio.dsp import mel_filters
 from transformers import PreTrainedTokenizerFast
 
@@ -19,7 +20,7 @@ _SYSTEM = "You are an audio decision model. Base each answer on the supplied aud
 
 
 def decode_audio(source, *, streaming=False):
-    """Use Jev's FFmpeg mono mix and resampler. In-memory waveforms are 16 kHz."""
+    """Decode files and URLs to mono 16 kHz. In-memory waveforms are already 16 kHz."""
     if isinstance(source, (np.ndarray, mx.array)):
         samples = np.asarray(source, dtype=np.float32)
         if samples.ndim != 1:
@@ -33,50 +34,25 @@ def decode_audio(source, *, streaming=False):
             raise ValueError(f"Could not fetch Jev audio: {error}") from error
         source = BytesIO(response.content)
     if isinstance(source, BytesIO):
-        data, path = source.getvalue(), "pipe:0"
+        source = BytesIO(source.getvalue())
     elif isinstance(source, (str, Path)):
-        data, path = None, str(Path(source).expanduser().resolve())
+        source = str(Path(source).expanduser().resolve())
     else:
         raise ValueError("Expected an audio file, URL, or mono 16 kHz array")
 
     try:
-        result = subprocess.run(
-            [
-                "ffmpeg",
-                "-nostdin",
-                "-v",
-                "error",
-                "-threads",
-                "1",
-                "-protocol_whitelist",
-                "file" if data is None else "pipe",
-                "-i",
-                path,
-                "-map",
-                "0:a:0",
-                "-ac",
-                "1",
-                "-ar",
-                str(SAMPLE_RATE),
-                "-f",
-                "f32le",
-                "-",
-            ],
-            input=data,
-            capture_output=True,
-            check=True,
-            timeout=30,
+        samples, _ = read_audio(
+            source, dtype="float32", sample_rate=SAMPLE_RATE, nchannels=1
         )
-    except FileNotFoundError as error:
-        raise ValueError("Install FFmpeg to decode Jev audio files") from error
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-        raise ValueError("FFmpeg could not decode the Jev audio input") from error
-    samples = np.frombuffer(result.stdout, dtype="<f4")
+    except (DecodeError, OSError, RuntimeError) as error:
+        raise ValueError(f"Could not decode Jev audio: {error}") from error
     if not streaming:
         # The SDK trims a resampled PCM WAV to its declared duration. One
         # extra sample at a hop boundary changes the number of mel frames.
         try:
-            with wave.open(path if data is None else BytesIO(data)) as wav:
+            if isinstance(source, BytesIO):
+                source.seek(0)
+            with wave.open(source) as wav:
                 samples = samples[
                     : int(wav.getnframes() / wav.getframerate() * SAMPLE_RATE)
                 ]

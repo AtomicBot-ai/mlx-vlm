@@ -1,6 +1,6 @@
 # Qwen-Audio-3.1-Jev-Tiny
 
-Jev answers named questions about audio with three trained heads. Use `mlx_vlm.predict` for a complete clip or `JevStreamingSession` for incoming audio. The original 927M-parameter checkpoint loads directly on Apple silicon. File and URL inputs use FFmpeg. In-memory inputs are mono float waveforms sampled at 16 kHz. [Model card](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny)
+Jev answers named questions about audio with three trained heads. Use `mlx_vlm.predict` for a complete clip or `JevStreamingSession` for incoming audio. The original 927M-parameter checkpoint loads directly on Apple silicon. mlx-audio decodes file and URL inputs to mono 16 kHz. WAV, FLAC, and MP3 work without FFmpeg. In-memory inputs are mono float waveforms sampled at 16 kHz. [Model card](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny)
 
 ```python
 from mlx_vlm import load, predict
