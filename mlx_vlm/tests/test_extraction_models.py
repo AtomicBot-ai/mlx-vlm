@@ -2125,6 +2125,25 @@ def test_depth_pro_2_conv_checkpoint():
     )
 
 
+def test_depth_pro_2_quantized_focal_projection_matches_dense():
+    from mlx_vlm.models.depth_pro_2.encoder import PREFIX_TOKENS
+    from mlx_vlm.models.depth_pro_2.focal import FOVHead
+
+    mx.random.seed(0)
+    head = FOVHead(trunk_dim=16)
+    taps = [mx.random.normal((1, PREFIX_TOKENS + 4, 16)) for _ in range(4)]
+    quantized = head.proj.to_quantized(group_size=64, bits=8)
+
+    # Use the same decoded weights to isolate the effect of the input cast.
+    head.proj.weight = mx.dequantize(
+        quantized.weight, quantized.scales, quantized.biases, group_size=64, bits=8
+    )
+    expected = head(taps, grid=(2, 2))
+    head.proj = quantized
+    actual = head(taps, grid=(2, 2))
+    np.testing.assert_allclose(np.array(actual), np.array(expected), atol=1e-5)
+
+
 def test_depth_pro_2_converted_checkpoint_config(tmp_path):
     from mlx_vlm.models.depth_pro_2 import DepthPro2Processor
     from mlx_vlm.utils import load_processor

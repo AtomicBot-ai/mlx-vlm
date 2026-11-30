@@ -26,7 +26,7 @@ class FOVHead(nn.Module):
 
     def __call__(self, taps, grid):
         x = mx.concatenate([norm(t) for norm, t in zip(self.tap_norms, taps)], axis=-1)
-        x = self.proj(x.astype(self.proj.weight.dtype))
+        x = self.proj(x.astype(self.query.dtype))
         frames, _, dim = x.shape
         gh, gw = grid
         prefix = x[:, :PREFIX_TOKENS] + self.prefix_embed
