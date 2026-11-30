@@ -5921,3 +5921,58 @@ class TestResizeImageGuards:
     def test_small_image_upscale_behavior_is_unchanged(self):
         img = Image.new("RGB", (100, 150))
         assert resize_image(img, (320, 320)).size == (213, 320)
+
+
+@pytest.mark.parametrize("transform", ["keep_ratio", "squash", "center_crop"])
+def test_mistral_contrastive_processor_numpy_resize(transform):
+    from mlx_vlm.models.mistral_contrastive.processing_mistral_contrastive import (
+        MistralContrastiveImageProcessor,
+    )
+
+    processor = MistralContrastiveImageProcessor(size=56, transform=transform)
+    image = Image.new("RGB", (90, 20), (255, 0, 128))
+    values = processor(image, return_tensors="np")["pixel_values"][0]
+    assert values.shape == (3, 28 if transform == "keep_ratio" else 56, 56)
+    expected = (
+        np.array([1, 0, 128 / 255], np.float32) - [0.48145466, 0.4578275, 0.40821073]
+    ) / [0.26862954, 0.26130258, 0.27577711]
+    np.testing.assert_allclose(values[:, 0, 0], expected, atol=1e-6)
+    array = np.array(image).transpose(2, 0, 1)
+    np.testing.assert_array_equal(
+        values, processor(array, return_tensors="np")["pixel_values"][0]
+    )
+
+
+def test_mistral_contrastive_processor_roundtrip(tmp_path):
+    from tokenizers.processors import TemplateProcessing
+
+    from mlx_vlm.models.mistral_contrastive.processing_mistral_contrastive import (
+        MistralContrastiveImageProcessor,
+        MistralContrastiveProcessor,
+    )
+
+    tok = Tokenizer(
+        WordLevel(
+            {"[UNK]": 0, "<s>": 1, "</s>": 2, "hello": 3, "<pad>": 4}, unk_token="[UNK]"
+        )
+    )
+    tok.post_processor = TemplateProcessing(
+        single="<s> $A </s>", special_tokens=[("<s>", 1), ("</s>", 2)]
+    )
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=tok, bos_token="<s>", eos_token="</s>", pad_token="<pad>"
+    )
+    processor = MistralContrastiveProcessor(
+        tokenizer, MistralContrastiveImageProcessor(size=56)
+    )
+    processor.save_pretrained(tmp_path)
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "mistral_contrastive"})
+    )
+    restored = AutoProcessor.from_pretrained(tmp_path, trust_remote_code=False)
+    image = Image.new("RGB", (56, 28))
+    result = restored(text=["hello"], images=[image], videos=[[image, image]])
+    assert result["input_ids"].tolist() == [[1, 3, 2]]
+    assert result["pixel_values"][0].shape == (3, 28, 56)
+    assert result["video_pixel_values"][0].shape == (2, 3, 28, 56)
+    assert restored.image_processor.size == 56

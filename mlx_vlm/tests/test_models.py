@@ -8755,3 +8755,200 @@ class TestGraniteDocling:
             assert once[name].shape == value.shape, name
             assert np.array_equal(np.array(twice[name]), np.array(once[name])), name
         model.load_weights(list(once.items()), strict=True)
+
+
+@pytest.fixture
+def mistral_contrastive_model():
+    from mlx_vlm.models.mistral_contrastive import Model, ModelConfig
+
+    mx.random.seed(42)
+    return Model(
+        ModelConfig(
+            text_vocab_size=64,
+            text_dim=64,
+            text_head_dim=16,
+            text_num_attention_heads=4,
+            text_num_hidden_layers=2,
+            text_intermediate_size=128,
+            vision_dim=64,
+            vision_head_dim=16,
+            vision_num_attention_heads=4,
+            vision_num_hidden_layers=2,
+            vision_intermediate_size=128,
+            temporal_num_attention_heads=4,
+            temporal_num_hidden_layers=2,
+            projection_dim=32,
+        )
+    )
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+@pytest.mark.parametrize("geometry", [(1, 2, 3), (3, 4, 2)])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_mistral_contrastive_rotary(monkeypatch, dtype, geometry, fallback):
+    from mlx_vlm.models import rope_utils
+    from mlx_vlm.models.mistral_contrastive.mistral_contrastive import (
+        _rotary_cos_sin,
+        _spatial_angles,
+    )
+
+    if fallback:
+        monkeypatch.setattr(rope_utils, "_HAS_METAL", False)
+    batch, height, width = geometry
+    dim, heads = 16, 3
+    rng = np.random.default_rng(42)
+    q, k = (
+        mx.array(
+            rng.standard_normal((batch, height * width, heads, dim)), dtype
+        ).transpose(0, 2, 1, 3)
+        for _ in range(2)
+    )
+    angles = _spatial_angles(dim, height, width, 10000.0)
+    cos, sin = _rotary_cos_sin(angles, batch)
+    outputs = rope_utils.apply_rotary_pos_emb_even_odd(q, k, cos, sin)
+    freqs = 10000.0 ** (-np.arange(0, dim, 2, dtype=np.float32) / dim)
+    rows = np.repeat(np.arange(height), width)[:, None] * freqs[None, ::2]
+    cols = np.tile(np.arange(width), height)[:, None] * freqs[None, 1::2]
+    rotations = np.exp(1j * np.concatenate([rows, cols], axis=-1))
+    for source, actual in zip((q, k), outputs):
+        pairs = np.array(source.astype(mx.float32)).reshape(
+            batch, heads, height * width, dim // 2, 2
+        )
+        rotated = (pairs[..., 0] + 1j * pairs[..., 1]) * rotations
+        expected = np.stack([rotated.real, rotated.imag], axis=-1).reshape(source.shape)
+        expected = mx.array(expected, dtype).astype(mx.float32)
+        assert actual.dtype == dtype
+        np.testing.assert_allclose(
+            actual.astype(mx.float32),
+            expected,
+            atol=2e-6,
+            rtol=8e-3 if dtype == mx.bfloat16 else 2e-6,
+        )
+
+
+def test_mistral_contrastive_eos_pooling_and_padding(mistral_contrastive_model):
+    model = mistral_contrastive_model
+    solo = model(mx.array([[1, 7, 2]])).text_embeds
+    # Padding and tokens after the first EOS must not affect causal EOS pooling.
+    ids = mx.array([[1, 7, 2, 0, 0], [1, 7, 2, 9, 2]])
+    batch = model(
+        ids, attention_mask=mx.array([[1, 1, 1, 0, 0], [1, 1, 1, 1, 1]])
+    ).text_embeds
+    np.testing.assert_allclose(batch, mx.repeat(solo, 2, axis=0), atol=1e-5)
+    raw = model.get_text_features(ids, normalize=False)
+    np.testing.assert_allclose(
+        batch, raw / mx.linalg.norm(raw, axis=-1, keepdims=True), atol=1e-5
+    )
+    with pytest.raises(ValueError, match="eos_token_id"):
+        model(mx.array([[1, 3, 4]]))
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
+def test_mistral_contrastive_rms_norm(dtype):
+    from mlx_vlm.models.mistral_contrastive.mistral_contrastive import RMSNorm
+
+    norm = RMSNorm(64, 1e-5)
+    norm.weight = mx.linspace(0.1, 2.0, 64).astype(dtype)
+    x = mx.random.normal((3, 8, 64)).astype(dtype)
+    for scale in (1e-4, 1, 100):
+        value = x * scale
+        expected = (
+            mx.fast.rms_norm(value.astype(mx.float32), None, norm.eps).astype(dtype)
+            * norm.weight
+        )
+        actual = norm(value)
+        assert actual.dtype == dtype
+        np.testing.assert_array_equal(
+            actual.astype(mx.float32), expected.astype(mx.float32)
+        )
+
+
+def test_mistral_contrastive_images_video_and_logits(mistral_contrastive_model):
+    model = mistral_contrastive_model
+    images = [
+        mx.random.normal((3, 56, 84)),
+        mx.random.normal((3, 84, 56)),
+        mx.random.normal((3, 56, 84)),
+    ]
+    batch = model.get_image_features(images)
+    single = mx.concatenate([model.get_image_features(image[None]) for image in images])
+    np.testing.assert_allclose(batch, single, atol=1e-5)
+    clips = [mx.stack([images[0], images[2]]), images[1][None]]
+    video = model.get_video_features(clips)
+    assert video.shape == (2, 32) and video.dtype == mx.float32
+    np.testing.assert_allclose(mx.linalg.norm(video, axis=-1), [1, 1], atol=1e-5)
+    for key, values in [("pixel_values", images), ("video_pixel_values", clips)]:
+        output = model(mx.array([[1, 2]]), **{key: values})
+        visual = output.image_embeds if key == "pixel_values" else output.video_embeds
+        np.testing.assert_allclose(
+            output.logits_per_text,
+            mx.exp(model.logit_scale) * output.text_embeds @ visual.T,
+            atol=1e-5,
+        )
+    with pytest.raises(ValueError, match="multiples"):
+        model.get_image_features(mx.zeros((1, 3, 28, 30)))
+    with pytest.raises(ValueError, match="T > 0"):
+        model.get_video_features([mx.zeros((0, 3, 28, 28))])
+
+
+def test_mistral_contrastive_patch_unfold_order(mistral_contrastive_model):
+    merger = mistral_contrastive_model.vision_model.patch_merger
+    image = np.arange(4 * 6 * 64, dtype=np.float32).reshape(4, 6, 64)
+    # Independently enumerate channel-first 2x2 windows as torch.unfold does.
+    windows = np.stack(
+        [
+            image[y : y + 2, x : x + 2].transpose(2, 0, 1).reshape(-1)
+            for y in range(0, 4, 2)
+            for x in range(0, 6, 2)
+        ]
+    )
+    expected = windows @ np.array(merger.merging_layer.weight).T
+    actual = merger(mx.array(image.reshape(1, -1, 64)), 4, 6)
+    np.testing.assert_allclose(actual[0], expected, atol=1e-3, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "mode,bits,group_size",
+    [
+        (None, None, None),
+        ("affine", 4, 64),
+        ("affine", 5, 64),
+        ("affine", 6, 64),
+        ("affine", 8, 64),
+        ("mxfp4", 4, 32),
+        ("nvfp4", 4, 16),
+        ("mxfp8", 8, 32),
+    ],
+)
+def test_mistral_contrastive_checkpoint_roundtrip(
+    tmp_path, mistral_contrastive_model, mode, bits, group_size
+):
+    from mlx_vlm.quant_utils import quantize_model
+
+    model = mistral_contrastive_model
+    config = asdict(model.config)
+    weights = dict(tree_flatten(model.parameters()))
+    key = "vision_model.patch_conv.weight"
+    source = {**weights, key: weights[key].transpose(0, 3, 1, 2)}
+    once = model.sanitize(source)
+    np.testing.assert_array_equal(once[key], weights[key])
+    np.testing.assert_array_equal(model.sanitize(once)[key], weights[key])
+    if mode:
+        model, config = quantize_model(model, config, group_size, bits, mode=mode)
+        assert isinstance(
+            model.text_model.layers[0].self_attn.q_proj, nn.QuantizedLinear
+        )
+        assert isinstance(model.vision_model.layers[0].self_attn.q_proj, nn.Linear)
+        assert isinstance(model.temporal_encoder.blocks[0].q_proj, nn.Linear)
+        assert isinstance(model.text_model.text_projection, nn.Linear)
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters()))
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    restored = embedding_loader.load_embedding_model(tmp_path)
+    ids = mx.array([[1, 7, 2]])
+    np.testing.assert_array_equal(restored(ids).text_embeds, model(ids).text_embeds)
+    pixels = mx.zeros((1, 3, 28, 28))
+    np.testing.assert_array_equal(
+        restored.get_image_features(pixels), model.get_image_features(pixels)
+    )

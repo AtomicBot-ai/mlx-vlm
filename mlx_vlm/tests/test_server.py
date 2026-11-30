@@ -1757,7 +1757,7 @@ class TestEmbeddingEncoding:
         with (
             patch.object(server, "get_cached_model", return_value=(None, None)) as load,
             patch.object(embeddings, "_embed", return_value=(expected, 3)),
-            patch.object(embeddings, "_embed_image", return_value=(vectors[1], 4)),
+            patch.object(embeddings, "_embed_images", return_value=([vectors[1]], 4)),
         ):
             response = client.post("/v1/embeddings", json=body)
         assert response.status_code == 200
@@ -12053,3 +12053,214 @@ def test_responses_emit_real_prefill_progress_before_first_token(client):
     progress = [e for e in events if e.get("type") == "response.generation_progress"]
     assert progress[-1]["output_tokens"] == 1
     assert events[-1]["response"]["usage"]["output_tokens"] == 1
+
+
+@pytest.mark.parametrize("dual_encoder", [False, True])
+@pytest.mark.parametrize("output_kind", ["image", "text", "both"])
+def test_image_embedding_forward(monkeypatch, tmp_path, dual_encoder, output_kind):
+    image_path = tmp_path / "image.png"
+    Image.new("RGB", (56, 28)).save(image_path)
+    pixels = mx.zeros((3, 28, 56))
+    expected = mx.array([[0.6, 0.8]])
+    output = NS(text_embeds=mx.array([[0.8, 0.6]]))
+    if output_kind == "text":
+        output.image_embeds = None
+        output.text_embeds = expected
+    else:
+        output.image_embeds = expected
+        if output_kind == "image":
+            output.text_embeds = None
+    model = Mock(spec=["config"], return_value=output)
+    model.config = NS(image_token_index=10)
+    if dual_encoder:
+        model.is_dual_encoder = True
+
+    def processor(text, images, return_tensors, **kwargs):
+        assert text == (None if dual_encoder else "<image>")
+        assert len(images) == 1 and images[0].size == (56, 28)
+        assert return_tensors == "mlx"
+        inputs = {"pixel_values": [pixels]}
+        if text is not None:
+            inputs.update(
+                input_ids=np.array([[1, 10, 2, 0]]),
+                attention_mask=np.array([[1, 1, 1, 0]]),
+            )
+        return inputs
+
+    processor.image_processor = object()
+    template = Mock(return_value="<image>")
+    monkeypatch.setattr(embeddings, "get_chat_template", template)
+    vector, tokens = embeddings._embed_image(model, processor, str(image_path))
+    np.testing.assert_allclose(vector, [0.6, 0.8])
+    assert tokens == (0 if dual_encoder else 3)
+    model.assert_called_once()
+    inputs = model.call_args.kwargs
+    assert inputs["pixel_values"][0] is pixels
+    if dual_encoder:
+        template.assert_not_called()
+        assert "input_ids" not in inputs and inputs["attention_mask"] is None
+    else:
+        template.assert_called_once_with(
+            processor,
+            [{"role": "user", "content": [{"type": "image"}]}],
+            add_generation_prompt=True,
+        )
+        assert inputs["input_ids"].tolist() == [[1, 10, 2, 0]]
+        assert inputs["attention_mask"].tolist() == [[1, 1, 1, 0]]
+
+    model.return_value = NS(image_embeds=mx.zeros((2, 2)))
+    with pytest.raises(ValueError, match="one embedding per image"):
+        embeddings._embed_image(model, processor, str(image_path))
+
+
+@pytest.mark.parametrize("dual_encoder", [False, True])
+@pytest.mark.parametrize("encoding", ["float", "base64"])
+@pytest.mark.parametrize(
+    "batch_size,expected_batches",
+    [(None, [16, 1]), (1, [1] * 17), (4, [4, 4, 4, 4, 1]), (32, [17])],
+)
+def test_image_embedding_batches(
+    client, monkeypatch, tmp_path, dual_encoder, encoding, batch_size, expected_batches
+):
+    monkeypatch.setattr(server.runtime, "config", RuntimeConfig())
+    if batch_size is not None:
+        response = client.patch(
+            "/v1/settings", json={"embedding_image_batch_size": batch_size}
+        )
+        assert response.status_code == 200
+        assert response.json()["applied"] == {"embedding_image_batch_size": batch_size}
+    inputs, expected = [], []
+    for index in range(17):
+        path = tmp_path / f"{index}.png"
+        Image.new("RGB", (56, 28) if index % 2 else (28, 56), (index, 0, 0)).save(path)
+        inputs.append({"type": "image_url", "image_url": str(path)})
+        expected.append([float(index)])
+        if index in (0, 15):
+            inputs.append(str(index + 100))
+            expected.append([float(index + 100)])
+
+    batches = []
+
+    def processor(text, images, return_tensors, **kwargs):
+        assert text == (None if dual_encoder else "<image>")
+        assert return_tensors == "mlx"
+        batches.append(len(images))
+        values = {
+            "pixel_values": [
+                mx.full((3, image.height, image.width), image.getpixel((0, 0))[0])
+                for image in images
+            ]
+        }
+        if not dual_encoder:
+            values.update(
+                input_ids=np.array([[1, 10, 2]]), attention_mask=np.ones((1, 3))
+            )
+        return values
+
+    processor.image_processor = object()
+
+    def forward(**kwargs):
+        # A live change during inference applies to the next request.
+        server.runtime.config.apply_changes({"embedding_image_batch_size": 2})
+        values = mx.stack([image[0, 0, 0] for image in kwargs["pixel_values"]])[:, None]
+        return NS(image_embeds=values, text_embeds=None)
+
+    model = Mock(spec=["config", "is_dual_encoder"], side_effect=forward)
+    model.config = NS(image_token_index=10)
+    model.is_dual_encoder = dual_encoder
+    monkeypatch.setattr(embeddings, "get_chat_template", Mock(return_value="<image>"))
+    monkeypatch.setattr(
+        embeddings, "_embed", lambda model, processor, texts: ([[float(texts[0])]], 5)
+    )
+    with patch.object(server, "get_cached_model", return_value=(model, processor)):
+        response = client.post(
+            "/v1/embeddings",
+            json=dict(input=inputs, model="embedding", encoding_format=encoding),
+        )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    actual = [item["embedding"] for item in result["data"]]
+    if encoding == "base64":
+        actual = [
+            np.frombuffer(base64.b64decode(value), dtype="<f4").tolist()
+            for value in actual
+        ]
+    assert actual == expected
+    assert [item["index"] for item in result["data"]] == list(range(len(expected)))
+    tokens = 10 + (0 if dual_encoder else 3 * 17)
+    assert result["usage"] == dict(prompt_tokens=tokens, total_tokens=tokens)
+    assert batches == (expected_batches if dual_encoder else [1] * 17)
+    assert model.call_count == len(batches)
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, None, "bad"])
+def test_invalid_embedding_image_batch_size(client, monkeypatch, value):
+    monkeypatch.setattr(server.runtime, "config", RuntimeConfig())
+    before = client.get("/v1/settings").json()
+    response = client.patch("/v1/settings", json={"embedding_image_batch_size": value})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["applied"] == {}
+    assert body["rejected"][0]["name"] == "embedding_image_batch_size"
+    assert body["current"] == before["current"]
+    assert body["fingerprint"] == before["fingerprint"]
+    assert body["reload_kinds"] == []
+
+
+def test_live_embedding_image_batch_size(settings_client, monkeypatch):
+    client, generators = settings_client
+    monkeypatch.setenv("MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE", "4")
+    monkeypatch.setattr(server.runtime, "config", RuntimeConfig.from_env())
+    loaded = server.get_cached_model("demo")
+    before = client.get("/v1/settings").json()
+    assert before["current"]["embedding_image_batch_size"] == 4
+    body = client.patch("/v1/settings", json={"embedding_image_batch_size": 32}).json()
+    assert body["applied"] == {"embedding_image_batch_size": 32}
+    assert body["rejected"] == [] and body["reload_kinds"] == []
+    assert body["fingerprint"] == before["fingerprint"]
+    assert server.get_cached_model("demo") == loaded
+    assert len(generators) == 1 and not generators[0].stopped
+    restored = client.patch("/v1/settings", json={"op": "replace", "values": {}}).json()
+    assert restored["current"] == before["current"]
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "1.5", "bad"])
+def test_invalid_embedding_image_batch_size_environment(monkeypatch, value):
+    monkeypatch.setenv("MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE", value)
+    with pytest.raises(ValueError):
+        RuntimeConfig.from_env()
+
+
+@pytest.mark.parametrize(
+    "environment,option,expected",
+    [
+        (None, None, 16),
+        ("4", None, 4),
+        ("4", "32", 32),
+        (None, "0", None),
+        (None, "-1", None),
+        (None, "1.5", None),
+    ],
+)
+def test_embedding_image_batch_size_cli(monkeypatch, environment, option, expected):
+    monkeypatch.setattr(server.runtime, "config", RuntimeConfig())
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["mlx_vlm.server"]
+        + ([] if option is None else ["--embedding-image-batch-size", option]),
+    )
+    with patch.dict(os.environ), patch.object(cli.uvicorn, "run") as run:
+        os.environ.pop("MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE", None)
+        if environment is not None:
+            os.environ["MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE"] = environment
+        if expected is None:
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+            assert exc.value.code == 2
+            run.assert_not_called()
+        else:
+            cli.main()
+            assert os.environ["MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE"] == str(expected)
+            assert server.runtime.config.embedding_image_batch_size == expected
+            run.assert_called_once()
