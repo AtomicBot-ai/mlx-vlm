@@ -1812,14 +1812,14 @@ def _write_ple_checkpoint(path, shard_rows, quantization, width=160):
     resident = []
     for shard, rows in enumerate(shard_rows):
         prefix = f"{_PLE_PREFIX}.{shard}"
-        table = mx.random.normal((rows, width), key=mx.random.key(shard))
-        weight, scales, biases = mx.quantize(table, **quantization)
-        scales, biases = scales.astype(mx.bfloat16), biases.astype(mx.bfloat16)
-        tensors[f"{prefix}.weight"] = weight
-        tensors[f"{prefix}.scales"] = scales
-        tensors[f"{prefix}.biases"] = biases
+        table = mx.random.normal(
+            (rows, width), dtype=mx.bfloat16, key=mx.random.key(shard)
+        )
+        params = mx.quantize(table, **quantization)
+        for name, tensor in zip(("weight", "scales", "biases"), params):
+            tensors[f"{prefix}.{name}"] = tensor
         config["quantization"][prefix] = quantization
-        resident.append(mx.dequantize(weight, scales, biases, **quantization))
+        resident.append(mx.dequantize(*params, **quantization))
     mx.save_safetensors(str(path / "model.safetensors"), tensors)
     (path / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": {key: "model.safetensors" for key in tensors}})
@@ -1858,6 +1858,21 @@ def test_qwen4_exp_external_ple_matches_resident_dequantization(tmp_path, bits, 
         np.testing.assert_array_equal(np.asarray(actual.astype(mx.float32)), expected)
     assert store.stats.cache_misses == 6
     assert store.stats.bytes_read == 6 * row_bytes
+
+
+@pytest.mark.parametrize(
+    "prepare", [build_quantized_ple_manifest, materialize_interleaved_ple_store]
+)
+def test_qwen4_exp_external_ple_rejects_48_wide_nvfp4_rows(tmp_path, prepare):
+    quantization = {"bits": 4, "group_size": 16, "mode": "nvfp4"}
+    source = tmp_path / "source"
+    _write_ple_checkpoint(source, (4,), quantization, width=48)
+    manifest_path = tmp_path / "store" / "ple-store.json"
+
+    with pytest.raises(ValueError, match="row_width divisible by 32"):
+        prepare(source, manifest_path)
+
+    assert not manifest_path.exists()
 
 
 def test_qwen4_exp_external_ple_rejects_unsupported_quantization(tmp_path):

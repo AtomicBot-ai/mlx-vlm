@@ -40,6 +40,14 @@ def _quantization_layout(quantization):
         raise ValueError(f"unsupported PLE quantization: {quantization}") from error
 
 
+def _row_alignment(quantization):
+    # MLX CPU dequantizes NVFP4 in blocks of four uint32 words (32 values).
+    # A single selected row must contain a whole number of these blocks.
+    if quantization["mode"] == "nvfp4":
+        return 32
+    return int(quantization["group_size"])
+
+
 @dataclass(frozen=True)
 class LookupStats:
     lookups: int
@@ -84,8 +92,9 @@ class QuantizedMMapNGramEmbedding:
         if not source_root.is_absolute():
             source_root = (manifest_path.parent / source_root).resolve()
         self.row_width = int(manifest["row_width"])
-        if self.row_width <= 0 or self.row_width % self._group_size:
-            raise ValueError("row_width must be positive and divisible by group_size")
+        alignment = _row_alignment(self.quantization)
+        if self.row_width <= 0 or self.row_width % alignment:
+            raise ValueError(f"row_width must be positive and divisible by {alignment}")
         # MLX packs each row as a dense little-endian bit stream of uint32 words.
         self._packed_bytes = self.row_width * self._bits // 8
 
@@ -425,10 +434,14 @@ def build_quantized_ple_manifest(model_path, output_path, *, cache_rows=0):
         weight = tensors["weight"]
         bits = int(current_quantization["bits"])
         group_size = int(current_quantization["group_size"])
+        alignment = _row_alignment(current_quantization)
         if len(weight["shape"]) != 2 or int(weight["shape"][1]) * 32 % (
-            bits * group_size
+            bits * alignment
         ):
-            raise ValueError(f"PLE tensor {prefix!r} has an invalid shape layout")
+            raise ValueError(
+                f"PLE tensor {prefix!r} has an invalid shape layout: "
+                f"expected 2D weights with row_width divisible by {alignment}"
+            )
         row_count = int(weight["shape"][0])
         row_width = int(weight["shape"][1]) * 32 // bits
         groups = row_width // group_size
