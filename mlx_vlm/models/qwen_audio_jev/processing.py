@@ -7,11 +7,13 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 import requests
+from mlx_audio.dsp import mel_filters
 from transformers import PreTrainedTokenizerFast
 
 from ..base import install_auto_processor_patch
 
 SAMPLE_RATE = 16000
+N_FFT = 400
 CHUNK_SAMPLES = 2560
 _SYSTEM = "You are an audio decision model. Base each answer on the supplied audio."
 
@@ -84,11 +86,15 @@ def decode_audio(source, *, streaming=False):
 
 
 class JevProcessor:
-    def __init__(self, tokenizer, filters, max_length=2048):
+    def __init__(self, tokenizer, filters=None, max_length=2048):
         self.tokenizer = tokenizer
-        self.filters = filters
+        if filters is None:
+            filters = mel_filters(
+                SAMPLE_RATE, N_FFT, 128, norm="slaney", mel_scale="slaney", precise=True
+            )
+        self.filters = np.asarray(filters)
         self.max_length = max_length
-        self.window = np.hanning(401)[:-1].astype(np.float32)
+        self.window = np.hanning(N_FFT + 1)[:-1].astype(np.float32)
         self.audio_start = self._token("<|audio_start|>")
         self.audio_end = self._token("<|audio_end|>")
         self.decide = self._token("<decide>")
@@ -103,22 +109,20 @@ class JevProcessor:
     @classmethod
     def from_pretrained(cls, path, **kwargs):
         tokenizer = PreTrainedTokenizerFast.from_pretrained(path)
-        with np.load(Path(path) / "mel_filters.npz") as filters:
-            return cls(tokenizer, filters["mel_128"], kwargs.get("max_length", 2048))
+        return cls(tokenizer, max_length=kwargs.get("max_length", 2048))
 
     def save_pretrained(self, path):
         self.tokenizer.save_pretrained(path)
-        np.savez_compressed(Path(path) / "mel_filters.npz", mel_128=self.filters)
 
     def log_mel(self, waveform):
         """Centered Whisper STFT, dropping the final frame as in the Jev frontend."""
         x = np.asarray(waveform, dtype=np.float32)
-        if x.ndim != 1 or len(x) <= 200 or not np.isfinite(x).all():
+        if x.ndim != 1 or len(x) <= N_FFT // 2 or not np.isfinite(x).all():
             raise ValueError(
                 "Expected finite mono 16 kHz audio longer than 200 samples"
             )
         frames = np.lib.stride_tricks.sliding_window_view(
-            np.pad(x, 200, mode="reflect"), 400
+            np.pad(x, N_FFT // 2, mode="reflect"), N_FFT
         )
         frames = frames[::160][:-1]
         power = np.abs(np.fft.rfft(frames * self.window)) ** 2

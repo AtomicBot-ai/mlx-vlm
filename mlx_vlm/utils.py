@@ -386,7 +386,6 @@ def get_model_path(
                     "*.py",
                     "*.model",
                     "*.tiktoken",
-                    "mel_filters.npz",
                     "*.txt",
                     "*.jinja",
                 ],

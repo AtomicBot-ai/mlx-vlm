@@ -81,13 +81,26 @@ def checkpoint(tmp_path_factory):
     tokenizer = PreTrainedTokenizerFast(
         tokenizer_object=backend, eos_token="<|im_end|>"
     )
-    JevProcessor(tokenizer, np.eye(128, 201, dtype=np.float32)).save_pretrained(path)
+    JevProcessor(tokenizer).save_pretrained(path)
+    assert not (path / "mel_filters.npz").exists()
     mx.random.seed(543)
     model = Model(ModelConfig.from_dict(config))
     mx.save_safetensors(
         str(path / "model.safetensors"), dict(tree_flatten(model.parameters()))
     )
     return load(str(path))
+
+
+def test_generated_filterbank_matches_jev(checkpoint):
+    _, processor = checkpoint
+    assert processor.filters.shape == (128, 201)
+    # Coefficients sampled from the published mel_128 bank, from low to high Hz.
+    np.testing.assert_allclose(
+        processor.filters[[0, 15, 55, 127], [1, 9, 35, 195]],
+        [0.012373987, 0.016933776, 0.008514906, 0.005041602],
+        rtol=0,
+        atol=1e-7,
+    )
 
 
 def test_prompt_and_window_lengths(checkpoint):
