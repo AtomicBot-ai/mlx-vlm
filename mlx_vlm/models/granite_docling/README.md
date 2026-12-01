@@ -1,4 +1,4 @@
-# Granite for Docling
+# Granite Docling V2
 
 Support for the `granite_docling` architecture
 (`GraniteDoclingForConditionalGeneration`). The model converts a page image to
@@ -9,23 +9,23 @@ connector with fixed 2D positions, and a Granite text decoder. The connector
 also makes DeepStack features, which are added to the image tokens after the
 first decoder layers.
 
-Supported checkpoints:
+| MLX checkpoint | Precision | Vision routing |
+| --- | --- | --- |
+| [`ibm-granite/granite-docling-v2-2b-mlx`](https://huggingface.co/ibm-granite/granite-docling-v2-2b-mlx) | 8-bit | Fixed |
+| [`ibm-granite/granite-docling-v2-500m-mlx`](https://huggingface.co/ibm-granite/granite-docling-v2-500m-mlx) | BF16 | Coarse or fine, with a density router |
 
-- [`ibm-granite/granite-for-docling-2b`](https://huggingface.co/ibm-granite/granite-for-docling-2b)
-- `ibm-granite/granite-for-docling-500m` (fine connector path and density router)
+For custom quantization with `mlx_vlm.convert`, use IBM's original checkpoints.
+[2B source weights](https://huggingface.co/ibm-granite/granite-docling-v2-2b) · [500M source weights](https://huggingface.co/ibm-granite/granite-docling-v2-500m)
 
 The local Granite Docling processor uses Pillow for page tiling and resizing.
 
 ## Usage
 
-```sh
-python -m mlx_vlm.convert \
-  --hf-path ibm-granite/granite-for-docling-2b \
-  --mlx-path ./granite-for-docling-2b-8bit \
-  -q --q-bits 8
+Pass either MLX repo ID directly to `--model` or to `mlx_vlm.load()` in Python.
 
+```sh
 python -m mlx_vlm.generate \
-  --model ./granite-for-docling-2b-8bit \
+  --model ibm-granite/granite-docling-v2-2b-mlx \
   --image page.png --prompt "<doclang>" \
   --max-tokens 4096 --temperature 0
 ```
@@ -39,7 +39,7 @@ The 500M checkpoint has a fine connector path, which gives four times as many
 image tokens per tile, for dense pages. Ask the processor for it:
 
 ```sh
-python -m mlx_vlm.generate --model ./granite-for-docling-500m-mlx \
+python -m mlx_vlm.generate --model ibm-granite/granite-docling-v2-500m-mlx \
   --image page.png --prompt "<doclang>" --max-tokens 4096 --temperature 0 \
   --processor-kwargs '{"fine_route": true}'
 ```
@@ -53,20 +53,22 @@ path.
 
 ## Speculative decoding
 
-Checkpoints with `mtp.layers.*` tensors have multi-token prediction heads.
+Both MLX checkpoints include multi-token prediction heads in the `mtp/` directory.
 They draft up to three tokens for each step of the model. The model verifies
 the draft tokens, so greedy output does not change, except when two tokens
-are equal within the precision of the weights. Give the original checkpoint as
-the draft model:
+are equal within the precision of the weights. To use the 2B draft model,
+download the checkpoint and point `--draft-model` at its `mtp/` directory.
 
 ```sh
-python -m mlx_vlm.generate --model ./granite-for-docling-2b-8bit \
-  --draft-model ibm-granite/granite-for-docling-2b \
+hf download ibm-granite/granite-docling-v2-2b-mlx --local-dir ./granite-docling-v2-2b-mlx
+python -m mlx_vlm.generate --model ./granite-docling-v2-2b-mlx \
+  --draft-model ./granite-docling-v2-2b-mlx/mtp \
   --image page.png --prompt "<doclang>" --max-tokens 4096 --temperature 0
 ```
 
-`mlx_vlm.convert --mtp` also writes the heads to `<mlx-path>-mtp`, which you
-can give as the draft model.
+For an original checkpoint with embedded `mtp.layers.*` tensors, you can pass
+its repo ID as the draft model. `mlx_vlm.convert --mtp` also writes the heads
+to `<mlx-path>-mtp`, which you can give as the draft model.
 
 The gain is largest for greedy decoding of one page at a time. In a batch,
 each page accepts its own number of draft tokens, but the gain is smaller.
