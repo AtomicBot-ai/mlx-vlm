@@ -18,6 +18,7 @@ class MessageFormat(Enum):
     IMAGE_TOKEN_PIPE = "image_token_pipe"
     IMAGE_PATCH_TOKEN = "image_patch_token"
     START_IMAGE_TOKEN = "start_image_token"
+    IMAGE_TOKEN_SPACE = "image_token_space"
     IMAGE_TOKEN_NEWLINE = "image_token_newline"
     SINGLE_IMAGE_TOKEN = "single_image_token"
     IMAGE_TOKEN_WRAPPED = "image_token_wrapped"
@@ -115,6 +116,7 @@ MODEL_CONFIG = {
     "deepseek_vl_v2": MessageFormat.IMAGE_TOKEN_NEWLINE,
     "deepseekocr_2": MessageFormat.IMAGE_TOKEN_NEWLINE,
     "deepseekocr": MessageFormat.IMAGE_TOKEN_NEWLINE,
+    "unlimited_svg": MessageFormat.IMAGE_TOKEN_SPACE,
     "unlimited-ocr": MessageFormat.SINGLE_IMAGE_TOKEN,
     "phi4-siglip": MessageFormat.IMAGE_TOKEN_NEWLINE,
     "hunyuan_vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
@@ -415,6 +417,9 @@ class MessageFormatter:
             MessageFormat.START_IMAGE_TOKEN: partial(
                 self._format_with_token, token="<start_of_image>", image_first=False
             ),
+            MessageFormat.IMAGE_TOKEN_SPACE: partial(
+                self._format_with_token, token="<image> ", preserve_inline_images=True
+            ),
             MessageFormat.IMAGE_TOKEN_NEWLINE: partial(
                 self._format_with_token, token="<image>\n"
             ),
@@ -585,16 +590,26 @@ class MessageFormatter:
         token: str,
         image_first: bool = True,
         repeat_image_token: bool = True,
+        preserve_inline_images: bool = False,
         **kwargs,
     ) -> Dict[str, Any]:
         """Format with image tokens in the text."""
+        # A literal placeholder can accompany the corresponding image part.
+        inline_images = (
+            extract_text_from_content(prompt).count(token.rstrip())
+            if preserve_inline_images
+            else 0
+        )
         parts, explicit_images = self._content_parts(
             prompt,
             str,
-            lambda i: token if repeat_image_token or i == 0 else "",
+            lambda i: (
+                token if i >= inline_images and (repeat_image_token or i == 0) else ""
+            ),
             role == "user" and not skip_image_token,
         )
         content = "".join(parts)
+        explicit_images = max(explicit_images, inline_images)
 
         if role == "user" and not skip_image_token and num_images > 0:
             missing = num_images - explicit_images
@@ -1028,6 +1043,8 @@ def apply_chat_template(
 
     config = config if isinstance(config, dict) else config.__dict__
     model_type = config["model_type"]
+    if "UnlimitedSVGForCausalLM" in (config.get("architectures") or ()):
+        model_type = "unlimited_svg"
 
     # Use standard formatting for text-only models.
     if model_type.lower() not in MODEL_CONFIG:

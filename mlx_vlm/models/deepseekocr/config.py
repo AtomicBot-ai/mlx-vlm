@@ -111,6 +111,7 @@ class ModelConfig(BaseModelConfig):
     global_view_pos: str = "head"
     eos_token_id: Optional[List[int]] = None
     quantization: Optional[Dict] = None
+    architectures: Optional[List[str]] = None
 
     @classmethod
     def from_dict(cls, params):

@@ -6566,6 +6566,7 @@ def test_get_model_and_args_routes_deepseekocr_and_unlimited_svg(config, expecte
 
 def test_deepseek_ocr_processor_inference_mode_only_strips_eos():
     from PIL import Image
+
     from mlx_vlm.models.deepseekocr.processing_deepseekocr import (
         DeepseekOCRProcessor,
         ImageTransform,
@@ -6619,26 +6620,44 @@ def test_deepseek_ocr_processor_inference_mode_only_strips_eos():
 def test_deepseek_ocr_sam_chunked_attention_matches_unchunked():
     sam_mod = importlib.import_module("mlx_vlm.models.deepseekocr.sam")
     mx.random.seed(0)
-    attn = sam_mod.Attention(dim=48, num_heads=2, use_rel_pos=True, input_size=(34, 34))
-    x = mx.random.normal((1, 34, 34, 48)).astype(mx.bfloat16)  # 1156 > 1024 triggers chunking
+    attn = sam_mod.Attention(
+        dim=128, num_heads=2, use_rel_pos=True, input_size=(34, 34)
+    )
+    attn.rel_pos_h = mx.random.normal(attn.rel_pos_h.shape)
+    attn.rel_pos_w = mx.random.normal(attn.rel_pos_w.shape)
+    attn.set_dtype(mx.bfloat16)
+    x = mx.random.normal((1, 34, 34, 128)).astype(mx.bfloat16)
     chunked = attn(x)
+    compiled = mx.compile(attn)(x)
 
     # Reference unchunked calculation
     B, H, W, _ = x.shape
     qkv = attn.qkv(x).reshape(B, H * W, 3, attn.num_heads, -1).transpose(2, 0, 3, 1, 4)
     q, k, v = qkv.reshape(3, B * attn.num_heads, H * W, -1)
-    rel_h, rel_w = sam_mod.add_decomposed_rel_pos(q, attn.rel_pos_h, attn.rel_pos_w, (H, W), (H, W))
+    rel_h, rel_w = sam_mod.add_decomposed_rel_pos(
+        q, attn.rel_pos_h, attn.rel_pos_w, (H, W), (H, W)
+    )
     q = q.reshape(B, attn.num_heads, H * W, -1)
     k = k.reshape(B, attn.num_heads, H * W, -1)
     v = v.reshape(B, attn.num_heads, H * W, -1)
-    rel_h = rel_h.reshape(B, attn.num_heads, rel_h.shape[1], rel_h.shape[2], rel_h.shape[3])
-    rel_w = rel_w.reshape(B, attn.num_heads, rel_w.shape[1], rel_w.shape[2], rel_w.shape[3])
+    rel_h = rel_h.reshape(
+        B, attn.num_heads, rel_h.shape[1], rel_h.shape[2], rel_h.shape[3]
+    )
+    rel_w = rel_w.reshape(
+        B, attn.num_heads, rel_w.shape[1], rel_w.shape[2], rel_w.shape[3]
+    )
     bias = (rel_h + rel_w).reshape(B, attn.num_heads, H * W, H * W)
     ref = mx.fast.scaled_dot_product_attention(q, k, v, scale=attn.scale, mask=bias)
-    ref = attn.proj(ref.reshape(B, attn.num_heads, H, W, -1).transpose(0, 2, 3, 1, 4).reshape(B, H, W, -1))
+    ref = attn.proj(
+        ref.reshape(B, attn.num_heads, H, W, -1)
+        .transpose(0, 2, 3, 1, 4)
+        .reshape(B, H, W, -1)
+    )
 
-    mx.eval(chunked, ref)
-    np.testing.assert_array_equal(np.array(chunked.astype(mx.float32)), np.array(ref.astype(mx.float32)))
+    for actual in (chunked, compiled):
+        np.testing.assert_array_equal(
+            np.array(actual.astype(mx.float32)), np.array(ref.astype(mx.float32))
+        )
 
 
 def test_unlimited_ocr_clip_norm_default():

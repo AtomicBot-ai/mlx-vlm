@@ -1161,6 +1161,85 @@ def test_nemotron_parse_packed_page_geometry_and_patch_order():
     equal(inputs["pixel_values"][0], expected[:, :16, :16].reshape(-1))
 
 
+@pytest.mark.parametrize("saved_template", ["default", "legacy", "custom"])
+def test_deepseek_ocr_checkpoint_chat_template(tmp_path, saved_template):
+    from mlx_vlm.models.deepseekocr import DeepseekOCRProcessor
+
+    _write_configs(
+        tmp_path,
+        config={
+            "model_type": "deepseek_vl_v2",
+            "architectures": ["DeepseekOCRForCausalLM"],
+        },
+        processor_config={
+            "candidate_resolutions": [[64, 64]],
+            "patch_size": 16,
+            "downsample_ratio": 4,
+        },
+    )
+    fast_tokenizer(("[UNK]", "[PAD]", "<image>")).save_pretrained(tmp_path)
+    if saved_template == "legacy":
+        (tmp_path / "chat_template.jinja").write_text(
+            "{% for message in messages %}{% if message['role'] == 'user' %}"
+            "{% elif message['role'] == 'assistant' %}{% endif %}{{message['content']}} "
+            "{% endfor %}{% if add_generation_prompt %}{% endif %}"
+        )
+    elif saved_template == "custom":
+        (tmp_path / "chat_template.jinja").write_text(
+            "custom {{ messages[-1].content }}"
+        )
+
+    processor = load_processor(tmp_path, add_detokenizer=False, trust_remote_code=False)
+    assert isinstance(processor, DeepseekOCRProcessor)
+    messages = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "second "},
+    ]
+    rendered = processor.apply_chat_template(messages, tokenize=False)
+    assert rendered == (
+        "custom second " if saved_template == "custom" else "first second "
+    )
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "SVG:",
+        "<image> SVG:",
+        _message({"type": "image_url"}, {"type": "text", "text": "SVG:"}),
+        _message({"type": "image_url"}, {"type": "text", "text": "<image> SVG:"}),
+    ],
+)
+def test_unlimited_svg_formats_one_image_for_generation(prompt):
+    from mlx_vlm.models.deepseekocr import DeepseekOCRProcessor, ModelConfig
+
+    config = ModelConfig.from_dict(
+        {
+            "model_type": "deepseek_vl_v2",
+            "architectures": ["UnlimitedSVGForCausalLM", "DeepseekOCRForCausalLM"],
+            "vision_config": {"model_type": "vision"},
+            "projector_config": {},
+            "text_config": {},
+        }
+    )
+    processor = DeepseekOCRProcessor(
+        tokenizer=fast_tokenizer(("[UNK]", "[PAD]", "<image>", " SVG:"), split=False),
+        candidate_resolutions=[[64, 64]],
+        patch_size=16,
+        downsample_ratio=4,
+    )
+    rendered = apply_chat_template(processor, config, prompt, num_images=1)
+    assert rendered == "<image> SVG:"
+    result = processor(
+        text=rendered,
+        images=[Image.new("RGB", (64, 64))],
+        base_size=64,
+        image_size=64,
+        cropping=False,
+    )
+    assert result["input_ids"].tolist() == [[0, 2, 2, 2, 3]]
+
+
 def test_unlimited_ocr_default_chat_template_omits_trailing_space():
     Template = pytest.importorskip("jinja2").Template
     p = object.__new__(c.ocr)
