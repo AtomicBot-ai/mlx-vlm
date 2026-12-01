@@ -606,8 +606,8 @@ Use `--state-file request.txt` for UTF-8 text and `--questions-file questions.js
 for named questions. `mlx_vlm.decide` runs the same command.
 
 Models that read images take a repeatable `--image`, and models that read
-speech take one `--audio` (each a path or URL). The state is optional when
-media are given:
+speech take `--audio` (a path or URL). Jev Tiny accepts a second `--audio` for
+comparisons. The state is optional when media are given:
 
 ```sh
 python -m mlx_vlm decide --model LiquidAI/d1-omni-600M \
@@ -637,6 +637,9 @@ Both interfaces return the shared `predict()` result and preserve model-specific
 scoring. Decider, Laya, [d1-3B](mlx_vlm/models/d1/README.md), and
 [d1-omni-600M](mlx_vlm/models/d1_omni/README.md) support `choice`, `bool`, and
 `score`; the two LiquidAI d1 models also read images, and d1-omni reads speech.
+[Qwen-Audio-3.1-Jev-Tiny](mlx_vlm/models/qwen_audio_jev/README.md) supports
+these three decision types for audio and emits a decision every 160 ms in
+streaming mode.
 Consult each model's README for criteria and calibration details.
 
 ### Server (FastAPI)
