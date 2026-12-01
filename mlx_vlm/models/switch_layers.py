@@ -456,6 +456,18 @@ class MoE(nn.Module):
         return output
 
 
+def _pad_for_sorted_qmm(rows, local, num_experts):
+    """Pad with zero rows up to where gather_qmm takes its sorted kernel: 16
+    routes and four per expert (gather_qmm_rhs in MLX's quantized.cpp). The
+    caller drops the padded outputs."""
+    pad = max(16, 4 * num_experts) - len(local)
+    if pad <= 0:
+        return rows, local
+    local = np.concatenate([local, np.full(pad, num_experts - 1)])
+    rows = mx.concatenate([rows, mx.zeros((pad, *rows.shape[1:]), rows.dtype)])
+    return rows, local
+
+
 class OffloadedSwitchGLU(nn.Module):
     """Drop-in for ``SwitchGLU``/``InklingSwitchGLU``: computes only the
     router-selected experts, paged from an on-disk :class:`ExpertStore`
@@ -501,7 +513,9 @@ class OffloadedSwitchGLU(nn.Module):
         self.gate_scale, self.out_scale = gate_scale, out_scale
         self.gate_bias, self.up_bias, self.down_bias = gate_bias, up_bias, down_bias
 
-    def _apply_selected(self, x, experts, local_indices, selected):
+    def _apply_selected(
+        self, x, experts, local_indices, selected, sorted_indices=False
+    ):
         """Batch a bounded set of experts into three gathered projections."""
         experts = [int(j) for j in experts]
         routed_experts = mx.array(experts)[local_indices]
@@ -520,6 +534,7 @@ class OffloadedSwitchGLU(nn.Module):
                     value.astype(compute_dtype),
                     weight.astype(compute_dtype).swapaxes(-1, -2),
                     rhs_indices=local_indices,
+                    sorted_indices=sorted_indices,
                 ).astype(dtype)
             else:
                 group_size, bits, mode = quant
@@ -564,6 +579,7 @@ class OffloadedSwitchGLU(nn.Module):
                     bits=bits,
                     mode=mode,
                     global_scale=global_scale,
+                    sorted_indices=sorted_indices,
                 )
                 if has_global_scale and not fused_scale:
                     # Global factors can be scalars or one value per output row.
@@ -595,7 +611,32 @@ class OffloadedSwitchGLU(nn.Module):
             output *= self.out_scale[routed_experts][:, None, None].astype(output.dtype)
         return output.squeeze(-2).astype(x.dtype)
 
+    def _resident_uses_sorted_kernel(self, x, idx, quantized):
+        """Whether SwitchGLU would run the sorted (rhs) gather kernel here.
+
+        SwitchGLU sorts routes for a prefill-sized call. Quantized gather_qmm
+        then takes the sorted kernel only when there are at least four routes
+        per stacked expert; otherwise it computes row by row, like the
+        unsorted grouped path below. Unquantized gather_mm always takes the
+        sorted kernel once routes are sorted.
+        """
+        # Keep in sync with SwitchGLU.__call__; short decode blocks use its
+        # exact per-position kernels instead.
+        if idx.size < 64 or (x.ndim == 3 and 1 < x.shape[1] <= DECODE_BLOCK_SIZE):
+            return False
+        return not quantized or idx.size // self.store.num_experts >= 4
+
     def __call__(self, x, indices) -> mx.array:
+        if (
+            not self.training
+            and x.ndim == 3
+            and 1 < x.shape[1] <= DECODE_BLOCK_SIZE
+            and x.shape[0] * indices.shape[-1] >= 64
+        ):
+            from .linear import tokenwise
+
+            # SwitchGLU computes such a decode block one position at a time.
+            return tokenwise(self, x, indices)
         lead, D = x.shape[:-1], x.shape[-1]
         K = indices.shape[-1]
         xf = x.reshape(-1, D)
@@ -616,6 +657,24 @@ class OffloadedSwitchGLU(nn.Module):
         if N == 1:
             local = mx.array(np.searchsorted(uniq, idx[0]), dtype=mx.uint32)
             return self._apply_selected(xf, uniq, local, selected).reshape(*lead, K, D)
+        quantized = selected[int(uniq[0])][0][1] is not None
+        if self._resident_uses_sorted_kernel(x, idx, quantized):
+            # Match SwitchGLU's prefill: sort the routes the same way and keep
+            # eight experts per group, so each group is a contiguous slice.
+            xs, sidx, inv_order = _gather_sort(mx.expand_dims(xf, -2), mx.array(idx))
+            sidx = np.asarray(sidx)
+            parts = []
+            for start in range(0, len(uniq), 8):
+                group = uniq[start : start + 8]
+                lo, hi = map(int, np.searchsorted(sidx, [group[0], group[-1] + 1]))
+                rows, local = xs[lo:hi], np.searchsorted(group, sidx[lo:hi])
+                if quantized:
+                    rows, local = _pad_for_sorted_qmm(rows, local, len(group))
+                local = mx.array(local, dtype=mx.uint32)
+                y = self._apply_selected(rows, group, local, selected, True)
+                parts.append(y[: hi - lo])
+            out = _scatter_unsort(mx.concatenate(parts), inv_order, idx.shape)
+            return out.reshape(*lead, K, D)
         # Prefill touches many experts. Bound temporary stacked weights to eight
         # experts rather than materializing an entire layer's batched weights.
         for start in range(0, len(uniq), 8):
