@@ -52,6 +52,59 @@ from mlx_vlm.utils import (
 )
 
 
+def test_minicpm5_moe_draft_verification_and_rollback():
+    module, config = regression_config(model_case("minicpm5_moe"))
+    model = module.Model(config).language_model
+    tokens = mx.array([[1, 2, 3, 4, 5]])
+    cache = model.make_cache()
+    model(tokens[:, :2], cache=cache)
+    verified = model(
+        tokens[:, 2:], cache=cache, capture_layer_ids=[0, 2], speculative_verify=True
+    )
+
+    # DSpark is trained on the selected decoder outputs before the final norm.
+    hidden = model.model.embed_tokens(tokens)
+    mask = create_attention_mask(hidden, None)
+    for idx, layer in enumerate(model.layers):
+        hidden = layer(hidden, mask, None)
+        if idx in (0, 2):
+            assert mx.allclose(
+                verified.hidden_states[idx // 2], hidden[:, 2:], atol=1e-5
+            )
+
+    # Keep the anchor and one draft token, then append a different token.
+    model.rollback_speculative_cache(
+        cache, verified.gdn_states, accepted=1, block_size=3
+    )
+    assert all(entry.offset == 4 for entry in cache)
+    actual = model(mx.array([[6]]), cache=cache).logits
+    expected = model(mx.array([[1, 2, 3, 4, 6]])).logits
+    assert mx.allclose(actual, expected[:, -1:], atol=1e-5)
+
+
+def test_minicpm5_moe_group_routing_and_expert_weights():
+    module, config = regression_config(
+        model_case("minicpm5_moe"), {"n_group": 2, "topk_group": 1}
+    )
+    model = module.Model(config)
+    router = model.layers[1].mlp.gate
+    router.e_score_correction_bias = mx.array([-1.0, -1.0, -2.0, -2.0])
+    indices, weights = router(mx.zeros((1, 1, config.hidden_size)))
+    assert sorted(indices[0, 0].tolist()) == [0, 1]
+    assert mx.allclose(weights, mx.full((1, 1, 2), 0.5))
+
+    expected = mx.arange(config.n_routed_experts * 6).reshape(-1, 2, 3)
+    weights = {
+        f"model.layers.1.mlp.experts.{i}.gate_proj.weight": tensor
+        for i, tensor in enumerate(expected)
+    }
+    key = "language_model.model.layers.1.mlp.switch_mlp.gate_proj.weight"
+    for _ in range(2):
+        weights = model.sanitize(weights)
+        assert weights.keys() == {key}
+        assert mx.array_equal(weights[key], expected)
+
+
 class TestMiniMaxM31Flash(unittest.TestCase):
     def test_router_dtype_sanitization_is_idempotent(self):
         from mlx_vlm.models.minimax_m3_vl import Model, ModelConfig
