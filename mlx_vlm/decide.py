@@ -12,6 +12,11 @@ from .utils import load
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Predict typed decisions with MLX-VLM")
     parser.add_argument("--model", required=True, help="Model path or Hugging Face ID")
+    parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Allow the selected model to run custom checkpoint code.",
+    )
     state = parser.add_mutually_exclusive_group()
     state.add_argument("--state", help="Text to evaluate")
     state.add_argument("--state-file", type=Path, help="UTF-8 text file to evaluate")
@@ -67,7 +72,7 @@ def main(argv=None):
         _validate_question_structure(questions)
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    model, processor = load(args.model)
+    model, processor = load(args.model, trust_remote_code=args.trust_remote_code)
     try:
         if callable(getattr(model, "system_one", None)):
             if args.state_file is not None and args.state_file.suffix == ".json":

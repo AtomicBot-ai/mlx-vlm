@@ -308,7 +308,7 @@ def convert(
     upload_repo: str = None,
     revision: Optional[str] = None,
     dequantize: bool = False,
-    trust_remote_code: bool = True,
+    trust_remote_code: bool = False,
     quant_predicate: Optional[str] = None,
     mtp: bool = False,
     mtp_output: Optional[str] = None,

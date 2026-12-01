@@ -303,6 +303,11 @@ def parse_args():
         description="Evaluate models on MathVista benchmark"
     )
     parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Allow the selected model to run custom checkpoint code.",
+    )
+    parser.add_argument(
         "--model",
         type=str,
         required=True,
@@ -377,7 +382,9 @@ def main():
 
     logging.info(f"Loading model from {args.model}")
     model, processor = load(
-        args.model, adapter_path=args.adapter_path, trust_remote_code=True
+        args.model,
+        adapter_path=args.adapter_path,
+        trust_remote_code=args.trust_remote_code,
     )
 
     # Load dataset

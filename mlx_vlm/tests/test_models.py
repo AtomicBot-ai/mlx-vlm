@@ -35,7 +35,7 @@ import numpy as np
 import pytest
 from mlx.utils import tree_flatten, tree_map, tree_map_with_path
 
-from mlx_vlm import embedding_loader
+from mlx_vlm import convert, embedding_loader
 from mlx_vlm.generate.ar import _make_cache
 from mlx_vlm.models.base import InputEmbeddingsFeatures, create_attention_mask
 from mlx_vlm.models.cache import KVCache, RotatingKVCache, make_prompt_cache
@@ -5030,6 +5030,29 @@ class TestModelFileTrustGate:
         assert (module.Model.source, model_type) == ("checkpoint", "custom")
         assert sentinel.read_text() == "imported"
 
+    @pytest.mark.parametrize("trust_remote_code", [False, True])
+    def test_sharded_load_forwards_processor_trust(self, tmp_path, trust_remote_code):
+        from mlx_vlm import utils
+
+        (tmp_path / "config.json").write_text("{}")
+        model = NS(config=NS(to_dict=lambda: {}))
+        with (
+            patch.object(
+                utils, "get_model_and_args", return_value=(NS(Model=object), "test")
+            ),
+            patch.object(utils, "load_model", return_value=model),
+            patch.object(utils, "load_processor") as processor,
+            patch.object(
+                utils, "load_image_processor", side_effect=StopIteration
+            ) as image,
+        ):
+            with pytest.raises(StopIteration):
+                sharded_load(str(tmp_path), trust_remote_code=trust_remote_code)
+        processor.assert_called_once_with(
+            tmp_path, True, eos_token_ids=None, trust_remote_code=trust_remote_code
+        )
+        image.assert_called_once_with(tmp_path, trust_remote_code=trust_remote_code)
+
     def test_sharded_load_refuses_before_importing(self, tmp_path):
         # Catches: sharded_load's trust_remote_code default flipped to True.
         sentinel = self._checkpoint(tmp_path)
@@ -5039,7 +5062,8 @@ class TestModelFileTrustGate:
 
         assert not sentinel.exists()
 
-    def test_load_refuses_by_default_without_importing(self, tmp_path):
+    @pytest.mark.parametrize("loader", [load, pytest.param(convert, id="convert")])
+    def test_load_refuses_by_default_without_importing(self, tmp_path, loader):
         # Catches: load_model's trust_remote_code default flipped to True, or
         # load passing trust_remote_code=True down on its own.
         sentinel = self._checkpoint(tmp_path)
@@ -5050,7 +5074,7 @@ class TestModelFileTrustGate:
         )
 
         with pytest.raises(ValueError, match="trust_remote_code=True"):
-            load(str(tmp_path))
+            loader(str(tmp_path))
 
         assert not sentinel.exists()
 

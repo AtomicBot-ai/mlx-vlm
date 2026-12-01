@@ -1033,10 +1033,15 @@ def sharded_load(
     config = model.config.to_dict()
 
     processor = load_processor(
-        model_path, True, eos_token_ids=config.get("eos_token_id", None)
+        model_path,
+        True,
+        eos_token_ids=config.get("eos_token_id", None),
+        trust_remote_code=trust_remote_code,
     )
 
-    image_processor = load_image_processor(model_path)
+    image_processor = load_image_processor(
+        model_path, trust_remote_code=trust_remote_code
+    )
     if image_processor is not None:
         processor.image_processor = image_processor
 
