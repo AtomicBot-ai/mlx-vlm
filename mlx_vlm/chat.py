@@ -35,6 +35,7 @@ class MLXVisionChat:
         temperature: float = 0.7,
         max_tokens: int = 1000,
         verbose: bool = False,
+        trust_remote_code: bool = False,
         **kwargs,
     ):
         self.console = Console()
@@ -57,7 +58,9 @@ class MLXVisionChat:
         self.stream_kwargs = kwargs
 
         with self.console.status("[bold green]Loading model..."):
-            self.model, self.processor = load(model_path)
+            self.model, self.processor = load(
+                model_path, trust_remote_code=trust_remote_code
+            )
 
         rprint("[bold green]Model loaded successfully![/bold green]")
         self.print_help()
@@ -193,6 +196,11 @@ def main():
         "--model",
         default="mlx-community/idefics2-8b-chatty-4bit",
         help="Path to the model or model identifier",
+    )
+    parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Allow the selected model to run custom checkpoint code.",
     )
     parser.add_argument(
         "--verbose",
@@ -385,6 +393,7 @@ def main():
             temperature=args.temperature,
             max_tokens=args.max_tokens,
             verbose=args.verbose,
+            trust_remote_code=args.trust_remote_code,
             **kwargs,
         )
         chat.chat_loop()

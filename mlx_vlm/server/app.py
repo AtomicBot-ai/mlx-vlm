@@ -53,6 +53,7 @@ from .generation import (
     get_quantized_kv_split_bits,
     get_quantized_kv_start,
     get_top_logprobs_k,
+    get_trust_remote_code,
     load_local_drafter,
 )
 from .meshes import register_routes as register_mesh_routes
@@ -979,7 +980,9 @@ def _get_cached_model(
                 status_code=400, detail="Decision adapters are not supported"
             )
         try:
-            model, processor = load(model_path)
+            model, processor = load(
+                model_path, trust_remote_code=get_trust_remote_code()
+            )
             if not getattr(model, "decision_types", ()):
                 raise ValueError("This model does not support decision prediction")
         except RepositoryNotFoundError as error:

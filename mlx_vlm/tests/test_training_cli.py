@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -14,6 +14,47 @@ import pytest
 from mlx_vlm.train import _load_dataset, build_parser, parse_args, run
 from mlx_vlm.trainer import DPOTrainingArgs, Trainer, VLMTrainingArgs
 from mlx_vlm.trainer.peft import DoRALinear
+
+
+@pytest.mark.parametrize("trust_remote_code", [False, True])
+def test_training_forwards_checkpoint_trust_to_all_models(trust_remote_code):
+    flags = [
+        "--model",
+        "target",
+        "--algorithm",
+        "dpo",
+        "--reference-model",
+        "ref",
+        "--mtp-model",
+        "head",
+        "--mtp-loss-weight",
+        "0.3",
+    ]
+    if trust_remote_code:
+        flags.append("--trust-remote-code")
+    args, settings = parse_args(flags)
+    with (
+        patch("mlx_vlm.load", return_value=(object(), object())) as load,
+        patch("mlx_vlm.train._load_dataset", return_value={"train": [{}]}),
+        patch(
+            "mlx_vlm.speculative.drafters.load_drafter", side_effect=StopIteration
+        ) as head,
+    ):
+        with pytest.raises(StopIteration):
+            run(args, settings)
+    assert load.call_args_list == [
+        call(name, trust_remote_code=trust_remote_code) for name in ("target", "ref")
+    ]
+    head.assert_called_once_with(
+        "head", kind="mtp", trust_remote_code=trust_remote_code
+    )
+
+
+def test_training_config_requires_boolean_checkpoint_trust(tmp_path):
+    config = tmp_path / "train.json"
+    config.write_text(json.dumps({"model": "target", "trust_remote_code": "false"}))
+    with pytest.raises(SystemExit):
+        parse_args(["-c", str(config)])
 
 
 def test_config_cli_precedence_and_algorithm_selection(tmp_path):

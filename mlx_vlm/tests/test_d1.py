@@ -10,6 +10,7 @@ import os
 import wave
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import mlx.core as mx
 import numpy as np
@@ -440,7 +441,7 @@ def test_tiny_model_refuses_generation(tiny_model):
 def test_decide_cli(tiny_model, monkeypatch, tmp_path, capsys):
     from mlx_vlm import decide
 
-    monkeypatch.setattr(decide, "load", lambda _: (tiny_model, None))
+    monkeypatch.setattr(decide, "load", Mock(return_value=(tiny_model, None)))
     state = tmp_path / "state.json"
     state.write_text(json.dumps({"note": TICKET}))
     refund = json.dumps({"refund": QUESTIONS["refund"]})
@@ -594,7 +595,7 @@ def test_tiny_model_serves_decisions_over_http(tiny_model, monkeypatch):
     import mlx_vlm.server as server
 
     monkeypatch.setattr(server.runtime, "model_cache", server.ModelCacheRegistry())
-    monkeypatch.setattr("mlx_vlm.utils.load", lambda _: (tiny_model, None))
+    monkeypatch.setattr("mlx_vlm.utils.load", Mock(return_value=(tiny_model, None)))
     monkeypatch.setenv("MLX_VLM_PRELOAD_DECISION_MODEL", "d1-2B")
     with TestClient(server.app) as client:
         answered = client.post(

@@ -75,6 +75,10 @@ def _get_draft_block_size_from_env():
     return int(draft_block_size_str) if draft_block_size_str else None
 
 
+def get_trust_remote_code():
+    return os.environ.get("MLX_TRUST_REMOTE_CODE", "false").lower() == "true"
+
+
 def load_local_drafter(target, path, kind, block_size):
     """Load a local drafter, retaining autoregressive fallback on incompatibility."""
     path = path or os.environ.get("MLX_VLM_DRAFT_MODEL")
@@ -83,7 +87,9 @@ def load_local_drafter(target, path, kind, block_size):
         return None, None
     from ..speculative.drafters import load_drafter, validate_drafter_compatibility
 
-    draft, resolved_kind = load_drafter(path, kind=kind)
+    draft, resolved_kind = load_drafter(
+        path, kind=kind, trust_remote_code=get_trust_remote_code()
+    )
     try:
         validate_drafter_compatibility(target, draft, resolved_kind)
     except ValueError as exc:
@@ -630,9 +636,7 @@ def load_model_resources(
         if adapter_path:
             logger.info("Loading adapter: %s", adapter_path)
         # Use the load function from utils.py which handles path resolution and loading
-        trust_remote_code = (
-            os.environ.get("MLX_TRUST_REMOTE_CODE", "false").lower() == "true"
-        )
+        trust_remote_code = get_trust_remote_code()
         progress_kwargs = (
             {"progress_callback": progress_callback}
             if progress_callback is not None

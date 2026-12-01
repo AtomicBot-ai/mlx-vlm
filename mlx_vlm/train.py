@@ -115,6 +115,12 @@ def build_parser(task="vlm", algorithm=None):
     )
     parser.add_argument("--model", "--model-path", help="Model path or Hub identifier.")
     parser.add_argument(
+        "--trust-remote-code",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Allow custom checkpoint code for the model, reference model, and MTP head.",
+    )
+    parser.add_argument(
         "--mtp-model",
         help="Matching floating-point Qwen3.5 native checkpoint or split MTP head.",
     )
@@ -301,6 +307,8 @@ def parse_args(argv=None, *, task="vlm"):
         parser.error("Unknown config options: " + ", ".join(sorted(unknown)))
     parser.set_defaults(**config)
     args = parser.parse_args(argv)
+    if not isinstance(args.trust_remote_code, bool):
+        parser.error("trust_remote_code must be a boolean.")
     if args.export_quantize and not args.export_qat_path:
         parser.error("--export-quantize requires --export-model-path.")
     if not args.model:
@@ -760,11 +768,11 @@ def restore_trainer_state(trainer, path, progress=None):
     return done, total
 
 
-def _load_model(task, path):
+def _load_model(task, path, trust_remote_code=False):
     """Keep upstream loaders here so future mlx-omni integration changes one place."""
     from mlx_vlm import load
 
-    return load(path)
+    return load(path, trust_remote_code=trust_remote_code)
 
 
 def _configure_model(model, args):
@@ -883,10 +891,12 @@ def run(args, settings, training_callback=None):
         )
     if max_memory_gb:
         mx.set_memory_limit(int(max_memory_gb * 1e9))
-    model, processor = _load_model(args.task, args.model)
+    model, processor = _load_model(args.task, args.model, args.trust_remote_code)
     reference = None
     if args.algorithm == "dpo" or (args.algorithm == "grpo" and settings.beta):
-        reference, _ = _load_model(args.task, args.reference_model or args.model)
+        reference, _ = _load_model(
+            args.task, args.reference_model or args.model, args.trust_remote_code
+        )
     raw = _load_dataset(args)
     if isinstance(raw, Mapping):
         train_rows = raw.get(args.train_split, [])
@@ -904,7 +914,9 @@ def run(args, settings, training_callback=None):
         from .speculative.drafters import load_drafter
         from .trainer.vlm.mtp import attach_mtp_head
 
-        head, _ = load_drafter(args.mtp_model, kind="mtp")
+        head, _ = load_drafter(
+            args.mtp_model, kind="mtp", trust_remote_code=args.trust_remote_code
+        )
         legacy = _bundles_mtp_head(args.resume_adapter_file)
         if args.train_type == "full" and legacy:
             # Legacy full checkpoints bundle the head and restore strictly.

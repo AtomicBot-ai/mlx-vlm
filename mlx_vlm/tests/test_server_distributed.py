@@ -1921,8 +1921,11 @@ def test_worker_draft_failure_does_not_fall_back_to_ar(monkeypatch):
     assert gen.model is None
 
 
+@pytest.mark.parametrize("consent", [False, True])
 @pytest.mark.parametrize("explicit", [False, True])
-def test_local_generator_resolves_draft_settings_before_loading(monkeypatch, explicit):
+def test_local_generator_resolves_draft_settings_before_loading(
+    monkeypatch, explicit, consent
+):
     from mlx_vlm.speculative import drafters
 
     monkeypatch.setattr(runtime, "distributed_worker", None)
@@ -1938,6 +1941,11 @@ def test_local_generator_resolves_draft_settings_before_loading(monkeypatch, exp
     monkeypatch.setenv("MLX_VLM_DRAFT_MODEL", "env-draft")
     monkeypatch.setenv("MLX_VLM_DRAFT_KIND", "mtp")
     monkeypatch.setenv("MLX_VLM_DRAFT_BLOCK_SIZE", "6")
+    # The server's --trust-remote-code sets this; the drafter gets the same consent.
+    if consent:
+        monkeypatch.setenv("MLX_TRUST_REMOTE_CODE", "true")
+    else:
+        monkeypatch.delenv("MLX_TRUST_REMOTE_CODE", raising=False)
     options = server._app_module._draft_generator_options(None)
     path, kind = ("explicit-draft", "dflash") if explicit else ("env-draft", "mtp")
     assert options["draft_model_path"] == path
@@ -1959,7 +1967,7 @@ def test_local_generator_resolves_draft_settings_before_loading(monkeypatch, exp
     monkeypatch.setenv("MLX_VLM_DRAFT_KIND", "eagle3")
     monkeypatch.setenv("MLX_VLM_DRAFT_BLOCK_SIZE", "99")
     gen._initialize_model()
-    loader.assert_called_once_with(path, kind=kind)
+    loader.assert_called_once_with(path, kind=kind, trust_remote_code=consent)
     validate.assert_called_once_with(target, draft, kind)
     assert gen.draft_model is draft and gen.draft_kind == kind
     assert gen._effective_draft_block_size() == 6

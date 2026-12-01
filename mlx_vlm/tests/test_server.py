@@ -10608,7 +10608,11 @@ def test_decisions_auth_and_schema_before_loading(client, monkeypatch):
     load.assert_not_called()
 
 
-def test_decision_cache_reuses_standard_loader_and_preserves_text(monkeypatch):
+@pytest.mark.parametrize("trust_remote_code", [False, True])
+def test_decision_cache_reuses_standard_loader_and_preserves_text(
+    monkeypatch, trust_remote_code
+):
+    monkeypatch.setenv("MLX_TRUST_REMOTE_CODE", str(trust_remote_code).lower())
     _reset_runtime(monkeypatch)
     registry = server.runtime.model_cache
     text_cache = {"model_path": "text", "model_kind": "text_generation"}
@@ -10624,7 +10628,7 @@ def test_decision_cache_reuses_standard_loader_and_preserves_text(monkeypatch):
                 processor,
                 {},
             )
-    load.assert_called_once_with("decision")
+    load.assert_called_once_with("decision", trust_remote_code=trust_remote_code)
     generator.assert_not_called()
     assert registry.for_kind("text_generation") is text_cache
     assert registry.for_kind("decision")["model"] is model

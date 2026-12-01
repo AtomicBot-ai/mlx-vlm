@@ -264,12 +264,17 @@ def get_model_type(config: dict) -> Optional[str]:
     return model_type
 
 
-def get_model_and_args(config: dict, model_path: Optional[Path] = None):
+def get_model_and_args(
+    config: dict,
+    model_path: Optional[Path] = None,
+    trust_remote_code: bool = False,
+):
     """Resolve a model package and its normalized model type.
 
     If the config declares ``model_file`` and ``model_path`` is provided, the
     model module is imported from that file inside the checkpoint (the same
-    mechanism mlx_lm supports) instead of the built-in registry.
+    mechanism mlx_lm supports) instead of the built-in registry. Importing it
+    runs code from the checkpoint, so it requires ``trust_remote_code=True``.
     """
     if model_path is not None and (model_file := config.get("model_file")):
         model_file_path = Path(model_path) / model_file
@@ -277,6 +282,13 @@ def get_model_and_args(config: dict, model_path: Optional[Path] = None):
             raise FileNotFoundError(
                 f"config.json declares model_file={model_file!r} but "
                 f"{model_file_path} does not exist"
+            )
+        if not trust_remote_code:
+            raise ValueError(
+                f"The model at {model_path} requires importing and running a "
+                f"custom module ({model_file!r}) to build its architecture. This "
+                "is disabled by default. Pass trust_remote_code=True (or "
+                "--trust-remote-code on the command line) if you trust this model."
             )
         spec = importlib.util.spec_from_file_location("custom_model", model_file_path)
         arch = importlib.util.module_from_spec(spec)
@@ -401,6 +413,7 @@ def load_model(
     lazy: bool = False,
     sharding_group: Optional[mx.distributed.Group] = None,
     progress_callback: Optional[ProgressCallback] = None,
+    trust_remote_code: bool = False,
     **kwargs,
 ) -> nn.Module:
     """
@@ -416,6 +429,8 @@ def load_model(
             Call ``model.shard(group)`` afterwards to complete distributed loading.
         progress_callback: Optional observer receiving measured stage snapshots.
             Called synchronously on the loading thread; not passed to processors.
+        trust_remote_code (bool): Allow importing the ``model_file`` that a
+            checkpoint's config.json names. Default: ``False``
         revision (str, optional): A revision id which can be a branch name,
             a tag, or a commit hash. Default: ``None``.
         quantize_activations (bool, optional): If True, convert QuantizedLinear layers
@@ -488,7 +503,9 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
             total_files=len(weight_files),
         )
 
-    model_class, _ = get_model_and_args(config=config, model_path=model_path)
+    model_class, _ = get_model_and_args(
+        config=config, model_path=model_path, trust_remote_code=trust_remote_code
+    )
 
     # Initialize text and vision configs if not present
     config.setdefault("text_config", config.pop("llm_config", {}))
@@ -982,6 +999,8 @@ def sharded_load(
     repo,
     tensor_group: Optional[mx.distributed.Group] = None,
     pipeline_group: Optional[mx.distributed.Group] = None,
+    *,
+    trust_remote_code: bool = False,
 ):
     # Get model path with everything but weight safetensors
     model_path = get_model_path(repo)
@@ -989,7 +1008,9 @@ def sharded_load(
     # Resolve the group before loading so architectures can select their weights
     # before conversion and expert stacking.
     architecture, _ = get_model_and_args(
-        config=load_config(model_path), model_path=model_path
+        config=load_config(model_path),
+        model_path=model_path,
+        trust_remote_code=trust_remote_code,
     )
     has_tensor_parallel = hasattr(architecture.Model, "shard")
 
@@ -1002,14 +1023,25 @@ def sharded_load(
         if has_tensor_parallel:
             tensor_group = mx.distributed.init()
 
-    model = load_model(model_path, lazy=True, strict=False, sharding_group=tensor_group)
+    model = load_model(
+        model_path,
+        lazy=True,
+        strict=False,
+        sharding_group=tensor_group,
+        trust_remote_code=trust_remote_code,
+    )
     config = model.config.to_dict()
 
     processor = load_processor(
-        model_path, True, eos_token_ids=config.get("eos_token_id", None)
+        model_path,
+        True,
+        eos_token_ids=config.get("eos_token_id", None),
+        trust_remote_code=trust_remote_code,
     )
 
-    image_processor = load_image_processor(model_path)
+    image_processor = load_image_processor(
+        model_path, trust_remote_code=trust_remote_code
+    )
     if image_processor is not None:
         processor.image_processor = image_processor
 
