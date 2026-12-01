@@ -6527,6 +6527,120 @@ def test_deepseek_ocr_clip_mlp_uses_quick_gelu(deepseek_ocr_vision):
     np.testing.assert_allclose(np.array(actual), expected, atol=1e-6)
 
 
+def test_deepseek_ocr_clip_norm_default():
+    module = importlib.import_module("mlx_vlm.models.deepseekocr")
+    assert module.VisionConfig(model_type="vision").layer_norm_eps == 1e-5
+
+
+@pytest.mark.parametrize(
+    "config, expected",
+    [
+        (
+            {
+                "model_type": "deepseek_vl_v2",
+                "architectures": ["UnlimitedSVGForCausalLM", "DeepseekOCRForCausalLM"],
+            },
+            "deepseekocr",
+        ),
+        (
+            {
+                "model_type": "deepseek_vl_v2",
+                "architectures": ["DeepseekOCRForCausalLM"],
+            },
+            "deepseekocr",
+        ),
+        (
+            {
+                "model_type": "deepseek_vl_v2",
+                "architectures": ["DeepseekVLV2ForCausalLM"],
+            },
+            "deepseek_vl_v2",
+        ),
+    ],
+)
+def test_get_model_and_args_routes_deepseekocr_and_unlimited_svg(config, expected):
+    model_class, model_type = get_model_and_args(config)
+    assert model_type == expected
+    assert model_class.__name__ == f"mlx_vlm.models.{expected}"
+
+
+def test_deepseek_ocr_processor_inference_mode_only_strips_eos():
+    from PIL import Image
+    from mlx_vlm.models.deepseekocr.processing_deepseekocr import (
+        DeepseekOCRProcessor,
+        ImageTransform,
+    )
+
+    class _DummyTokenizer:
+        bos_token_id = 0
+        eos_token_id = 1
+        pad_token_id = 2
+        pad_token = "<pad>"
+        vocab = {"<image>": 128815}
+
+        def encode(self, text, add_special_tokens=False):
+            if text == " SVG:":
+                return [125430, 28]
+            if text == " SVG:<eos>":
+                return [125430, 28, 1]
+            return []
+
+    proc = DeepseekOCRProcessor.__new__(DeepseekOCRProcessor)
+    proc.tokenizer = _DummyTokenizer()
+    proc.image_token = "<image>"
+    proc.image_token_id = 128815
+    proc.ignore_id = -100
+    proc.image_transform = ImageTransform()
+
+    img = Image.new("RGB", (64, 64), (127, 127, 127))
+    out_plain = proc.process_one(
+        prompt="<image> SVG:",
+        images=[img],
+        inference_mode=True,
+        base_size=64,
+        image_size=64,
+        cropping=False,
+    )
+    ids_plain = out_plain["input_ids"][0].tolist()
+    assert ids_plain[-2:] == [125430, 28]
+
+    out_eos = proc.process_one(
+        prompt="<image> SVG:<eos>",
+        images=[img],
+        inference_mode=True,
+        base_size=64,
+        image_size=64,
+        cropping=False,
+    )
+    ids_eos = out_eos["input_ids"][0].tolist()
+    assert ids_eos[-2:] == [125430, 28]
+
+
+def test_deepseek_ocr_sam_chunked_attention_matches_unchunked():
+    sam_mod = importlib.import_module("mlx_vlm.models.deepseekocr.sam")
+    mx.random.seed(0)
+    attn = sam_mod.Attention(dim=48, num_heads=2, use_rel_pos=True, input_size=(34, 34))
+    x = mx.random.normal((1, 34, 34, 48)).astype(mx.bfloat16)  # 1156 > 1024 triggers chunking
+    chunked = attn(x)
+
+    # Reference unchunked calculation
+    B, H, W, _ = x.shape
+    qkv = attn.qkv(x).reshape(B, H * W, 3, attn.num_heads, -1).transpose(2, 0, 3, 1, 4)
+    q, k, v = qkv.reshape(3, B * attn.num_heads, H * W, -1)
+    rel_h, rel_w = sam_mod.add_decomposed_rel_pos(q, attn.rel_pos_h, attn.rel_pos_w, (H, W), (H, W))
+    q = q.reshape(B, attn.num_heads, H * W, -1)
+    k = k.reshape(B, attn.num_heads, H * W, -1)
+    v = v.reshape(B, attn.num_heads, H * W, -1)
+    rel_h = rel_h.reshape(B, attn.num_heads, rel_h.shape[1], rel_h.shape[2], rel_h.shape[3])
+    rel_w = rel_w.reshape(B, attn.num_heads, rel_w.shape[1], rel_w.shape[2], rel_w.shape[3])
+    bias = (rel_h + rel_w).reshape(B, attn.num_heads, H * W, H * W)
+    ref = mx.fast.scaled_dot_product_attention(q, k, v, scale=attn.scale, mask=bias)
+    ref = attn.proj(ref.reshape(B, attn.num_heads, H, W, -1).transpose(0, 2, 3, 1, 4).reshape(B, H, W, -1))
+
+    mx.eval(chunked, ref)
+    np.testing.assert_array_equal(np.array(chunked.astype(mx.float32)), np.array(ref.astype(mx.float32)))
+
+
 def test_unlimited_ocr_clip_norm_default():
     module = importlib.import_module("mlx_vlm.models.unlimited_ocr")
     assert module.VisionConfig(model_type="vision").layer_norm_eps == 1e-5

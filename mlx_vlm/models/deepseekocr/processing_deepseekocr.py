@@ -304,7 +304,12 @@ class DeepseekOCRProcessor(ProcessorMixin):
         )
         input_ids = mx.where(input_ids < 0, self.pad_id, input_ids)
 
-        if inference_mode:
+        if (
+            inference_mode
+            and input_ids.size > 0
+            and self.eos_id is not None
+            and input_ids[-1].item() == self.eos_id
+        ):
             input_ids = input_ids[:-1]
             target_ids = target_ids[:-1]
             images_seq_mask = images_seq_mask[:-1]

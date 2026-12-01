@@ -707,7 +707,9 @@ def install_auto_processor_patch(target_model_types, processor_cls):
                 except Exception:
                     cfg = {}
 
-            model_type = str(cfg.get("model_type", "")).lower()
+            from ..utils import get_model_type
+
+            model_type = str(get_model_type(cfg) or cfg.get("model_type", "")).lower()
             if model_type in target_model_types:
                 kwargs.setdefault("trust_remote_code", True)
                 return processor_cls.from_pretrained(

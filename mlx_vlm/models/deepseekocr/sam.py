@@ -117,12 +117,40 @@ class Attention(nn.Module):
             rel_w = rel_w.reshape(
                 B, self.num_heads, rel_w.shape[1], rel_w.shape[2], rel_w.shape[3]
             )
-            attn_bias = (rel_h + rel_w).reshape(
-                B, self.num_heads, rel_h.shape[2], rel_h.shape[3] * rel_w.shape[4]
-            )
-            x = mx.fast.scaled_dot_product_attention(
-                q, k, v, scale=self.scale, mask=attn_bias
-            )
+            num_tokens = H * W
+            q_chunk_size = 1024
+            if num_tokens > q_chunk_size:
+                # Chunk along the query axis to avoid materializing huge
+                # (B, heads, N, N) additive bias tensors (e.g. 6.4 GB at 2048x2048).
+                mx.eval(q, k, v, rel_h, rel_w)
+                chunks = []
+                for start in range(0, num_tokens, q_chunk_size):
+                    end = min(start + q_chunk_size, num_tokens)
+                    bias_chunk = (
+                        rel_h[:, :, start:end, :, :] + rel_w[:, :, start:end, :, :]
+                    ).reshape(
+                        B,
+                        self.num_heads,
+                        end - start,
+                        rel_h.shape[3] * rel_w.shape[4],
+                    )
+                    out_chunk = mx.fast.scaled_dot_product_attention(
+                        q[:, :, start:end, :],
+                        k,
+                        v,
+                        scale=self.scale,
+                        mask=bias_chunk,
+                    )
+                    mx.eval(out_chunk)
+                    chunks.append(out_chunk)
+                x = mx.concatenate(chunks, axis=2)
+            else:
+                attn_bias = (rel_h + rel_w).reshape(
+                    B, self.num_heads, rel_h.shape[2], rel_h.shape[3] * rel_w.shape[4]
+                )
+                x = mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=self.scale, mask=attn_bias
+                )
         else:
             x = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale)
 
