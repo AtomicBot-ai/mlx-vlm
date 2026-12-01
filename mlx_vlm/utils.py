@@ -232,6 +232,11 @@ def get_model_type(config: dict) -> Optional[str]:
         model_type = "nemotron_parse_v3_5"
     elif "BoundaryExtractor" in architectures:
         model_type = "gliner2_5"
+    elif model_type == "deepseek_vl_v2" and (
+        "DeepseekOCRForCausalLM" in architectures
+        or "UnlimitedSVGForCausalLM" in architectures
+    ):
+        model_type = "deepseekocr"
     elif model_type == "qwen3_5" and (
         "Qwen3_5ForSequenceClassification" in architectures
         or config.get("problem_type") == "single_label_classification"

@@ -708,6 +708,11 @@ def install_auto_processor_patch(target_model_types, processor_cls):
                     cfg = {}
 
             model_type = str(cfg.get("model_type", "")).lower()
+            if model_type == "deepseek_vl_v2":
+                # OCR and VL2 share a checkpoint type but use different processors.
+                from ..utils import get_model_type
+
+                model_type = get_model_type(cfg)
             if model_type in target_model_types:
                 kwargs.setdefault("trust_remote_code", True)
                 return processor_cls.from_pretrained(
