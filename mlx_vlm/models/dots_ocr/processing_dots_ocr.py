@@ -1,4 +1,5 @@
 from transformers import Qwen2_5_VLProcessor
+from transformers.image_utils import OPENAI_CLIP_MEAN, OPENAI_CLIP_STD
 from transformers.processing_utils import ProcessorMixin
 
 from ..base import install_auto_processor_patch, load_chat_template
@@ -50,7 +51,9 @@ class DotsVLProcessor(Qwen2_5_VLProcessor):
     def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
         from pathlib import Path
 
-        from transformers import AutoImageProcessor, AutoTokenizer
+        from transformers import AutoTokenizer
+
+        from ..qwen3_vl.processing_qwen3_vl import Qwen3VLImageProcessor
 
         kwargs.pop("use_fast", None)
         model_path = Path(pretrained_model_name_or_path)
@@ -61,28 +64,19 @@ class DotsVLProcessor(Qwen2_5_VLProcessor):
         if model_path.exists():
             load_chat_template(tokenizer, model_path)
 
-        try:
-            image_processor = AutoImageProcessor.from_pretrained(
-                pretrained_model_name_or_path,
-                use_fast=False,
-                **kwargs,
-            )
-        except ValueError:
-            image_processor = AutoImageProcessor.from_pretrained(
-                pretrained_model_name_or_path,
-                **kwargs,
-            )
-        except ImportError:
-            # transformers 5 builds Qwen2VLImageProcessor on torchvision, which
-            # mlx-vlm does not depend on. Without it the processor patch fell
-            # back to the bare tokenizer and images were silently dropped.
-            from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import (
-                Qwen2VLImageProcessorPil,
-            )
-
-            image_processor = Qwen2VLImageProcessorPil.from_pretrained(
-                pretrained_model_name_or_path, **kwargs
-            )
+        config, image_kwargs = Qwen3VLImageProcessor.get_image_processor_dict(
+            pretrained_model_name_or_path, **kwargs
+        )
+        image_processor = Qwen3VLImageProcessor.from_dict(
+            {
+                "patch_size": 14,
+                "temporal_patch_size": 1,
+                "image_mean": OPENAI_CLIP_MEAN,
+                "image_std": OPENAI_CLIP_STD,
+                **config,
+            },
+            **image_kwargs,
+        )
 
         return cls(
             image_processor=image_processor,

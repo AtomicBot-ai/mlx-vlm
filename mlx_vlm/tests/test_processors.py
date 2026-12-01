@@ -2178,14 +2178,6 @@ def test_checkpoint_loading(tmp_path, name):
         elif family == "lfm":
             enter(patch.object(m.lfm, "Siglip2ImageProcessor", NS, create=True))
             enter(patch.object(m.lfm, "_SLOW_PROCESSOR_AVAILABLE", True))
-        elif name == "dots_ocr":
-            image_loader = Mock(return_value=_mock_ip())
-            enter(
-                patch.dict(
-                    "transformers.__dict__",
-                    {"AutoImageProcessor": NS(from_pretrained=image_loader)},
-                )
-            )
         elif name == "omni":
             fe = NS(model_input_names=["input_features"], sampling_rate=16000)
             enter(
@@ -2209,10 +2201,7 @@ def test_checkpoint_loading(tmp_path, name):
     _assert_attrs(p, **DATA["loader_attributes"].get(name, {}))
     for attr, expected in DATA["loader_components"].get(name, {}).items():
         assert type(getattr(p, attr)).__name__ == expected
-    if name == "dots_ocr":
-        image_loader.assert_called_once()
-        assert image_loader.call_args.kwargs["use_fast"] is False
-    elif name == "diffusion":
+    if name == "diffusion":
         assert p.get_attributes() == ["image_processor", "tokenizer", "video_processor"]
     elif name == "mistral3":
         out = p(text=["[IMG]Describe"], images=[[_make_image()]])
@@ -5978,40 +5967,44 @@ def test_mistral_contrastive_processor_roundtrip(tmp_path):
     assert restored.image_processor.size == 56
 
 
-def test_dots_ocr_uses_the_pil_image_processor_without_torchvision(tmp_path):
-    from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import (
-        Qwen2VLImageProcessorPil,
-    )
+@pytest.mark.parametrize("nested_config", [False, True])
+def test_dots_ocr_native_image_processor(tmp_path, nested_config):
+    checkpoint = deepcopy(DATA["checkpoints"]["dots_ocr"])
+    if nested_config:
+        config = checkpoint.pop("preprocessor_config")
+        config["size"] = {
+            "shortest_edge": config.pop("min_pixels"),
+            "longest_edge": config.pop("max_pixels"),
+        }
+        checkpoint["processor_config"] = {"image_processor": config}
+    _write_configs(tmp_path, **checkpoint)
+    marker = "<|imgpad|>"
+    tokenizer = fast_tokenizer(extra_special_tokens=[marker])
+    tokenizer.save_pretrained(tmp_path)
 
-    _write_configs(
-        tmp_path,
-        **DATA["checkpoints"]["dots_ocr"],
-        preprocessor_config={
-            "image_processor_type": "Qwen2VLImageProcessor",
-            "min_pixels": 3136,
-            "max_pixels": 11289600,
-            "patch_size": 14,
-            "temporal_patch_size": 1,
-            "merge_size": 2,
-        },
-    )
-    tok = ProcessorTokenizer(chat_template="{{ messages }}")
-    no_torchvision = Mock(
-        side_effect=ImportError(
-            "AutoImageProcessor requires the Torchvision library but it was not "
-            "found in your environment."
+    processor = load_processor(tmp_path, add_detokenizer=False, trust_remote_code=False)
+    assert isinstance(processor, c.dots_ocr)
+    assert isinstance(processor.image_processor, m.qwen3.Qwen3VLImageProcessor)
+    assert processor.image_processor.max_pixels == 11289600
+    assert processor.image_token == marker
+    # Use the marker ID from this tiny tokenizer in place of the checkpoint's 151665.
+    processor.image_token_id = tokenizer.convert_tokens_to_ids(marker)
+
+    image = _make_image(56, 84)
+    for options, grid in [
+        ({}, [1, 4, 6]),
+        ({"max_pixels": 3136}, [1, 2, 4]),
+        ({"size": {"shortest_edge": 3136, "longest_edge": 3136}}, [1, 2, 4]),
+    ]:
+        out = processor(text=marker, images=[image], return_tensors="np", **options)
+        estimate = processor._get_num_multimodal_tokens(
+            image_sizes=[(56, 84)], **options
         )
-    )
-    with (
-        patch("transformers.AutoTokenizer.from_pretrained", return_value=tok),
-        patch.dict(
-            "transformers.__dict__",
-            {"AutoImageProcessor": NS(from_pretrained=no_torchvision)},
-        ),
-        _ignore_types(c.dots_ocr),
-    ):
-        p = c.dots_ocr.from_pretrained(tmp_path)
-    assert isinstance(p.image_processor, Qwen2VLImageProcessorPil)
-    out = p.image_processor(images=[_make_image(56, 84)], return_tensors="np")
-    assert out["image_grid_thw"].tolist() == [[1, 4, 6]]
-    assert out["pixel_values"].shape == (24, 3 * 14 * 14)
+        patches = int(np.prod(grid))
+        assert out["image_grid_thw"].tolist() == [grid]
+        assert out["pixel_values"].shape == (patches, 3 * 14 * 14)
+        assert estimate.num_image_patches == [patches]
+        assert estimate.num_image_tokens == [patches // 4]
+        assert out["input_ids"].tolist() == [
+            [processor.image_token_id] * (patches // 4)
+        ]
