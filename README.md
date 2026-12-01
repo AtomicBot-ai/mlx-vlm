@@ -132,6 +132,26 @@ pip install -U 'mlx-vlm[ui]'
 Quote the package name so that shells which expand square brackets, such as
 `zsh`, do not treat `[ui]` as a glob pattern.
 
+### CUDA 12 on Linux and WSL2
+
+Install the CUDA 12 backend for MLX alongside MLX-VLM. See the [MLX CUDA installation guide](https://ml-explore.github.io/mlx/build/html/install.html#cuda) for platform and driver requirements.
+
+```sh
+python -m pip install -U 'mlx[cuda12]' mlx-vlm
+```
+
+Some GPU kernels, including GLiNER2.5's boundary head, compile on first use. If MLX reports `Can not find locations of CUDA headers`, install CUDA runtime and CCCL headers that match your MLX CUDA backend. For the MLX 0.32.4 CUDA 12 wheel, use the CUDA 12.9 packages:
+
+```sh
+python -m pip install 'nvidia-cuda-runtime-cu12==12.9.*' 'nvidia-cuda-cccl-cu12==12.9.*'
+```
+
+If MLX still cannot find the headers, set `CUDA_HOME` to the CUDA Toolkit directory containing `include/`. If you installed the runtime headers with pip, use their install location:
+
+```sh
+export CUDA_HOME="$(python -c 'from importlib.metadata import distribution; print(distribution("nvidia-cuda-runtime-cu12").locate_file("nvidia/cuda_runtime"))')"
+```
+
 ## Agent Skills
 
 This repo ships an agent-skills bundle under `skills/` for common MLX-VLM workflows — usage, conversion, development, and support. Skills load into a coding agent (Claude Code, Codex, Gemini) so it follows the right project conventions instead of guessing.
