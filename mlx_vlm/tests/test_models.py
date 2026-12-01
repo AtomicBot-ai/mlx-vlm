@@ -2302,6 +2302,33 @@ def test_glm_ocr_reads_a_transformers_5_vision_config():
     assert config.eos_token_id == [59246, 59253]
 
 
+@pytest.mark.parametrize(
+    ("rope_config", "expected_frequency"),
+    [
+        ({}, 0.01),
+        ({"rope_parameters": {"rope_type": "axial", "rope_theta": 40000.0}}, 0.005),
+    ],
+    ids=["legacy", "custom-theta"],
+)
+def test_glm_ocr_vision_rotary_frequency(rope_config, expected_frequency):
+    from mlx_vlm.models.glm_ocr import ModelConfig, VisionModel
+
+    config = ModelConfig.from_dict(
+        {
+            "vision_config": {
+                "hidden_size": 16,
+                "num_heads": 2,
+                "out_hidden_size": 16,
+                "depth": 0,
+                **rope_config,
+            }
+        }
+    )
+    vision = VisionModel(config.vision_config)
+    # At position 1 the second frequency is theta**(-1/2) for this head size.
+    assert vision.rotary_pos_emb(2)[1, 1].item() == pytest.approx(expected_frequency)
+
+
 def test_nemotron_parse_source_architecture_and_tied_head_mapping():
     config = {
         "model_type": "nemotron_parse",

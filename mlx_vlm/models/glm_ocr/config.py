@@ -63,6 +63,7 @@ class VisionConfig(BaseModelConfig):
     out_hidden_size: int = 1536
     spatial_merge_size: int = 2
     temporal_patch_size: int = 2
+    rope_parameters: Optional[Dict] = None
 
 
 @dataclass
