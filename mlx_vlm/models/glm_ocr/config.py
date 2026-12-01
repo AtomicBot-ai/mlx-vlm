@@ -85,9 +85,9 @@ class ModelConfig(BaseModelConfig):
 
     def __post_init__(self):
         if isinstance(self.text_config, dict):
-            self.text_config = TextConfig(**self.text_config)
+            self.text_config = TextConfig.from_dict(self.text_config)
         if isinstance(self.vision_config, dict):
-            self.vision_config = VisionConfig(**self.vision_config)
+            self.vision_config = VisionConfig.from_dict(self.vision_config)
 
         if self.eos_token_id is None and self.text_config is not None:
             self.eos_token_id = self.text_config.eos_token_id
