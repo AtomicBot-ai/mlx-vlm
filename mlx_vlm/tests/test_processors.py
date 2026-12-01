@@ -5976,3 +5976,42 @@ def test_mistral_contrastive_processor_roundtrip(tmp_path):
     assert result["pixel_values"][0].shape == (3, 28, 56)
     assert result["video_pixel_values"][0].shape == (2, 3, 28, 56)
     assert restored.image_processor.size == 56
+
+
+def test_dots_ocr_uses_the_pil_image_processor_without_torchvision(tmp_path):
+    from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import (
+        Qwen2VLImageProcessorPil,
+    )
+
+    _write_configs(
+        tmp_path,
+        **DATA["checkpoints"]["dots_ocr"],
+        preprocessor_config={
+            "image_processor_type": "Qwen2VLImageProcessor",
+            "min_pixels": 3136,
+            "max_pixels": 11289600,
+            "patch_size": 14,
+            "temporal_patch_size": 1,
+            "merge_size": 2,
+        },
+    )
+    tok = ProcessorTokenizer(chat_template="{{ messages }}")
+    no_torchvision = Mock(
+        side_effect=ImportError(
+            "AutoImageProcessor requires the Torchvision library but it was not "
+            "found in your environment."
+        )
+    )
+    with (
+        patch("transformers.AutoTokenizer.from_pretrained", return_value=tok),
+        patch.dict(
+            "transformers.__dict__",
+            {"AutoImageProcessor": NS(from_pretrained=no_torchvision)},
+        ),
+        _ignore_types(c.dots_ocr),
+    ):
+        p = c.dots_ocr.from_pretrained(tmp_path)
+    assert isinstance(p.image_processor, Qwen2VLImageProcessorPil)
+    out = p.image_processor(images=[_make_image(56, 84)], return_tensors="np")
+    assert out["image_grid_thw"].tolist() == [[1, 4, 6]]
+    assert out["pixel_values"].shape == (24, 3 * 14 * 14)

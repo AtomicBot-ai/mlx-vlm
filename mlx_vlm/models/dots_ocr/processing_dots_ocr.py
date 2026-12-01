@@ -72,6 +72,17 @@ class DotsVLProcessor(Qwen2_5_VLProcessor):
                 pretrained_model_name_or_path,
                 **kwargs,
             )
+        except ImportError:
+            # transformers 5 builds Qwen2VLImageProcessor on torchvision, which
+            # mlx-vlm does not depend on. Without it the processor patch fell
+            # back to the bare tokenizer and images were silently dropped.
+            from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import (
+                Qwen2VLImageProcessorPil,
+            )
+
+            image_processor = Qwen2VLImageProcessorPil.from_pretrained(
+                pretrained_model_name_or_path, **kwargs
+            )
 
         return cls(
             image_processor=image_processor,
