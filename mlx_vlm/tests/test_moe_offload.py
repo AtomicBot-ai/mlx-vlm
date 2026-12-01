@@ -223,6 +223,18 @@ def test_plan_partitions_stacked_and_shared_experts():
     assert result["experts"][2][0][0] == "e3.gate_proj.weight"
 
 
+def test_plan_keeps_bundled_mtp_experts_out_of_decoder_layers():
+    names = [
+        "language_model.model.layers.0.mlp.switch_mlp.gate_proj.weight",
+        "mtp.layers.0.mlp.switch_mlp.gate_proj.weight",
+        "model.mtp.layers.0.mlp.experts.3.gate_proj.weight",
+        "language_model.mtp.layers.0.mlp.experts.gate_up_proj.weight",
+    ]
+    result = plan(names)
+    assert result["experts"][0] == [(None, names[0], "STACK")]
+    assert set(names[1:]) <= set(result["resident"])
+
+
 def test_expert_store_get_is_thread_safe(tmp_path):
     _, offload = _build_and_repack(tmp_path)
     store = ExpertStore(str(offload))
