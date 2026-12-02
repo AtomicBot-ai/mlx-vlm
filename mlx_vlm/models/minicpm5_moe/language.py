@@ -74,6 +74,7 @@ class Router(nn.Module):
             ranking = mx.where(mask[..., None], groups, -mx.inf).flatten(-2)
         k = args.num_experts_per_tok
         indices = mx.argpartition(-ranking, k - 1, axis=-1)[..., :k]
+        indices = mx.stop_gradient(indices)
         weights = mx.take_along_axis(scores, indices, axis=-1)
         if args.norm_topk_prob:
             weights = weights / (weights.sum(-1, keepdims=True) + 1e-20)

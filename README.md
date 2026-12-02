@@ -83,6 +83,7 @@ Some models have detailed documentation with prompt formats, examples, and best 
 | LocateAnything | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/locateanything/README.md) |
 | Moondream2 | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/moondream2/README.md) |
 | Moondream3 | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/moondream3/README.md) |
+| Granite Embedding Vision R2 | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/granite_embedding_vision/README.md) |
 | EmbeddingGemma 2 | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/embedding_gemma2/README.md) |
 | Mistral Multimodal Embed (Clipstral) | [Docs](mlx_vlm/models/mistral_contrastive/README.md) |
 | Gemma 4 | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/gemma4/README.md) |
@@ -1538,7 +1539,7 @@ curl -X POST "http://localhost:8080/v1/embeddings" \
   }'
 ```
 
-Preload a default with `--embedding-model <repo-or-path>`. Supported architectures: BERT, XLM-RoBERTa, ModernBERT, Qwen3-Embedding, EmbeddingGemma (gemma3), LFM2, SigLIP (text), Qwen3-VL-Embedding, Llama-Nemotron-VL, and Mistral Multimodal Embed (text/image), plus LLM2Vec bidirectional Llama. ColBERT-style multi-vector models (ColIdefics3, ColQwen2.5, LFM2-ColBERT) are also available for late-interaction use.
+Preload a default with `--embedding-model <repo-or-path>`. Supported architectures: BERT, XLM-RoBERTa, ModernBERT, Qwen3-Embedding, EmbeddingGemma (gemma3), LFM2, SigLIP (text), Qwen3-VL-Embedding, Llama-Nemotron-VL, and Mistral Multimodal Embed (text/image), plus LLM2Vec bidirectional Llama. Granite Embedding Vision R2 supports both single-vector and multi-vector text/image retrieval. ColBERT-style multi-vector models (ColIdefics3, ColQwen2.5, LFM2-ColBERT) are also available for late-interaction use.
 
 For image embeddings, set `--embedding-image-batch-size 8` or `MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE=8` to change the maximum images per batch (default: `16`). Use a positive integer; smaller batches reduce peak memory. You can also update `embedding_image_batch_size` through `PATCH /v1/settings` without reloading the model. Each request keeps the batch size it started processing with, preserves input order, and uses single-image processing for models without independent encoders.
 

@@ -105,6 +105,19 @@ def test_minicpm5_moe_group_routing_and_expert_weights():
         assert mx.array_equal(weights[key], expected)
 
 
+@pytest.mark.parametrize("n_group", [1, 2])
+def test_minicpm5_moe_router_backpropagates_through_dispatch(n_group):
+    module, config = regression_config(
+        model_case("minicpm5_moe"), {"n_group": n_group, "topk_group": 1}
+    )
+    block = module.Model(config).layers[1].mlp
+    x = mx.random.normal((1, 3, config.hidden_size))
+    _, grads = nn.value_and_grad(block, lambda m, inp: m(inp).sum())(block, x)
+    gate_grad = grads["gate"]["weight"]
+    assert bool(mx.all(mx.isfinite(gate_grad)))
+    assert bool(mx.any(gate_grad != 0))
+
+
 class TestMiniMaxM31Flash(unittest.TestCase):
     def test_router_dtype_sanitization_is_idempotent(self):
         from mlx_vlm.models.minimax_m3_vl import Model, ModelConfig
@@ -965,7 +978,9 @@ class ModelChecks:
         mask = mx.array([[1, 1, 1, 0]])
         output = model(mx.array([[1, 2, 3, 0]]), attention_mask=mask)
         changed_padding = model(mx.array([[1, 2, 3, 9]]), attention_mask=mask)
-        width = config.text_config.embedding_dim
+        width = getattr(
+            config.text_config, "embedding_dim", config.text_config.hidden_size
+        )
         assert output.last_hidden_state.shape == (1, 4, width)
         assert output.text_embeds.shape == (1, width)
         assert output.text_embeds.dtype == mx.float32
@@ -2999,6 +3014,191 @@ class TestLfm2ColbertCheckpoint:
         np.testing.assert_array_equal(
             actual.last_hidden_state, expected.last_hidden_state
         )
+
+
+@pytest.fixture
+def granite_embedding_case():
+    mx.random.seed(17)
+    return regression_config(model_case("granite_embedding_vision"))
+
+
+@pytest.fixture
+def granite_embedding_image_inputs(granite_embedding_case):
+    _, config = granite_embedding_case
+    # An 8x4 patch grid yields 4x2 image tokens plus four row separators.
+    return {
+        "input_ids": mx.array([[2, *([config.image_token_id] * 12), 1]]),
+        "pixel_values": mx.random.normal((1, 32, 12)),
+        "spatial_shapes": mx.array([[8, 4]]),
+    }
+
+
+@pytest.mark.parametrize("left", [False, True])
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+def test_granite_embedding_padding_preserves_both_embedding_heads(
+    granite_embedding_case, left, dtype
+):
+    module, config = granite_embedding_case
+    model = module.Model(config)
+    model.set_dtype(dtype)
+    model.eval()
+    ids = mx.array([[2, 4, 5, 1]])
+    single = model(ids)
+    short = [0, 0, 2, 4, 5, 1] if left else [2, 4, 5, 1, 0, 0]
+    mask = [0, 0, 1, 1, 1, 1] if left else [1, 1, 1, 1, 0, 0]
+    batch = model(
+        mx.array([short, [2, 9, 8, 7, 6, 1]]), attention_mask=mx.array([mask, [1] * 6])
+    )
+    valid = slice(2, 6) if left else slice(0, 4)
+    tolerance = 0.02 if dtype == mx.bfloat16 else 1e-5
+    np.testing.assert_allclose(
+        batch.text_embeds[0], single.text_embeds[0], atol=tolerance
+    )
+    np.testing.assert_allclose(
+        batch.token_embeddings[0, valid], single.token_embeddings[0], atol=tolerance
+    )
+    assert (
+        float(mx.max(mx.abs(batch.token_embeddings[0] * (1 - mx.array(mask))[:, None])))
+        == 0
+    )
+    np.testing.assert_allclose(mx.linalg.norm(batch.text_embeds, axis=-1), 1, atol=1e-6)
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_granite_embedding_quantized_roundtrip(granite_embedding_case, tmp_path, bits):
+    module, config = granite_embedding_case
+    model = module.Model(config)
+    nn.quantize(
+        model,
+        bits=bits,
+        group_size=32,
+        class_predicate=lambda p, m: hasattr(m, "to_quantized")
+        and m.weight.shape[-1] % 32 == 0
+        and model.quant_predicate(p, m),
+    )
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters()))
+    )
+    cfg = asdict(config)
+    cfg["quantization"] = {"bits": bits, "group_size": 32}
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    reloaded = embedding_loader.load_embedding_model(tmp_path)
+    ids = mx.array([[2, 4, 1]])
+    np.testing.assert_array_equal(
+        reloaded(ids).token_embeddings, model(ids).token_embeddings
+    )
+
+
+def test_granite_embedding_explicit_positions_and_bidirectional_attention(
+    granite_embedding_case,
+):
+    module, config = granite_embedding_case
+    model = module.Model(config)
+    model.eval()
+    ids = mx.array([[2, 4, 5, 1]])
+    original = model(ids)
+    explicit = model(ids, position_ids=mx.array([[0, 1, 2, 3]]))
+    np.testing.assert_allclose(
+        original.token_embeddings, explicit.token_embeddings, atol=1e-5
+    )
+    changed_positions = model(ids, position_ids=mx.array([[0, 1, 10, 11]]))
+    assert (
+        float(
+            mx.max(
+                mx.abs(original.token_embeddings - changed_positions.token_embeddings)
+            )
+        )
+        > 1e-4
+    )
+    changed_suffix = model(mx.array([[2, 4, 9, 1]]))
+    assert (
+        float(mx.max(mx.abs(original.text_embeds - changed_suffix.text_embeds))) > 1e-4
+    )
+
+
+@pytest.mark.parametrize(
+    "loader",
+    [load_model, embedding_loader.load_embedding_model],
+    ids=["standard", "embedding"],
+)
+def test_granite_embedding_checkpoint_roundtrip(
+    granite_embedding_case, granite_embedding_image_inputs, tmp_path, loader
+):
+    module, config = granite_embedding_case
+    model = module.Model(config)
+    model.eval()
+    inputs = granite_embedding_image_inputs
+    original = {}
+    for key, value in tree_flatten(model.parameters()):
+        if key.startswith("projection."):
+            continue
+        key = key.replace(
+            "additional_embedding.",
+            "text_model.embeddings.tok_embeddings.additional_embedding.",
+        )
+        original[key] = value
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), original)
+    dense = tmp_path / "2_Dense"
+    dense.mkdir()
+    mx.save_safetensors(
+        str(dense / "model.safetensors"), {"linear.weight": model.projection.weight}
+    )
+    (tmp_path / "config.json").write_text(json.dumps(asdict(config)))
+    loaded = loader(tmp_path)
+    np.testing.assert_allclose(
+        loaded(**inputs).token_embeddings, model(**inputs).token_embeddings, atol=1e-6
+    )
+    sanitized = model.sanitize(
+        {**original, "2_Dense.linear.weight": model.projection.weight}
+    )
+    assert set(sanitized) == set(model.sanitize(sanitized))
+    # A copied ST sidecar must not overwrite an already converted projection.
+    mx.save_safetensors(
+        str(dense / "model.safetensors"),
+        {"linear.weight": mx.zeros_like(model.projection.weight)},
+    )
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), dict(tree_flatten(loaded.parameters()))
+    )
+    converted = loader(tmp_path)
+    np.testing.assert_allclose(
+        converted(**inputs).text_embeds, model(**inputs).text_embeds, atol=1e-6
+    )
+    np.testing.assert_array_equal(converted.projection.weight, model.projection.weight)
+
+
+@pytest.mark.parametrize(
+    "scenario,error",
+    [
+        ("truncated_tokens", "does not match"),
+        ("missing_spatial_shapes", "spatial_shapes is required"),
+    ],
+)
+def test_granite_embedding_image_validation(
+    granite_embedding_case, granite_embedding_image_inputs, scenario, error
+):
+    module, config = granite_embedding_case
+    inputs = granite_embedding_image_inputs
+    if scenario == "truncated_tokens":
+        inputs["input_ids"] = inputs["input_ids"][:, :4]
+        inputs["attention_mask"] = mx.ones((1, 4), mx.int32)
+    else:
+        del inputs["spatial_shapes"]
+    with pytest.raises(ValueError, match=error):
+        module.Model(config)(**inputs)
+
+
+def test_granite_embedding_maxsim_masks_padding_even_for_negative_matches(
+    granite_embedding_case,
+):
+    module, _ = granite_embedding_case
+    queries = mx.array([[[1.0, 0.0], [0.0, 0.0]]])
+    documents = mx.array([[[-1.0, 0.0], [0.0, 0.0]], [[0.0, 1.0], [0.0, 0.0]]])
+    np.testing.assert_array_equal(
+        module.score_multi_vector(queries, documents), [[-1.0, 0.0]]
+    )
+    with pytest.raises(ValueError, match="at least one"):
+        module.score_multi_vector(queries, mx.zeros((1, 2, 2)))
 
 
 @pytest.fixture

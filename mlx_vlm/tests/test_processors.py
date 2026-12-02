@@ -4604,6 +4604,128 @@ class TestVideoMetadataForwarding:
 
 
 @pytest.fixture
+def granite_embedding_processor():
+    from tokenizers.processors import TemplateProcessing
+
+    vocab = {
+        "<pad>": 0,
+        "<eos>": 1,
+        "<bos>": 2,
+        "<unk>": 3,
+        "Mars": 4,
+        "pages": 5,
+        "about": 6,
+        "revenue": 7,
+        "<image>": 71,
+    }
+    tokenizer = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
+    tokenizer.pre_tokenizer = Whitespace()
+    tokenizer.post_processor = TemplateProcessing(
+        single="<bos> $A <eos>", special_tokens=[("<bos>", 2), ("<eos>", 1)]
+    )
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=tokenizer,
+        pad_token="<pad>",
+        bos_token="<bos>",
+        eos_token="<eos>",
+        unk_token="<unk>",
+        additional_special_tokens=["<image>"],
+    )
+    image_processor = m.granite_embedding_vision.GraniteEmbeddingVisionImageProcessor(
+        **PROFILES["granite_embedding_vision_image"]
+    )
+    return c.granite_embedding_vision(tokenizer, image_processor)
+
+
+@pytest.fixture
+def granite_embedding_model():
+    from mlx_vlm.tests.test_models import model_case, regression_config
+
+    module, config = regression_config(model_case("granite_embedding_vision"))
+    model = module.Model(config)
+    model.eval()
+    return model
+
+
+def test_granite_embedding_rectangular_image_batch_matches_individual(
+    granite_embedding_model, granite_embedding_processor
+):
+    model, processor = granite_embedding_model, granite_embedding_processor
+    images = [Image.new("RGB", (8, 8), "red"), Image.new("RGB", (16, 8), "blue")]
+    batch = model(**processor(images=images))
+    for i, image in enumerate(images):
+        inputs = processor(images=image)
+        single = model(**inputs)
+        n = inputs["input_ids"].shape[1]
+        np.testing.assert_allclose(
+            batch.text_embeds[i], single.text_embeds[0], atol=2e-5
+        )
+        np.testing.assert_allclose(
+            batch.token_embeddings[i, :n], single.token_embeddings[0], atol=2e-5
+        )
+    # The patch grid and separator tokens are part of the text sequence.
+    inputs = processor(images=images)
+    assert inputs["spatial_shapes"].tolist() == [[4, 4], [4, 8]]
+    assert inputs["attention_mask"].sum(axis=1).tolist() == [8, 12]
+    assert batch.image_embeds.shape == (2, 32)
+
+
+def test_granite_embedding_query_expansion_and_image_validation(
+    granite_embedding_processor,
+):
+    processor = granite_embedding_processor
+    np.testing.assert_array_equal(
+        processor(text="Mars", task="query")["input_ids"],
+        processor(text="pages about Mars")["input_ids"],
+    )
+    assert processor(text="Mars")["input_ids"].shape[1] == 3
+    images = [Image.new("RGBA", (8, 8), "white")]
+    with pytest.raises(ValueError, match="More images"):
+        processor(text="revenue", images=images)
+    with pytest.raises(ValueError, match="More image placeholders"):
+        processor(text="<image><image>", images=images)
+    with pytest.raises(ValueError, match="truncated"):
+        processor(images=images, truncation=True, max_length=4)
+    assert processor(images=images)["spatial_shapes"].tolist() == [[4, 4]]
+
+
+@pytest.mark.parametrize(
+    "shape,expected",
+    [((768, 512), (48, 32)), ((512, 768), (32, 48)), ((160, 256), (20, 32))],
+)
+def test_granite_embedding_patch_budget_preserves_aspect(shape, expected):
+    assert m.granite_embedding_vision.patch_grid(*shape, 16, 4, 576, 2880) == expected
+
+
+def test_granite_embedding_processor_checkpoint_roundtrip(
+    granite_embedding_model, granite_embedding_processor, tmp_path
+):
+    from dataclasses import asdict
+
+    from mlx.utils import tree_flatten
+
+    from mlx_vlm.utils import load
+
+    model, processor = granite_embedding_model, granite_embedding_processor
+    processor.save_pretrained(tmp_path)
+    _write_configs(tmp_path, config=asdict(model.config))
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters()))
+    )
+    image = Image.new("RGB", (8, 16), "green")
+    inputs = processor(images=image)
+    converted, loaded_processor = load(str(tmp_path))
+    restored_inputs = loaded_processor(images=image)
+    for key in inputs:
+        equal(restored_inputs[key], inputs[key])
+    expected, actual = model(**inputs), converted(**restored_inputs)
+    for head in ("text_embeds", "token_embeddings"):
+        np.testing.assert_allclose(
+            getattr(actual, head), getattr(expected, head), atol=1e-6
+        )
+
+
+@pytest.fixture
 def embedding_gemma2_processor():
     from transformers.models.gemma4.feature_extraction_gemma4 import (
         Gemma4AudioFeatureExtractor,

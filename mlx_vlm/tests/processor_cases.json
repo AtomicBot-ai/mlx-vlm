@@ -1,5 +1,6 @@
 {
   "modules": {
+    "granite_embedding_vision": ["granite_embedding_vision", "GraniteEmbeddingVisionProcessor"],
     "flint": ["flint", "FlintProcessor"],
     "aya_vision": ["aya_vision", "AyaVisionProcessor"],
     "deepseek": ["deepseek_v4", "DeepseekV4Processor"],
@@ -113,6 +114,8 @@
     "ernie4_5_moe_vl": {"class": "Ernie4_5_VLProcessor"}
   },
   "routes": [
+    ["granite_embedding_vision", "granite_embedding_vision", "GraniteEmbeddingVisionProcessor"],
+    ["modernvbertr2_granite_naflex_qformer", "granite_embedding_vision", "GraniteEmbeddingVisionProcessor"],
     ["unlimited-ocr", "unlimited_ocr", "UnlimitedOCRProcessor"],
     ["inkling2", "inkling2", "Inkling2Processor"],
     ["inkling2_loop", "inkling2", "Inkling2Processor"],
@@ -304,6 +307,7 @@
     }
   },
   "profiles": {
+    "granite_embedding_vision_image": {"patch_size": 2, "min_num_patches": 16, "max_num_patches": 64},
     "gemma_image": {
       "patch_size": 2,
       "pooling_kernel_size": 2,
