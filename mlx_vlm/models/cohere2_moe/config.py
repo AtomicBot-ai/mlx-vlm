@@ -13,6 +13,7 @@ class ModelConfig(BaseModelConfig):
     intermediate_size: int = 1024
     num_attention_heads: int = 64
     num_key_value_heads: int = 8
+    max_position_embeddings: Optional[int] = None
     rope_theta: float = 50000.0
     vocab_size: int = 256000
     layer_norm_eps: float = 1e-05

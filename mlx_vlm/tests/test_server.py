@@ -5773,6 +5773,18 @@ class TestCompaction:
         monkeypatch.setattr(server.runtime.config, "max_kv_size", 4096)
         assert compaction._context_limit(config) == 4096
 
+    @pytest.mark.parametrize("configured,expected", [(None, 500000), (4096, 4096)])
+    def test_cohere_context_limit_survives_config_loading(
+        self, configured, expected, monkeypatch
+    ):
+        from mlx_vlm.models.cohere2_moe.config import ModelConfig
+
+        config = ModelConfig.from_dict(
+            {"model_type": "cohere2_moe", "max_position_embeddings": 500000}
+        )
+        monkeypatch.setattr(server.runtime.config, "max_kv_size", configured)
+        assert compaction._context_limit(config) == expected
+
     @pytest.mark.parametrize("stream", [False, True])
     def test_auto_compaction_replay_and_stream_indices(self, mocked, stream):
         final = mocked.request(
