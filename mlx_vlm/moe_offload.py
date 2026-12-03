@@ -112,6 +112,50 @@ def _group_raw_names_by_layer(names) -> dict:
     return groups
 
 
+def _model_config(model_class, config: dict):
+    from .utils import update_module_configs
+
+    cfg = dict(config)
+    cfg.setdefault("text_config", cfg.pop("llm_config", {}))
+    cfg.setdefault("vision_config", {})
+    cfg.setdefault("audio_config", {})
+    model_config = model_class.ModelConfig.from_dict(cfg)
+    return update_module_configs(
+        model_config,
+        model_class,
+        cfg,
+        ["text", "vision", "perceiver", "projector", "audio"],
+    )
+
+
+def _native_quantization(build: str, config: dict) -> Optional[dict]:
+    """The per-path quantization a model resolves from its native
+    ``hf_quant_config.json`` sidecar, as ``load_model()`` does for regular
+    loading (e.g. Inkling 2, whose experts mix NVFP4 and MXFP8 while the
+    root config only says ModelOpt NVFP4). ``patch_model()`` reads only the
+    offload ``config.json``, so ``repack()`` must write this there.
+    """
+    from .utils import get_model_and_args
+
+    source_quant = config.get("quantization_config") or (
+        config.get("text_config") or {}
+    ).get("quantization_config")
+    if source_quant is not None and source_quant.get("quant_method") != "modelopt":
+        return None
+    sidecar = os.path.join(build, "hf_quant_config.json")
+    if not os.path.exists(sidecar):
+        return None
+    try:
+        model_class, _ = get_model_and_args(config=dict(config))
+    except KeyError:
+        return None
+    if not hasattr(getattr(model_class, "Model", None), "quantization_from_metadata"):
+        return None
+    model = model_class.Model(_model_config(model_class, config))
+    with open(sidecar) as f:
+        return model.quantization_from_metadata(json.load(f))
+
+
 def _get_language_sanitizer(config: dict):
     """A ``weights -> weights`` callable that mirrors
     ``mlx_vlm.utils.load_model()``'s own sanitize sequence exactly: the
@@ -142,7 +186,7 @@ def _get_language_sanitizer(config: dict):
     materialized, only sanitize()'s own transforms on the real loaded
     weights are.
     """
-    from .utils import get_model_and_args, sanitize_weights, update_module_configs
+    from .utils import get_model_and_args, sanitize_weights
 
     try:
         model_class, _ = get_model_and_args(config=dict(config))
@@ -158,17 +202,7 @@ def _get_language_sanitizer(config: dict):
     if not has_model_sanitize and not has_language_sanitize:
         return None
 
-    cfg = dict(config)
-    cfg.setdefault("text_config", cfg.pop("llm_config", {}))
-    cfg.setdefault("vision_config", {})
-    cfg.setdefault("audio_config", {})
-    model_config = model_class.ModelConfig.from_dict(cfg)
-    model_config = update_module_configs(
-        model_config,
-        model_class,
-        cfg,
-        ["text", "vision", "perceiver", "projector", "audio"],
-    )
+    model_config = _model_config(model_class, config)
     model = model_class.Model(model_config) if has_model_sanitize else None
     text_config = getattr(model_config, "text_config", None) or model_config
 
@@ -392,6 +426,7 @@ def repack(build: str, out: str, resident_shard_gb: float = 5.0) -> None:
         # call's output back down to just the group actually being written.
         probe_names = groups.get(0, [])
         probe_raw = load_names(probe_names) if probe_names else {}
+        written_resident = set()
 
         for lid in sorted(groups, key=lambda k: (k is None, k)):
             names = groups[lid]
@@ -407,10 +442,13 @@ def repack(build: str, out: str, resident_shard_gb: float = 5.0) -> None:
             del raw, merged
             gp = plan(list(sanitized))
             for n in gp["resident"]:
-                m = _LAYER_IDX_RE.search(n)
-                n_layer = int(m.group(1)) if m else None
-                if n_layer is not None and n_layer != lid:
+                # Layer 0 is written first, so anything the probe re-emits is
+                # already present. Filtering by layer index instead would drop
+                # tensors that sanitize() moves from a layerless source name to
+                # a per-layer one (e.g. Inkling 2's attn_res queries).
+                if n in written_resident:
                     continue  # leaked from the layer-0 probe
+                written_resident.add(n)
                 add_resident(n, sanitized[n])
             for glid, entries in sorted(gp["experts"].items()):
                 if glid != lid:
@@ -454,6 +492,8 @@ def repack(build: str, out: str, resident_shard_gb: float = 5.0) -> None:
                 dirs_exist_ok=True,
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
             )
+    if converted_quant is None:
+        converted_quant = _native_quantization(build, config)
     if converted_quant is not None:
         config["quantization"] = converted_quant
         config["quantization_config"] = converted_quant
