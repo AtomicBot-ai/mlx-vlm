@@ -4332,6 +4332,55 @@ def test_prepare_inputs_image_limits_are_per_request(name):
     assert processor.image_processor.max_pixels == 1048576
 
 
+def test_paddleocr_vl_image_limits_reach_image_processor():
+    # PaddleOCR-VL-1.8's "Spotting:" task needs a larger max_pixels; the
+    # processor used to drop these kwargs (and ignored `size`) silently.
+    module = importlib.import_module(
+        "mlx_vlm.models.paddleocr_vl.processing_paddleocr_vl"
+    )
+    tok = ProcessorTokenizer(tokens={"<image>": 100})
+    image_processor = module.ImageProcessor(
+        min_pixels=28 * 28, max_pixels=112 * 112, patch_size=14, merge_size=2
+    )
+    with _ignore_types(module.PaddleOCRVLProcessor):
+        processor = module.PaddleOCRVLProcessor(
+            image_processor=image_processor, tokenizer=tok
+        )
+    image = Image.new("RGB", (112, 112))
+    for options, expected_tokens in [
+        ({}, 16),
+        (dict(max_pixels=56 * 56), 4),
+        (dict(min_pixels=224 * 224), 64),
+        ({}, 16),
+    ]:
+        inputs = prepare_inputs(
+            processor,
+            prompts=processor.image_token,
+            images=[image],
+            temperature=0.7,
+            max_tokens=8,
+            **options,
+        )
+        assert int(inputs["image_grid_thw"][0].prod()) // 4 == expected_tokens
+        assert inputs["input_ids"].shape[-1] == expected_tokens
+        assert not (
+            {"min_pixels", "max_pixels", "size", "temperature", "max_tokens"}
+            & tok.last_kwargs.keys()
+        )
+    one_token = {"shortest_edge": 784, "longest_edge": 784}
+    for options, expected_tokens in [
+        (dict(images_kwargs={"max_pixels": 56 * 56}), 4),
+        (dict(size=one_token), 1),
+        (dict(images_kwargs={"size": one_token}), 1),
+        (dict(size=one_token, max_pixels=56 * 56), 4),
+    ]:
+        direct = processor(images=[image], text=processor.image_token, **options)
+        assert int(np.prod(direct["image_grid_thw"][0])) // 4 == expected_tokens
+        assert not ({"images_kwargs", "size", "max_pixels"} & tok.last_kwargs.keys())
+    assert image_processor.min_pixels == 28 * 28
+    assert image_processor.max_pixels == 112 * 112
+
+
 def _make_test_image_bytes():
     """Create a small valid PNG in memory."""
     from PIL import Image as PILImage
