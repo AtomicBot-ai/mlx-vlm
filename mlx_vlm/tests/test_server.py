@@ -7614,6 +7614,7 @@ def test_thinking_stream_markers(family, enabled):
     assert _thoughts(_feed_thinking(state, [t.text for t in tokens])) == expected
 
 
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning", "thinking"])
 @pytest.mark.parametrize(
     "prefix,text,expected",
     [
@@ -7623,12 +7624,12 @@ def test_thinking_stream_markers(family, enabled):
         ("", "<think>Think.</think>Answer.", ("Think.", "Answer.")),
     ],
 )
-def test_response_template_prefilled_thinking(prefix, text, expected):
+def test_response_template_prefilled_thinking(field, prefix, text, expected):
     tokenizer = _ResponseTemplateTokenizer(
         {
             "start_anchor_pattern": r"<\|im_start\|>assistant\n",
             "fields": {
-                "reasoning_content": {
+                field: {
                     "open_pattern": r"<think>\n?",
                     "close_pattern": r"</think>\s*",
                     "content": "text",
@@ -7643,11 +7644,65 @@ def test_response_template_prefilled_thinking(prefix, text, expected):
     )
     processor = NS(tokenizer=tokenizer)
     state = server.make_response_stream_state(processor, prompt=prompt)
-    assert _thoughts(_feed_thinking(state, list(text), last=True)) == expected
+    deltas = _feed_thinking(state, list(text), last=True)
+    assert _thoughts(deltas) == expected
+    if "</think>" in text:
+        assert any(delta.thinking_closed for delta in deltas)
     assert server._split_thinking(text, processor=processor, prompt=prompt) == (
         expected[0] or None,
         expected[1],
     )
+
+
+@pytest.mark.parametrize("api", ["chat", "responses", "messages"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("batched", [False, True])
+def test_response_template_thinking_field(client, api, stream, batched):
+    # MedGemma names the thought channel "thinking" in its response template.
+    processor = _template_processor(
+        {
+            "start_anchor": ["<|turn>model\n", "<tool_response|>"],
+            "fields": {
+                "thinking": {
+                    "open": "<|channel>thought\n",
+                    "close": "<channel|>",
+                    "content": "text",
+                },
+                "content": {"close": "<turn|>", "content": "text"},
+            },
+        }
+    )
+    output = "<|channel>thought\nCheck the arithmetic.<channel|>391<turn|>"
+    tokens = [*map(_token, output), _token(finish_reason="stop")]
+    with _endpoint(
+        processor=processor,
+        template="<|turn>user\n17 * 23?<turn|>\n<|turn>model\n",
+        result=_result(output, finish_reason="stop"),
+        chunks=[_result(t.text, finish_reason=t.finish_reason) for t in tokens],
+        generator=_streaming(tokens) if batched else None,
+    ):
+        response = _post(client, api, stream=stream, enable_thinking=True)
+    assert response.status_code == 200, response.text
+    if stream:
+        actual = _thinking_text(response, api)
+    else:
+        body = response.json()
+        if api == "chat":
+            message = body["choices"][0]["message"]
+            actual = message["reasoning_content"], message["content"]
+        elif api == "responses":
+            reasoning = [
+                part
+                for item in body["output"]
+                if item["type"] == "reasoning"
+                for part in item["summary"]
+            ]
+            actual = _joined(reasoning, "text"), body["output_text"]
+        else:
+            actual = _joined(body["content"], "thinking"), _joined(
+                body["content"], "text"
+            )
+    assert actual == ("Check the arithmetic.", "391")
 
 
 @pytest.mark.parametrize("api", ["chat", "responses", "messages"])
