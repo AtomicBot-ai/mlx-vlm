@@ -41,6 +41,11 @@ from mlx_vlm.prompt_utils import (
     get_chat_template,
 )
 from mlx_vlm.server.generation import GenerationArguments
+from mlx_vlm.tests.test_models import (
+    regression_cases,
+    regression_config,
+    regression_fields,
+)
 from mlx_vlm.tokenizer_utils import (
     REPLACEMENT_CHAR,
     BPEStreamingDetokenizer,
@@ -6258,3 +6263,56 @@ def test_dots_ocr_native_image_processor(tmp_path, nested_config):
         assert out["input_ids"].tolist() == [
             [processor.image_token_id] * (patches // 4)
         ]
+
+
+@pytest.mark.parametrize("case", regression_cases("qwen4"), ids=lambda c: c["id"])
+def test_qwen4_load_and_generate(tmp_path, case):
+    from mlx.utils import tree_flatten
+
+    from mlx_vlm import load
+
+    mx.random.seed(7)
+    module, config = regression_config(case)
+    model = module.Model(config)
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"),
+        dict(tree_flatten(model.parameters())),
+        metadata={"format": "mlx"},
+    )
+    tokens = [f"t{i}" for i in range(64)]
+    tokens[58:62] = [
+        "<|vision_end|>",
+        "<|vision_start|>",
+        "<|image_pad|>",
+        "<|video_pad|>",
+    ]
+    fast_tokenizer(
+        tokens, eos_token="t2", additional_special_tokens=tokens[58:62]
+    ).save_pretrained(tmp_path)
+    _write_configs(
+        tmp_path,
+        config=regression_fields(case),
+        preprocessor_config={
+            "patch_size": 2,
+            "temporal_patch_size": 2,
+            "merge_size": 2,
+            "size": {"shortest_edge": 16, "longest_edge": 64},
+        },
+    )
+    model, processor = load(tmp_path)
+    text_only = case["module"].endswith("_text")
+    kwargs = {} if text_only else {"image": [Image.new("RGB", (4, 4), "red")]}
+    prompt = (
+        "t3 t5" if text_only else "<|vision_start|><|image_pad|><|vision_end|> t3 t5"
+    )
+    result = generate(
+        model,
+        processor,
+        prompt=prompt,
+        max_tokens=4,
+        temperature=0,
+        verbose=False,
+        **kwargs,
+    )
+    assert 0 < result.generation_tokens <= 4
+    assert result.text

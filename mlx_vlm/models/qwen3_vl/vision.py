@@ -192,6 +192,10 @@ class VisionModel(nn.Module):
             "qwen3_5_moe_vision",
             "qwen4_exp",
             "qwen4_exp_vision",
+            "qwen4",
+            "qwen4_vision",
+            "qwen4_moe",
+            "qwen4_moe_vision",
         ]:
             raise ValueError(f"Unsupported model type: {self.model_type}")
 

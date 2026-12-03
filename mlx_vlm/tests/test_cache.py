@@ -93,8 +93,11 @@ from mlx_vlm.tests.test_models import (
     make_ernie55_model,
     make_inkling2_model,
     model_case,
-    tiny_language_model,
 )
+from mlx_vlm.tests.test_models import (
+    qwen4_reference_checkpoint as qwen4_reference_checkpoint,
+)
+from mlx_vlm.tests.test_models import regression_cases, tiny_language_model
 from mlx_vlm.turboquant import (
     BatchTurboQuantKVCache,
     TurboQuantKVCache,
@@ -4883,3 +4886,37 @@ def test_ernie55_cache_merge_extract_filter_and_reset():
         atol=2e-5,
         rtol=2e-5,
     )
+
+
+@pytest.mark.parametrize("case", regression_cases("qwen4"), ids=lambda c: c["id"])
+@pytest.mark.parametrize("original_format", [False, True])
+def test_qwen4_transformers_chunked_prefill_and_decode(qwen4_reference_checkpoint):
+    model, reference, torch = qwen4_reference_checkpoint
+    ids = np.array([[3 + (i * 7) % 50 for i in range(48)]])
+    with torch.no_grad():
+        expected = reference(torch.tensor(ids), use_cache=False).logits.numpy()
+    cache = model.language_model.make_cache()
+    chunks = [
+        np.array(model.language_model(mx.array(ids[:, start:end]), cache=cache).logits)
+        for start, end in [(0, 3), (3, 13), (13, 29), (29, 47), (47, 48)]
+    ]
+    np.testing.assert_allclose(
+        np.concatenate(chunks, axis=1), expected, atol=2e-6, rtol=2e-5
+    )
+
+    # Compare actual autoregressive token selection, not just one forward.
+    reference_ids = torch.tensor(ids)
+    mlx_logits = mx.array(chunks[-1][:, -1:])
+    for _ in range(16):
+        with torch.no_grad():
+            next_id = (
+                reference(reference_ids, use_cache=False)
+                .logits[:, -1]
+                .argmax(-1, keepdim=True)
+            )
+        np.testing.assert_array_equal(
+            np.array(mx.argmax(mlx_logits[:, -1], -1, keepdims=True)),
+            next_id.numpy(),
+        )
+        reference_ids = torch.cat([reference_ids, next_id], dim=1)
+        mlx_logits = model.language_model(mx.array(next_id.numpy()), cache=cache).logits

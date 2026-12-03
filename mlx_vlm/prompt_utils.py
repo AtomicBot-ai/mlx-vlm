@@ -61,6 +61,8 @@ MODEL_CONFIG = {
     "prism_hadamard_qwen35": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "qwen3_5_moe": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "qwen4_exp": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "qwen4": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "qwen4_moe": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "qwen3_omni_moe": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "minicpmo": MessageFormat.IMAGE_TOKEN,
     "minicpmv4_6": MessageFormat.IMAGE_TOKEN_WRAPPED,
@@ -141,6 +143,8 @@ MODEL_CONFIG = {
     "hrm_text": MessageFormat.TEXT_ONLY,
     "minimax_m3": MessageFormat.TEXT_ONLY,
     "qwen3_5_text": MessageFormat.TEXT_ONLY,
+    "qwen4_text": MessageFormat.TEXT_ONLY,
+    "qwen4_moe_text": MessageFormat.TEXT_ONLY,
     "limite": MessageFormat.TEXT_ONLY,
 }
 
@@ -360,6 +364,8 @@ class MessageFormatter:
             "prism_hadamard_qwen35",
             "qwen3_5_moe",
             "qwen4_exp",
+            "qwen4",
+            "qwen4_moe",
             "qwen3_omni_moe",
             "gemma4",
             "gemma4_unified",
