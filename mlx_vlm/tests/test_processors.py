@@ -6574,6 +6574,24 @@ def test_dots_ocr_native_image_processor(tmp_path, nested_config):
         ]
 
 
+@pytest.mark.parametrize("model_type", ["qwen4", "qwen4_moe"])
+@pytest.mark.parametrize("root_template", [False, True])
+def test_qwen4_compat_chat_template(tmp_path, model_type, root_template):
+    importlib.import_module(f"mlx_vlm.models.{model_type}")
+    _write_configs(tmp_path, config={"model_type": model_type})
+    fast_tokenizer(("[UNK]", "[PAD]", "hello")).save_pretrained(tmp_path)
+    compat = tmp_path / "tokenizer-compat"
+    compat.mkdir()
+    template = "{{ messages[0].content[0].text }} assistant:"
+    (compat / "chat_template.jinja").write_text("compat " + template)
+    if root_template:
+        (tmp_path / "chat_template.jinja").write_text("root " + template)
+
+    processor = load_processor(tmp_path, add_detokenizer=False)
+    prompt = apply_chat_template(processor, {"model_type": model_type}, "hello")
+    assert prompt == ("root" if root_template else "compat") + " hello assistant:"
+
+
 @pytest.mark.parametrize("case", regression_cases("qwen4"), ids=lambda c: c["id"])
 def test_qwen4_load_and_generate(tmp_path, case):
     from mlx.utils import tree_flatten

@@ -1,12 +1,11 @@
 """Row-addressable storage for Qwen4-Exp PLE weights.
 
-The production checkpoint stores the PLE table as 128 quantized embedding
-shards. Loading those shards as ordinary MLX parameters wires roughly 30 GiB
-of cold lookup data. This module instead maps the existing safetensors byte
-ranges and materializes only the rows selected for the current token.
+PLE tables can exceed 40 GB even in a 35B model. Map their safetensors byte
+ranges and materialize only the rows selected for the current token.
 """
 
 import json
+import math
 import os
 import shutil
 import struct
@@ -17,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 
 PLE_MARKER = ".ple.ple_embedding.ngram_embedding.shards."
@@ -26,6 +26,109 @@ _QUANTIZATION_LAYOUTS = {
     **{(bits, 32, "affine"): _AFFINE_TENSORS for bits in (1, 2, 3, 4, 5, 6, 8)},
     (4, 16, "nvfp4"): (("weight", "U32"), ("scales", "U8")),
 }
+
+
+class OffloadedNGramEmbedding(nn.Embedding):
+    """Floating-point checkpoint rows, with lazy parameters retained for export."""
+
+    def __init__(self, weight, file_path, tensor, payload_offset, row_offset=0):
+        nn.Module.__init__(self)
+        # Like DeepSeek's Engram loader, hide the full tensor during the loader's
+        # eager evaluation. The model_path setter restores it afterwards so
+        # saving and conversion still see the complete checkpoint.
+        object.__setattr__(self, "_source_weight", weight)
+        self._dtype = weight.dtype
+        dtype = {
+            "BF16": (np.uint16, mx.bfloat16),
+            "F16": (np.float16, mx.float16),
+            "F32": (np.float32, mx.float32),
+        }.get(tensor["dtype"])
+        start, end = tensor["data_offsets"]
+        shape = tensor["shape"]
+        if (
+            dtype is None
+            or dtype[1] != weight.dtype
+            or len(shape) != 2
+            or shape[1] != weight.shape[1]
+            or row_offset + weight.shape[0] > shape[0]
+            or end - start != math.prod(shape) * np.dtype(dtype[0]).itemsize
+        ):
+            raise ValueError("N-gram checkpoint tensor does not match embedding")
+        self._rows = np.memmap(
+            file_path,
+            mode="r",
+            dtype=dtype[0],
+            offset=payload_offset
+            + start
+            + row_offset * weight.shape[1] * weight.itemsize,
+            shape=weight.shape,
+        )
+
+    def restore_parameters(self):
+        if "weight" not in self:
+            self.weight = self._source_weight
+
+    def __call__(self, indices):
+        # Indexing makes a copy of only the requested rows. BF16 is mapped as
+        # uint16 and bitcast, preserving every checkpoint bit without conversion.
+        return mx.array(self._rows[np.asarray(indices)]).view(
+            self._dtype, stream=mx.cpu
+        )
+
+
+def offload_ngram_embeddings(model, weights, sources):
+    """Remove floating-point PLE tables from the loader's eager parameter set."""
+    model_path = getattr(model.config, "model_path", None)
+    if model_path is None or not sources:
+        return
+    path = Path(model_path)
+    index_path = path / "model.safetensors.index.json"
+    index = (
+        json.loads(index_path.read_text())["weight_map"] if index_path.exists() else {}
+    )
+    headers = {}
+
+    def read_header(file_path):
+        if file_path not in headers:
+            with file_path.open("rb") as handle:
+                length = struct.unpack("<Q", handle.read(8))[0]
+                headers[file_path] = (8 + length, json.loads(handle.read(length)))
+        return headers[file_path]
+
+    if not index:
+        for file_path in sorted(path.glob("*.safetensors")):
+            _, header = read_header(file_path)
+            index.update(
+                {key: file_path.name for key in header if key != "__metadata__"}
+            )
+
+    for layer_idx, layer in enumerate(model.language_model.layers):
+        ple = getattr(layer, "ple", None)
+        if ple is None:
+            continue
+        embedding = ple.ple_embedding.ngram_embedding
+        for shard_idx in range(len(getattr(embedding, "shards", ()))):
+            prefix = (
+                f"language_model.model.layers.{layer_idx}.ple.ple_embedding."
+                f"ngram_embedding.shards.{shard_idx}"
+            )
+            key = prefix + ".weight"
+            weight = weights.get(key)
+            # Quantized PLE checkpoints retain their existing loading path.
+            if weight is None or prefix + ".scales" in weights:
+                continue
+            source_key, row_offset = sources[key]
+            file_path = path / index[source_key]
+            offset, header = read_header(file_path)
+            if header[source_key]["dtype"] not in {"BF16", "F16", "F32"}:
+                # FP8 tables transformed by sanitization are not a direct view
+                # of the checkpoint bytes; keep their resident loading path.
+                continue
+            embedding.shards[shard_idx].load_weights([("weight", weight)])
+            embedding.shards[shard_idx] = OffloadedNGramEmbedding(
+                weight, file_path, header[source_key], offset, row_offset
+            )
+            del weights[key]
 
 
 def _quantization_layout(quantization):

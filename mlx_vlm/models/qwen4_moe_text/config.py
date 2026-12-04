@@ -9,6 +9,7 @@ from ..qwen4_text.config import sanitize_quantization_config
 class ModelConfig(TextConfig):
     quantization: Optional[Dict] = None
     quantization_config: Optional[Dict] = None
+    model_path: Optional[str] = None
 
     def __post_init__(self):
         super().__post_init__()

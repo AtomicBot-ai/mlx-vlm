@@ -9595,6 +9595,121 @@ def test_qwen4_quantized_roundtrip(tmp_path, case, tied):
     assert mx.allclose(decoded, actual[:, -1:], atol=2e-3)
 
 
+@pytest.mark.parametrize(
+    "case",
+    [case for case in regression_cases("qwen4") if "moe" in case["module"]],
+    ids=lambda c: c["id"],
+)
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
+@pytest.mark.parametrize("layout", ["mlx", "original", "flat", "indexed"])
+def test_qwen4_ngram_offloading(tmp_path, case, dtype, layout):
+    from mlx_vlm.load_progress import evaluate_model
+    from mlx_vlm.models.qwen4_exp.ple_storage import OffloadedNGramEmbedding
+
+    mx.random.seed(7)
+    values = regression_fields(case)
+    module, _ = get_model_and_args(values)
+    model = module.Model(module.ModelConfig.from_dict(values))
+    model.eval()
+    table = model.language_model.layers[0].ple.ple_embedding.ngram_embedding
+    for shard in table.shards:
+        shard.weight = shard.weight.astype(dtype)
+    ids = mx.array([[0, table.shard_offsets[1], table.shard_offsets[-1] - 1, 0]])
+    expected_rows = table(ids)
+    tokens = mx.array([[3, 5, 2, 9, 11]])  # Include an EOS n-gram boundary.
+    expected_logits = model.language_model(tokens).logits
+    mx.eval(expected_rows, expected_logits)
+    weights = dict(tree_flatten(model.parameters()))
+    prefix = "language_model.model.layers.0.ple.ple_embedding.ngram_embedding."
+    table_keys = {key for key in weights if key.startswith(prefix)}
+    if layout in {"original", "flat"}:
+        native_prefix = prefix.replace(
+            "language_model.model.",
+            "model." if case["module"].endswith("_text") else "model.language_model.",
+        )
+        if layout == "flat":
+            weights[native_prefix + "weight"] = mx.concatenate(
+                [
+                    weights.pop(prefix + f"shards.{i}.weight")
+                    for i in range(len(table.shards))
+                ]
+            )
+        else:
+            for i in range(len(table.shards)):
+                weights[native_prefix + f"shard_{i}.weight"] = weights.pop(
+                    prefix + f"shards.{i}.weight"
+                )
+    if layout == "indexed":
+        tables = {key: weights.pop(key) for key in table_keys}
+        mx.save_safetensors(str(tmp_path / "tables.safetensors"), tables)
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps(
+                {
+                    "weight_map": {
+                        **dict.fromkeys(weights, "model.safetensors"),
+                        **dict.fromkeys(tables, "tables.safetensors"),
+                    }
+                }
+            )
+        )
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    (tmp_path / "config.json").write_text(json.dumps(values))
+
+    def evaluate_resident(model, *args, **kwargs):
+        # This is the regression: no PLE table may reach eager evaluation,
+        # including the loader's layer-by-layer progress callback path.
+        assert table_keys.isdisjoint(dict(tree_flatten(model.parameters())))
+        return evaluate_model(model, *args, **kwargs)
+
+    with patch(
+        "mlx_vlm.utils.evaluate_model", side_effect=evaluate_resident
+    ) as evaluate:
+        loaded = load_model(
+            tmp_path,
+            progress_callback=(lambda event: None) if layout == "indexed" else None,
+        )
+    evaluate.assert_called_once()
+    loaded_table = loaded.language_model.layers[0].ple.ple_embedding.ngram_embedding
+    assert all(
+        isinstance(shard, OffloadedNGramEmbedding) for shard in loaded_table.shards
+    )
+    assert loaded_table(ids).dtype == dtype
+    assert mx.array_equal(loaded_table(ids), expected_rows)
+    assert loaded_table(mx.array([], dtype=mx.int32)).shape == (0, table.dims)
+    assert mx.array_equal(loaded.language_model(tokens).logits, expected_logits)
+    assert table_keys <= dict(tree_flatten(loaded.parameters())).keys()
+    cache = loaded.language_model.make_cache()
+    loaded.language_model(tokens[:, :3], cache=cache)
+    decoded = loaded.language_model(tokens[:, 3:], cache=cache).logits
+    assert mx.allclose(decoded, expected_logits[:, 3:], atol=2e-3)
+
+    lazy = load_model(tmp_path, lazy=True)
+    exported = tmp_path / "exported"
+    exported.mkdir()
+    lazy.save_weights(str(exported / "model.safetensors"))
+    (exported / "config.json").write_text(json.dumps(values))
+    exported_weights = mx.load(str(exported / "model.safetensors"))
+    for i, shard in enumerate(table.shards):
+        assert mx.array_equal(
+            exported_weights[prefix + f"shards.{i}.weight"], shard.weight
+        )
+    reloaded = load_model(exported)
+    assert mx.array_equal(reloaded.language_model(tokens).logits, expected_logits)
+
+
+def test_qwen4_ngram_offloading_validates_shape(tmp_path):
+    values = regression_fields(model_case("qwen4_moe"))
+    module, _ = get_model_and_args(values)
+    model = module.Model(module.ModelConfig.from_dict(values))
+    weights = dict(tree_flatten(model.parameters()))
+    key = "language_model.model.layers.0.ple.ple_embedding.ngram_embedding.shards.0.weight"
+    weights[key] = weights[key][:-1]
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    (tmp_path / "config.json").write_text(json.dumps(values))
+    with pytest.raises(ValueError, match="Expected shape"):
+        load_model(tmp_path)
+
+
 @pytest.mark.parametrize("case", regression_cases("qwen4"), ids=lambda c: c["id"])
 def test_qwen4_rope_and_gate_defaults(case):
     module = importlib.import_module("mlx_vlm.models." + case["module"])
