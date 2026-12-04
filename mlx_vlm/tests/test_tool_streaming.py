@@ -27,11 +27,16 @@ TOOLS = [
 
 def encoded_call(parser, content):
     args = {"path": "demo.py", "content": content}
-    if parser == "json_tools":
+    if parser in ("json_tools", "ergo"):
+        start, end = (
+            ("<ctrl3>", "<ctrl4>")
+            if parser == "ergo"
+            else ("<tool_call>", "</tool_call>")
+        )
         return (
-            "<tool_call>"
+            start
             + json.dumps({"name": "write_file", "arguments": args}, ensure_ascii=False)
-            + "</tool_call>"
+            + end
         )
     if parser == "cohere2_moe":
         return (
@@ -55,7 +60,7 @@ def encoded_call(parser, content):
 
 
 @pytest.mark.parametrize(
-    "parser", ["json_tools", "cohere2_moe", "qwen3_coder", "gemma4", "inkling"]
+    "parser", ["json_tools", "ergo", "cohere2_moe", "qwen3_coder", "gemma4", "inkling"]
 )
 @pytest.mark.parametrize("chunk_size", [1, 7, 31, 8192])
 def test_argument_prefixes_and_final_call_match(parser, chunk_size):
@@ -87,7 +92,7 @@ def test_argument_prefixes_and_final_call_match(parser, chunk_size):
 
 
 @pytest.mark.parametrize(
-    "parser", ["json_tools", "cohere2_moe", "qwen3_coder", "gemma4", "inkling"]
+    "parser", ["json_tools", "ergo", "cohere2_moe", "qwen3_coder", "gemma4", "inkling"]
 )
 def test_multiple_calls_keep_separate_ids(parser):
     module = load_tool_module(parser)

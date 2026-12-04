@@ -3474,6 +3474,8 @@ WIRE_CALLS = {
     '<｜DSML｜parameter name="days" string="false">3</｜DSML｜parameter>\n'
     "</｜DSML｜invoke>\n"
     "</｜DSML｜tool_calls>",
+    "ergo": '<ctrl3>{"name":"get_weather",'
+    '"arguments":{"city":"Paris","days":3}}<ctrl4>',
     "gemma4": '<|tool_call>call:get_weather{city:<|"|>Paris<|"|>,days:3}<tool_call|>',
     "glm47": "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value>"
     "<arg_key>days</arg_key><arg_value>3</arg_value></tool_call>",
@@ -6314,6 +6316,95 @@ def test_load_processor_keeps_processor_stop_ids():
     assert criteria.eos_token_ids == [2, 9]
     criteria.reset([5])
     assert criteria.eos_token_ids == [5, 9]
+
+
+@pytest.fixture
+def ergo_processor(tmp_path):
+    from transformers.tokenization_utils_tokenizers import TokenizersBackend
+
+    from mlx_vlm.models.ergo.processing_ergo import ErgoProcessor
+
+    special = [
+        "<unk>",
+        "<bos>",
+        "<eos>",
+        "<ctrl0>",
+        "<ctrl1>",
+        "<ctrl2>",
+        "<ctrl3>",
+        "<ctrl4>",
+        "<ctrl100>",
+    ]
+    backend = Tokenizer(
+        WordLevel({token: i for i, token in enumerate(special)}, unk_token="<unk>")
+    )
+    tokenizer = TokenizersBackend(
+        tokenizer_object=backend,
+        unk_token="<unk>",
+        bos_token="<bos>",
+        eos_token="<ctrl100>",
+        additional_special_tokens=special[2:],
+    )
+    tokenizer.response_template = {
+        "defaults": {"role": "assistant"},
+        "start_anchor": "Assistant<ctrl0>",
+        "fields": {
+            "reasoning_content": {
+                "open": "<ctrl1>",
+                "close": "<ctrl2>",
+                "content": "text",
+                "content_args": {"strip": False},
+            },
+            "tool_calls": {
+                "open": "<ctrl3>",
+                "close": "<ctrl4>",
+                "repeats": True,
+                "content": "json",
+                "transform": {"type": "function", "function": "{content}"},
+            },
+            "content": {
+                "close": ["<ctrl100>", "<eos>"],
+                "content": "text",
+                "content_args": {"strip": False},
+                "repeats": True,
+                "join": "",
+            },
+        },
+    }
+    tokenizer.save_pretrained(tmp_path)
+    (tmp_path / "chat_template.jinja").write_text("Assistant<ctrl0>")
+    return ErgoProcessor.from_pretrained(tmp_path, local_files_only=True)
+
+
+@pytest.mark.parametrize(
+    "chunk_size", [1, 7, None], ids=["stream-1", "stream-7", "non-streaming"]
+)
+def test_ergo_response_channels_and_stop_tokens(ergo_processor, chunk_size):
+    processor = ergo_processor
+    assert processor.additional_eos_token_ids == processor.convert_tokens_to_ids(
+        ["<eos>", "<ctrl100>"]
+    )
+    assert (
+        processor.apply_chat_template(
+            [{"role": "user", "content": "Hi"}], tokenize=False
+        )
+        == "Assistant<ctrl0>"
+    )
+    raw = (
+        "<ctrl1>Check the result.<ctrl2>Before."
+        '<ctrl3>{"name":"get_weather","arguments":{}}<ctrl4>'
+        "After.<ctrl100>"
+    )
+    if chunk_size is None:
+        message = processor.parse_response(raw, prefix="Assistant<ctrl0>")
+    else:
+        parser = processor.get_response_parser(prefix="Assistant<ctrl0>")
+        for start in range(0, len(raw), chunk_size):
+            parser.feed(raw[start : start + chunk_size])
+        message, _ = parser.finalize()
+    assert message["reasoning_content"] == "Check the result."
+    assert message["content"] == "Before.After."
+    assert message["tool_calls"][0]["function"]["name"] == "get_weather"
 
 
 def _inkling_response_template(separator):

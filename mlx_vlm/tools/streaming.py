@@ -197,6 +197,7 @@ class ToolCallDeltaState:
     def feed(self, text):
         if not self.tools or self.parser_name not in (
             "json_tools",
+            "ergo",
             "cohere2_moe",
             "qwen3_coder",
             "gemma4",
@@ -220,7 +221,7 @@ class ToolCallDeltaState:
             if position < 0:
                 body = _without_marker_tail(body, end)
                 name = self.parser_name
-                if name == "json_tools":
+                if name in ("json_tools", "ergo"):
                     candidates = _json_calls(body)
                 elif name == "cohere2_moe":
                     body = _without_marker_tail(body, "\\|").replace("\\|", "|")

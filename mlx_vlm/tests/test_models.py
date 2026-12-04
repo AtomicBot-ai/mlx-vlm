@@ -1813,6 +1813,154 @@ def regression_model(case):
     return model
 
 
+def test_ergo_amazon_layout_preserves_mxfp4():
+    language = importlib.import_module("mlx_vlm.models.ergo.language")
+
+    packed = mx.array(np.arange(128, dtype=np.uint8).reshape(2, 8, 8))
+    scale = mx.full((2, 8, 1), 127, dtype=mx.uint8)
+    shared = mx.arange(48).reshape(6, 8).astype(mx.bfloat16)
+    weights = language.sanitize(
+        {
+            "layers.1.feed_forward.up_proj": packed,
+            "layers.1.feed_forward.up_proj_scale": scale,
+            "layers.1.feed_forward.shared_up_proj": shared,
+            "layers.1.feed_forward.router_bias": mx.ones(2),
+        }
+    )
+    stem = "language_model.model.layers.1.mlp."
+    np.testing.assert_array_equal(
+        np.array(weights[stem + "experts.up_proj.weight"].view(mx.uint8)),
+        np.array(packed),
+    )
+    assert weights[stem + "experts.up_proj.weight"].shape == (2, 8, 2)
+    assert weights[stem + "experts.up_proj.scales"].dtype == mx.uint8
+    np.testing.assert_array_equal(
+        np.array(weights[stem + "shared_experts.up_proj.weight"].astype(mx.float32)),
+        np.array(shared.T.astype(mx.float32)),
+    )
+    assert set(language.sanitize(weights)) == set(weights)
+
+
+def test_ergo_native_mxfp4_nibbles_and_e8m0_scales():
+    language = importlib.import_module("mlx_vlm.models.ergo.language")
+
+    # Amazon stores adjacent E2M1 values in low/high nibbles, with E8M0
+    # exponents for groups of 32. Check the numerical values after repacking.
+    packed = mx.array(
+        [0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE] * 2, dtype=mx.uint8
+    ).reshape(1, 1, 16)
+    scale = mx.array([[[126]]], dtype=mx.uint8)
+    converted = language.sanitize(
+        {
+            "layers.1.feed_forward.up_proj": packed,
+            "layers.1.feed_forward.up_proj_scale": scale,
+        }
+    )
+    stem = "language_model.model.layers.1.mlp.experts.up_proj."
+    actual = mx.dequantize(
+        converted[stem + "weight"],
+        converted[stem + "scales"],
+        group_size=32,
+        bits=4,
+        mode="mxfp4",
+    )
+    codebook = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6])
+    expected = np.tile(codebook, 2).reshape(1, 1, 32) * 0.5
+    np.testing.assert_array_equal(np.array(actual.astype(mx.float32)), expected)
+
+
+def test_ergo_cached_decode_matches_prefill():
+    mx.random.seed(19)
+    module, config = regression_config(model_case("ergo"))
+    model = module.Model(config)
+    ids = mx.array([[1, 5, 6, 4, 3, 8, 7, 9, 2, 3, 5]])
+    full = model(ids).logits
+    cache = model.make_cache()
+    prefix = model(ids[:, :5], cache=cache).logits
+    pieces = [prefix]
+    for i in range(5, ids.shape[1]):
+        pieces.append(model(ids[:, i : i + 1], cache=cache).logits)
+    incremental = mx.concatenate(pieces, axis=1)
+    np.testing.assert_allclose(
+        np.array(full), np.array(incremental), rtol=3e-4, atol=3e-5
+    )
+
+
+@pytest.mark.parametrize("branch_dtype", ["float32", "bfloat16"])
+def test_ergo_matches_transformers_reference(branch_dtype):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers.models.ergo.modeling_ergo")
+    from transformers import ErgoConfig, ErgoForCausalLM
+
+    torch.set_num_threads(2)
+    torch.manual_seed(7)
+    module, args = regression_config(model_case("ergo"))
+    cfg = ErgoConfig(
+        **asdict(args),
+        sliding_window=args.local_attention_window,
+        rope_parameters={"rope_type": "default", "rope_theta": args.rope_theta},
+    )
+    cfg._attn_implementation = "eager"
+    reference = ErgoForCausalLM(cfg).eval()
+    if branch_dtype == "bfloat16":
+        for name, parameter in reference.named_parameters():
+            if not any(
+                part in name for part in ("norm", "residual_gate", "embed_tokens")
+            ):
+                parameter.data = parameter.data.to(torch.bfloat16)
+    model = module.Model(args)
+    weights = {}
+    for name, value in reference.state_dict().items():
+        if "rotary_emb" in name:
+            continue
+        dtype = mx.bfloat16 if value.dtype == torch.bfloat16 else mx.float32
+        value = value.detach().float().numpy()
+        if name.endswith((".mlp.experts.up_proj", ".mlp.experts.down_proj")):
+            name += ".weight"
+            value = value.swapaxes(-1, -2).copy()
+        weights["language_model." + name] = mx.array(value, dtype=dtype)
+    model.load_weights(list(weights.items()), strict=True)
+    ids = [[2, 5, 7, 9, 13, 16, 19, 21, 24, 27, 30]]
+    with torch.no_grad():
+        expected = reference(torch.tensor(ids), use_cache=False).logits.float().numpy()
+    actual = np.array(model(mx.array(ids)).logits)
+    np.testing.assert_allclose(
+        actual,
+        expected,
+        rtol=3e-4 if branch_dtype == "float32" else 0.02,
+        atol=3e-5 if branch_dtype == "float32" else 0.005,
+    )
+
+
+@pytest.mark.parametrize("ranks", [2, 3])
+def test_ergo_expert_parallel_keeps_per_expert_normalization(monkeypatch, ranks):
+    module, args = regression_config(model_case("ergo"))
+    mx.random.seed(4)
+    model = module.Model(args)
+    x = mx.random.normal((1, 3, args.hidden_size))
+    source = model.language_model.layers[1].mlp
+    expected = source(x)
+
+    monkeypatch.setattr(mx.distributed, "all_sum", lambda x, group: x)
+    pieces = []
+    for rank in range(ranks):
+        sharded = module.Model(args)
+        sharded.load_weights(tree_flatten(model.parameters()))
+        sharded.language_model.shard(NS(rank=lambda: rank, size=lambda: ranks))
+        moe = sharded.language_model.layers[1].mlp
+        # Shared branch is replicated; combine only the routed contributions.
+        indices, weights = moe.gate(x)
+        local = indices - moe.expert_start
+        owned = (local >= 0) & (local < moe.expert_count)
+        indices = mx.clip(local, 0, moe.expert_count - 1)
+        routed = moe.experts(x, indices)
+        pieces.append(mx.sum(routed * mx.where(owned, weights, 0)[..., None], axis=-2))
+    actual = sum(pieces) + source.shared_experts(x)
+    np.testing.assert_allclose(
+        np.array(actual), np.array(expected), rtol=1e-5, atol=1e-6
+    )
+
+
 @pytest.mark.parametrize(
     "case", regression_cases("execution_cache"), ids=lambda c: c["id"]
 )
@@ -6777,6 +6925,15 @@ class TestMoERouterStopGradient:
                 {"shared_expert_intermediate_size": 8, "norm_topk_prob": True},
             ),
             ("qwen3_moe", "Qwen3MoeSparseMoeBlock", {"norm_topk_prob": True}),
+            (
+                "ergo",
+                "MoE",
+                {
+                    "shared_intermediate_size": 16,
+                    "moe_routed_scaling_factor": 2.0,
+                    "rms_norm_eps": 1e-5,
+                },
+            ),
         ],
     )
     def test_moe_router_backpropagates_through_dispatch(self, module, cls, extra):
@@ -6796,7 +6953,7 @@ class TestMoERouterStopGradient:
         block = block_cls(args)
         x = mx.random.normal((1, 3, 16))
         _, grads = nn.value_and_grad(block, lambda m, inp: m(inp).sum())(block, x)
-        total = sum(float(mx.sum(mx.abs(g))) for _, g in tree_flatten(grads))
+        total = sum(float(mx.sum(mx.abs(g))) for _, g in tree_flatten(grads["gate"]))
         assert total > 0 and bool(mx.isfinite(mx.array(total)))
 
 
