@@ -113,6 +113,11 @@
     "ernie4_5_moe_vl": {"class": "Ernie4_5_VLProcessor"}
   },
   "routes": [
+    ["unlimited-ocr", "unlimited_ocr", "UnlimitedOCRProcessor"],
+    ["inkling2", "inkling2", "Inkling2Processor"],
+    ["inkling2_loop", "inkling2", "Inkling2Processor"],
+    ["mistral_large4", "mistral_large4", "Mistral3Processor"],
+    ["ricursive", "ricursive", "PreTrainedTokenizerFast"],
     ["flint", "flint.processing_flint", "FlintProcessor"],
     ["embedding_gemma2", "embedding_gemma2.processing_embedding_gemma2", "EmbeddingGemma2Processor"],
     ["internvl_chat", "internvl_chat", "InternVLChatProcessor"],
@@ -201,7 +206,18 @@
         "text_config": {"vocab_size": 1234, "eos_token_id": 99}
       }
     },
-    "dots_ocr": {"chat_template": {"chat_template": "{{ messages[0].content }}"}},
+    "dots_ocr": {
+      "config": {"model_type": "dots_ocr"},
+      "chat_template": {"chat_template": "{{ messages[0].content }}"},
+      "preprocessor_config": {
+        "image_processor_type": "Qwen2VLImageProcessor",
+        "patch_size": 14,
+        "temporal_patch_size": 1,
+        "merge_size": 2,
+        "min_pixels": 3136,
+        "max_pixels": 11289600
+      }
+    },
     "omni": {
       "config": {"model_type": "qwen3_omni_moe"},
       "preprocessor_config": {
@@ -280,7 +296,7 @@
   "loader_components": {
     "glm_ocr": {"image_processor": "Glm46VImageProcessor"},
     "mistral3": {"image_processor": "PixtralImageProcessor"},
-    "dots_ocr": {"video_processor": "DotsDummyVideoProcessor"},
+    "dots_ocr": {"image_processor": "Qwen3VLImageProcessor", "video_processor": "DotsDummyVideoProcessor"},
     "omni": {"video_processor": "Qwen3VLVideoProcessor"},
     "diffusion": {
       "image_processor": "Gemma4ImageProcessor",

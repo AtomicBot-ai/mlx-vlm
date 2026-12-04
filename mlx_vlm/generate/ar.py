@@ -17,7 +17,9 @@ import mlx.nn as nn
 from tqdm import tqdm
 
 from .. import apc as _apc
+from .._generation_stream import on_generation_stream
 from ..kv_quant import from_legacy as kv_quant_from_legacy
+from ..kv_quant import kv_bits_for_model
 from ..models import cache
 from ..prompt_utils import apply_chat_template
 from ..sample_utils import (
@@ -168,6 +170,7 @@ def normalize_resize_shape(values):
     return (values[0], values[0]) if len(values) == 1 else tuple(values)
 
 
+@on_generation_stream
 def generate_step(
     input_ids: mx.array,
     model: nn.Module,
@@ -276,7 +279,7 @@ def generate_step(
         _generate_module_override("maybe_quantize_kv_cache", maybe_quantize_kv_cache),
         quantized_kv_start=quantized_kv_start,
         kv_group_size=kv_group_size,
-        kv_bits=kv_bits,
+        kv_bits=kv_bits_for_model(model, kv_bits),
         kv_quant_scheme=kv_quant_scheme,
         kv_key_bits=kv_key_bits,
         kv_value_bits=kv_value_bits,
@@ -435,6 +438,11 @@ def generate_step(
         )
 
         inputs_embeds = embedding_output.inputs_embeds
+        padding_mask = None
+        if mask is not None and getattr(
+            model.language_model, "uses_token_padding_mask", False
+        ):
+            padding_mask = mask[:, -inputs_embeds.shape[1] :]
 
         kwargs.update(
             {
@@ -495,6 +503,9 @@ def generate_step(
                         **speculative_prefill.kwargs,
                         "logits_to_keep": 1,
                     }
+                    if padding_mask is not None:
+                        chunk_kwargs["mask"] = padding_mask[:, :n_to_process]
+                        padding_mask = padding_mask[:, n_to_process:]
                     chunk_output = model.language_model(
                         inputs=input_ids[:, :n_to_process],
                         inputs_embeds=inputs_embeds[:, :n_to_process],
@@ -517,6 +528,8 @@ def generate_step(
 
             input_ids = input_ids[:, -1:]
 
+        if padding_mask is not None:
+            kwargs["mask"] = padding_mask
         y, logprobs = _step(input_ids, inputs_embeds=inputs_embeds)
 
     mx.async_eval(y, logprobs)
@@ -914,6 +927,7 @@ def _make_cache(
     Quantized continuous batching with these caches raises
     ``NotImplementedError``.
     """
+    kv_bits = kv_bits_for_model(model, kv_bits)
     _batch_policy = kv_quant_from_legacy(
         kv_bits,
         kv_quant_scheme,
@@ -958,6 +972,8 @@ def _make_cache(
                     "disable KV quantization for continuous batching"
                 )
             return c.to_batch(left_padding)
+        if isinstance(c, cache.AttentionSinkKVCache) and c.max_size is not None:
+            return cache.BatchRotatingKVCache(c.max_size, left_padding)
         if isinstance(c, cache.KVCache):
             if kv_bits is not None and quantize:
                 return _make_quant_cache(left_padding)
@@ -2400,6 +2416,9 @@ class PromptProcessingBatch:
                 self._finished_prompt_logits[self.uids[i]] = mx.contiguous(
                     mx.array(logits[i, -1])
                 )
+            del logits
+        # Unused lazy logits can retain previous KV buffers during admission.
+        del output
         eval_targets = [c.state for c in self.prompt_cache]
         eval_targets.extend(
             self._finished_prompt_logits[self.uids[i]] for i in finished_rows
@@ -2776,7 +2795,7 @@ class BatchGenerator:
         self.model = model
         self.max_tokens = max_tokens
         self.processor = processor
-        self.kv_bits = kv_bits
+        self.kv_bits = kv_bits_for_model(model, kv_bits)
         self.kv_key_bits = kv_key_bits
         self.kv_value_bits = kv_value_bits
         self.kv_key_scheme = kv_key_scheme
@@ -2865,6 +2884,7 @@ class BatchGenerator:
             media={
                 "audio": prompt_kwargs.get("input_features"),
                 "video": prompt_kwargs.get("pixel_values_videos"),
+                "second_per_grid_ts": _apc.video_timing_key(prompt_kwargs),
                 "embeddings": prompt_kwargs.get("inputs_embeds"),
                 "masks": prompt_kwargs.get("attention_mask"),
             },
