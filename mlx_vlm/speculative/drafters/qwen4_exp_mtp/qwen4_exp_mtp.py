@@ -11,8 +11,18 @@ from ....models.qwen4_exp.language import (
     Qwen4ExpGatedResidual,
     Qwen4ExpRMSNorm,
 )
+from ....models.switch_layers import move_expert_projection, split_expert_projection
 from ..mtp_base import AutoregressiveMTPDraftModel
 from .config import Qwen4ExpMTPConfig
+
+MTP_PREFIXES = ("language_model.mtp.", "model.mtp.", "mtp.")
+MTP_EXPERT_PROJECTIONS = {
+    "layers.0.mlp.experts.gate_up_proj": (
+        "layers.0.mlp.switch_mlp.gate_proj",
+        "layers.0.mlp.switch_mlp.up_proj",
+    ),
+    "layers.0.mlp.experts.down_proj": ("layers.0.mlp.switch_mlp.down_proj",),
+}
 
 
 class Qwen4ExpMTPDraftModel(AutoregressiveMTPDraftModel):
@@ -130,28 +140,17 @@ class Qwen4ExpMTPDraftModel(AutoregressiveMTPDraftModel):
         return self.hyper_connection_mixer(hidden), hidden
 
     def sanitize(self, weights: Dict[str, mx.array]) -> Dict[str, mx.array]:
-        weights = dict(weights)
         stripped = {}
         for key, value in weights.items():
-            for prefix in ("language_model.mtp.", "model.mtp.", "mtp."):
+            for prefix in MTP_PREFIXES:
                 if key.startswith(prefix):
                     key = key[len(prefix) :]
                     break
             stripped[key] = value
 
-        gate_up_key = "layers.0.mlp.experts.gate_up_proj"
-        down_key = "layers.0.mlp.experts.down_proj"
-        for parameter in (None, "weight", "scales", "biases"):
-            suffix = "" if parameter is None else f".{parameter}"
-            source_key = gate_up_key + suffix
-            if source_key not in stripped:
-                continue
-            gate_up = stripped.pop(source_key)
-            gate, up = mx.split(gate_up, 2, axis=-2)
-            destination = parameter or "weight"
-            stripped[f"layers.0.mlp.switch_mlp.gate_proj.{destination}"] = gate
-            stripped[f"layers.0.mlp.switch_mlp.up_proj.{destination}"] = up
-            stripped[f"layers.0.mlp.switch_mlp.down_proj.{destination}"] = stripped.pop(
-                down_key + suffix
-            )
+        for source, targets in MTP_EXPERT_PROJECTIONS.items():
+            if len(targets) == 1:
+                move_expert_projection(stripped, source, targets[0])
+            else:
+                split_expert_projection(stripped, source, targets)
         return stripped

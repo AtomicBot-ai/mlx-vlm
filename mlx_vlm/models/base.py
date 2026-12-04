@@ -613,17 +613,32 @@ def chunked_attention(
     values: mx.array,
     scale: float,
     chunk_size: int,
+    window_size: Optional[int] = None,
 ) -> mx.array:
+    """Attend in query chunks, optionally restricting keys to a causal window.
 
+    Windowed attention expects queries and keys for the same sequence.
+    """
     L = queries.shape[2]
+    if window_size is not None and L != keys.shape[2]:
+        raise ValueError("Windowed chunks require equal query and key lengths")
 
     outputs = []
     for i in range(0, L, chunk_size):
         end_idx = min(i + chunk_size, L)
-        q_chunk = queries[:, :, i:end_idx, :]  # (B, n_heads, chunk, head_dim)
-
+        q_chunk = queries[:, :, i:end_idx, :]
+        start, end, mask = 0, keys.shape[2], None
+        if window_size is not None:
+            start, end = max(0, i - window_size + 1), end_idx
+            mask = create_causal_mask(
+                end_idx - i, offset=i - start, window_size=window_size
+            )
         chunk_output = mx.fast.scaled_dot_product_attention(
-            q_chunk, keys, values, scale=scale
+            q_chunk,
+            keys[:, :, start:end],
+            values[:, :, start:end],
+            scale=scale,
+            mask=mask,
         )
 
         outputs.append(chunk_output)
@@ -693,6 +708,11 @@ def install_auto_processor_patch(target_model_types, processor_cls):
                     cfg = {}
 
             model_type = str(cfg.get("model_type", "")).lower()
+            if model_type == "deepseek_vl_v2":
+                # OCR and VL2 share a checkpoint type but use different processors.
+                from ..utils import get_model_type
+
+                model_type = get_model_type(cfg)
             if model_type in target_model_types:
                 kwargs.setdefault("trust_remote_code", True)
                 return processor_cls.from_pretrained(

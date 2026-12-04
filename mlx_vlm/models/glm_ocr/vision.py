@@ -218,7 +218,8 @@ class VisionModel(nn.Module):
         self.patch_embed = GlmOcrVisionPatchEmbed(config)
 
         head_dim = config.hidden_size // config.num_heads
-        self.rotary_pos_emb = GlmOcrVisionRotaryEmbedding(head_dim // 2)
+        theta = (config.rope_parameters or {}).get("rope_theta", 10000.0)
+        self.rotary_pos_emb = GlmOcrVisionRotaryEmbedding(head_dim // 2, theta=theta)
 
         self.blocks = [GlmOcrVisionBlock(config) for _ in range(config.depth)]
 

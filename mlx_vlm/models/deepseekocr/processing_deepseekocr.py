@@ -12,6 +12,15 @@ from PIL import Image, ImageOps
 from transformers import LlamaTokenizerFast
 from transformers.processing_utils import ProcessorMixin
 
+_LEGACY_CHAT_TEMPLATE = (
+    "{% for message in messages %}"
+    "{% if message['role'] == 'user' %}"
+    "{% elif message['role'] == 'assistant' %}{% endif %}"
+    "{{message['content']}} "
+    "{% endfor %}"
+    "{% if add_generation_prompt %}{% endif %}"
+)
+
 
 def find_closest_aspect_ratio(aspect_ratio, target_ratios, width, height, image_size):
     best_ratio_diff = float("inf")
@@ -165,6 +174,7 @@ class DeepseekOCRProcessor(ProcessorMixin):
         sft_format: str = "deepseek",
         mask_prompt: bool = True,
         ignore_id: int = -100,
+        chat_template=None,
         **kwargs,
     ):
         self.candidate_resolutions = candidate_resolutions
@@ -219,21 +229,17 @@ class DeepseekOCRProcessor(ProcessorMixin):
         self.mask_prompt = mask_prompt
         self.ignore_id = ignore_id
 
-        super().__init__(tokenizer, **kwargs)
-
-        # Add chat template
-        self.chat_template = kwargs.pop("chat_template", self.default_chat_template)
+        # Released MLX checkpoints also serialize the old trailing-space template.
+        if chat_template is None or (
+            isinstance(chat_template, str)
+            and chat_template.rstrip("\r\n") == _LEGACY_CHAT_TEMPLATE
+        ):
+            chat_template = self.default_chat_template
+        super().__init__(tokenizer, chat_template=chat_template, **kwargs)
 
     @property
     def default_chat_template(self):
-        return (
-            "{% for message in messages %}"
-            "{% if message['role'] == 'user' %}"
-            "{% elif message['role'] == 'assistant' %}{% endif %}"
-            "{{message['content']}} "
-            "{% endfor %}"
-            "{% if add_generation_prompt %}{% endif %}"
-        )
+        return "{{ messages | map(attribute='content') | join(' ') }}"
 
     @property
     def bos_id(self):
@@ -304,7 +310,12 @@ class DeepseekOCRProcessor(ProcessorMixin):
         )
         input_ids = mx.where(input_ids < 0, self.pad_id, input_ids)
 
-        if inference_mode:
+        if (
+            inference_mode
+            and tokenized_str
+            and self.eos_id is not None
+            and tokenized_str[-1] == self.eos_id
+        ):
             input_ids = input_ids[:-1]
             target_ids = target_ids[:-1]
             images_seq_mask = images_seq_mask[:-1]
