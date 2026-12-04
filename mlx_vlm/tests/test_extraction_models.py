@@ -3531,3 +3531,277 @@ class TestMiniCPMOcrJev:
         assert images[0].size == (400, 3) and images[1].getpixel((0, 0)) == (255, 0, 0)
         assert result["prob_1"] == pytest.approx(1 / (1 + math.exp(-2)))
         assert result["n_tokens"] == 3
+
+
+def _smolvla_inputs():
+    rng = np.random.default_rng(7)
+    images = [
+        np.clip(rng.standard_normal((2, 64, 64, 3)), -1, 1).astype(np.float32)
+        for _ in range(2)
+    ]
+    ids = rng.integers(0, 128, size=(2, 8))
+    lang_masks = np.array([[1] * 6 + [0] * 2, [1] * 8], dtype=bool)
+    state = np.zeros((2, 32), np.float32)
+    state[:, :5] = rng.standard_normal((2, 5))
+    noise = rng.standard_normal((2, 8, 32)).astype(np.float32)
+    return (
+        [mx.array(image) for image in images],
+        [mx.ones((2,), dtype=mx.bool_)] * 2,
+        mx.array(ids),
+        mx.array(lang_masks),
+        mx.array(state),
+        mx.array(noise),
+    )
+
+
+def _smolvla_lerobot_weights(model):
+    """Deterministic weights in LeRobot's layout, one seed per tensor name."""
+    import zlib
+
+    weights = {}
+    for key, value in tree_flatten(model.parameters()):
+        shape = value.shape
+        if key.endswith("patch_embedding.weight"):
+            shape = (shape[0], shape[3], shape[1], shape[2])
+        rng = np.random.default_rng(zlib.crc32(key.encode()))
+        if len(shape) == 1 and "norm" in key:
+            weights[key] = 1 + 0.1 * rng.standard_normal(shape)
+        else:
+            weights[key] = 0.05 * rng.standard_normal(shape)
+    return {key: mx.array(value, dtype=mx.float32) for key, value in weights.items()}
+
+
+def test_smolvla_matches_lerobot_reference():
+    model = _extraction_model("smolvla")
+    weights = model.sanitize(_smolvla_lerobot_weights(model))
+    model.load_weights(list(weights.items()))
+    *inputs, noise = _smolvla_inputs()
+    actions = model.sample_actions(*inputs, noise=noise)
+    # LeRobot's VLAFlowMatching.sample_actions with the same weights and inputs
+    # in float32 (lerobot@56d1c5b, transformers 5.22): actions[:, :2, :4].
+    expected = [
+        [
+            [0.831565, 0.3908, -0.477686, -2.186693],
+            [0.752938, -0.533546, -1.702183, 1.462634],
+        ],
+        [
+            [-0.753851, -1.340683, 0.47222, -0.022693],
+            [-0.851629, -1.06543, 1.094828, 0.083513],
+        ],
+    ]
+    assert actions.shape == (2, 8, 32)
+    assert actions.dtype == mx.float32
+    np.testing.assert_allclose(np.asarray(actions[:, :2, :4]), expected, atol=1e-4)
+    assert float(mx.abs(actions).mean()) == pytest.approx(0.8788188, abs=1e-4)
+
+
+def test_smolvla_sanitize_maps_lerobot_checkpoint():
+    model = _extraction_model("smolvla")
+    expected = dict(tree_flatten(model.parameters()))
+    source = {}
+    for key, value in expected.items():
+        if key.endswith("patch_embedding.weight"):
+            value = value.transpose(0, 3, 1, 2)
+        source[f"model.{key}"] = value
+    text_layer = (
+        "model.vlm_with_expert.vlm.model.text_model.layers.{}.mlp.up_proj.weight"
+    )
+    source[text_layer.format(4)] = mx.zeros((128, 64))
+    source["model.vlm_with_expert.vlm.lm_head.weight"] = mx.zeros((128, 64))
+    _assert_weights_equal(model.sanitize(source), expected)
+
+
+def test_smolvla_sampling_is_seeded_by_noise():
+    model = _extraction_model("smolvla")
+    *inputs, noise = _smolvla_inputs()
+    first = model.sample_actions(*inputs, noise=noise)
+    assert mx.array_equal(first, model.sample_actions(*inputs, noise=noise)).item()
+    one_step = model.sample_actions(*inputs, noise=noise, num_steps=1)
+    assert not mx.allclose(first, one_step).item()
+    with pytest.raises(ValueError, match="noise must have shape"):
+        model.sample_actions(*inputs, noise=noise[:, :4])
+    with pytest.raises(ValueError, match="num_steps"):
+        model.sample_actions(*inputs, num_steps=0)
+
+
+def _smolvla_model(**extra):
+    from mlx_vlm.models import smolvla
+
+    raw = {**_extraction_config("smolvla"), **extra}
+    config = update_module_configs(
+        smolvla.ModelConfig.from_dict(raw), smolvla, raw, ["text", "vision"]
+    )
+    model = smolvla.Model(config)
+    model.eval()
+    return model
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"attention_mode": "self_attn"},
+        {"num_expert_layers": 2, "self_attn_every_n_layers": -1},
+        {
+            "add_image_special_tokens": True,
+            "fake_image_token_id": 3,
+            "global_image_token_id": 4,
+            "prefix_length": 32,
+        },
+    ],
+)
+def test_smolvla_attention_variants(extra):
+    *inputs, noise = _smolvla_inputs()
+    actions = _smolvla_model(**extra).sample_actions(*inputs, noise=noise)
+    assert actions.shape == (2, 8, 32)
+    assert mx.all(mx.isfinite(actions)).item()
+
+
+def test_smolvla_config_rejects_mismatched_expert():
+    from mlx_vlm.models.smolvla import ModelConfig
+
+    with pytest.raises(ValueError, match="multiple of num_expert_layers"):
+        ModelConfig.from_dict({**_extraction_config("smolvla"), "num_expert_layers": 3})
+    with pytest.raises(ValueError, match="paired layers"):
+        ModelConfig.from_dict({**_extraction_config("smolvla"), "num_expert_layers": 2})
+
+
+def test_smolvla_resize_with_pad_matches_torch():
+    from mlx_vlm.models.smolvla.processing_smolvla import resize_with_pad
+
+    image = np.arange(4, dtype=np.float32).reshape(1, 2, 2, 1)
+    # F.interpolate(mode="bilinear", align_corners=False) to 4x4.
+    expected = np.array(
+        [
+            [0.0, 0.25, 0.75, 1.0],
+            [0.5, 0.75, 1.25, 1.5],
+            [1.5, 1.75, 2.25, 2.5],
+            [2.0, 2.25, 2.75, 3.0],
+        ]
+    )
+    np.testing.assert_allclose(resize_with_pad(image, 4, 4)[0, ..., 0], expected)
+    # Wide frames are padded at the top, tall frames on the left.
+    wide = resize_with_pad(np.ones((1, 2, 4, 3), np.float32), 4, 4)
+    assert (wide[0, :2] == 0).all() and (wide[0, 2:] == 1).all()
+    tall = resize_with_pad(np.ones((1, 4, 2, 3), np.float32), 4, 4)
+    assert (tall[0, :, :2] == 0).all() and (tall[0, :, 2:] == 1).all()
+
+
+def _smolvla_processor(**overrides):
+    from mlx_vlm.models.smolvla import SmolVLAProcessor
+
+    config = {
+        **_extraction_config("smolvla"),
+        "empty_cameras": 1,
+        "normalization": {
+            "observation.state": {
+                "mode": "MEAN_STD",
+                "mean": [1.0] * 5,
+                "std": [2.0] * 5,
+            },
+            "action": {
+                "mode": "MIN_MAX",
+                "min": [-1.0, 0, 0, 0],
+                "max": [3.0, 1, 1, 1],
+            },
+        },
+        **overrides,
+    }
+    return SmolVLAProcessor(_decision_tokenizer(("pick", "cube")), config)
+
+
+def test_smolvla_processor_inputs():
+    processor = _smolvla_processor()
+    frame = np.full((32, 64, 3), 255, np.uint8)
+    inputs = processor([frame], np.full(5, 3.0), "pick cube")
+
+    # Missing cameras become blank images, up to empty_cameras.
+    assert [image.shape for image in inputs["images"]] == [(1, 64, 64, 3)] * 2
+    assert [mask.tolist() for mask in inputs["image_masks"]] == [[True], [False]]
+    assert mx.all(inputs["images"][1] == -1).item()
+    assert mx.all(inputs["images"][0][:, :32] == -1).item()
+    assert mx.all(inputs["images"][0][:, 32:] == 1).item()
+    # (3 - mean) / std, zero-padded to max_state_dim.
+    np.testing.assert_allclose(
+        np.asarray(inputs["state"]), [[1.0] * 5 + [0.0] * 27], rtol=1e-6
+    )
+    assert inputs["lang_tokens"].shape == inputs["lang_masks"].shape
+
+
+def test_smolvla_processor_appends_newline_to_tasks():
+    processor = _smolvla_processor()
+    processor.tokenizer = MagicMock(
+        return_value={"input_ids": np.zeros((2, 3)), "attention_mask": np.ones((2, 3))}
+    )
+    processor.tokenize(["pick cube", "done\n"], batch_size=2)
+    args, kwargs = processor.tokenizer.call_args
+    assert args[0] == ["pick cube\n", "done\n"]
+    assert kwargs["padding_side"] == "right" and kwargs["max_length"] == 8
+    with pytest.raises(ValueError, match="one task per batch element"):
+        processor.tokenize(["pick cube"], batch_size=2)
+
+
+@pytest.mark.parametrize(
+    "stats",
+    [
+        {"mode": "MEAN_STD", "mean": [1.0, -2.0], "std": [0.5, 3.0]},
+        {"mode": "MIN_MAX", "min": [0.0, -1.0], "max": [2.0, -1.0]},
+        {"mode": "QUANTILES", "q01": [0.0, 1.0], "q99": [4.0, 2.0]},
+        {"mode": "QUANTILE10", "q10": [-1.0, 0.0], "q90": [1.0, 5.0]},
+    ],
+)
+def test_smolvla_action_normalization_round_trip(stats):
+    processor = _smolvla_processor(
+        action_dim=2, normalization={"observation.state": stats, "action": stats}
+    )
+    actions = np.array([[[0.25, -0.5], [1.5, 2.0]]], np.float32)
+    normalized = processor._transform("action", actions, inverse=False)
+    np.testing.assert_allclose(
+        processor.unnormalize_actions(np.pad(normalized, [(0, 0), (0, 0), (0, 3)])),
+        actions,
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
+
+def test_smolvla_load_and_select_action(tmp_path):
+    from dataclasses import asdict
+
+    from mlx_vlm import load
+    from mlx_vlm.models.smolvla import SmolVLAProcessor
+    from mlx_vlm.models.smolvla.generate import SmolVLAPredictor
+
+    tokenizer = _decision_tokenizer(("pick", "cube"))
+    model = _smolvla_model(
+        text_config={
+            **_extraction_config("smolvla")["text_config"],
+            "vocab_size": len(tokenizer),
+        }
+    )
+    (tmp_path / "config.json").write_text(json.dumps(asdict(model.config)))
+    tokenizer.save_pretrained(tmp_path)
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters()))
+    )
+    loaded, processor = load(str(tmp_path))
+    assert isinstance(processor, SmolVLAProcessor)
+
+    frames = [np.zeros((48, 64, 3), np.uint8)] * 2
+    state = np.arange(5, dtype=np.float32)
+    noise = np.random.default_rng(0).standard_normal((1, 8, 32))
+    predictor = SmolVLAPredictor(loaded, processor)
+    chunk = predictor.predict(frames, state, "pick cube", noise=noise)
+    assert chunk.shape == (8, 4)
+    expected = SmolVLAPredictor(model, processor).predict(
+        frames, state, "pick cube", noise=noise
+    )
+    np.testing.assert_array_equal(chunk, expected)
+
+    # select_action replays the first n_action_steps actions of a chunk.
+    with patch.object(predictor, "predict", return_value=chunk) as predict:
+        actions = [
+            predictor.select_action(frames, state, "pick cube") for _ in range(5)
+        ]
+    assert predict.call_count == 2
+    np.testing.assert_array_equal(actions[:4], chunk[:4])
+    predictor.reset()
+    assert not predictor._queue
