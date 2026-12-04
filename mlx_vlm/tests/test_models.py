@@ -1635,6 +1635,137 @@ def test_model_contract(case):
         getattr(checks, kind)(*args, **kwargs)
 
 
+def molmo3_visual_inputs(c):
+    return dict(
+        input_ids=mx.array(
+            [
+                [
+                    1,
+                    c.low_res_image_start_token_id,
+                    c.image_low_res_id,
+                    c.image_start_token_id,
+                    c.image_patch_id,
+                    c.image_end_token_id,
+                    2,
+                ]
+            ]
+        ),
+        pixel_values=mx.full(
+            (1, 1, 4, c.vision_config.patch_size**2 * c.vision_config.num_channels),
+            128,
+            dtype=mx.uint8,
+        ),
+        token_pooling=mx.array([[[0, 1, 2, 3], [0, 1, 2, 3]]]),
+        patch_pos_ids=mx.array(np.stack(np.indices((1, 2, 2)), -1).reshape(1, 1, 4, 3)),
+    )
+
+
+def test_molmo3_image_attention_does_not_cross_text_or_frame_boundaries():
+    module, c = regression_config(model_case("molmo3"))
+    ids = mx.array(
+        [
+            [
+                1,
+                c.image_start_token_id,
+                c.image_patch_id,
+                c.image_end_token_id,
+                2,
+                c.frame_start_token_id,
+                c.image_patch_id,
+                c.frame_start_token_id,
+                c.image_patch_id,
+                3,
+            ]
+        ]
+    )
+    mask = np.array(module.molmo3.bidirectional_mask(ids, c))[0, 0]
+    assert mask[1, 3] and mask[2, 3]
+    assert not mask[0, 1] and not mask[1, 6]
+    assert mask[5, 6] and not mask[6, 8]
+    assert mask[7, 8] and not mask[8, 9]
+
+
+def test_molmo3_grounding_requires_image_and_matching_ids():
+    module, c = regression_config(model_case("molmo3"))
+    model = module.Model(c)
+    with pytest.raises(ValueError, match="requires images"):
+        model(mx.array([[1, c.point_patch_id, c.point_subpatch_id, c.point_loc_id]]))
+    inputs = molmo3_visual_inputs(c)
+    inputs["input_ids"] = mx.concatenate(
+        [
+            inputs["input_ids"],
+            mx.array([[c.point_patch_id, c.point_subpatch_id, c.point_loc_id, 1]]),
+        ],
+        -1,
+    )
+    with pytest.raises(ValueError, match="matching input_point_ids"):
+        model(**inputs)
+    inputs["input_point_ids"] = mx.array([[[1, 0, 0]]])
+    assert np.isfinite(np.array(model(**inputs).logits)).all()
+
+
+def test_molmo3_source_convolution_layout_is_idempotent():
+    module, _ = regression_config(model_case("molmo3"))
+    weights = {
+        "model.subpatch_conv.proj.weight": mx.arange(16 * 24)
+        .reshape(16, 24, 1, 1)
+        .astype(mx.float32),
+        "model.vit.transformer.resblocks.0.attention.wq.weight": mx.ones((12, 12)),
+    }
+    mapped = module.Model.sanitize(weights)
+    assert mapped["model.subpatch_conv.proj.weight"].shape == (16, 1, 1, 24)
+    assert "model.vit.resblocks.0.attention.wq.weight" in mapped
+    for k, v in module.Model.sanitize(mapped).items():
+        np.testing.assert_array_equal(np.array(v), np.array(mapped[k]))
+
+
+@pytest.mark.parametrize(
+    "bits,group,mode",
+    [
+        (4, 64, "affine"),
+        (5, 64, "affine"),
+        (6, 64, "affine"),
+        (8, 64, "affine"),
+        (4, 32, "mxfp4"),
+        (4, 16, "nvfp4"),
+        (8, 32, "mxfp8"),
+    ],
+)
+def test_molmo3_quantization_preserves_spatial_heads_and_reloads(bits, group, mode):
+    module, config = regression_config(model_case("molmo3"))
+    model = module.Model(config)
+    predicate = lambda path, module: hasattr(
+        module, "to_quantized"
+    ) and model.quant_predicate(path, module)
+    nn.quantize(
+        model, group_size=group, bits=bits, mode=mode, class_predicate=predicate
+    )
+    assert isinstance(model.lm_head, nn.QuantizedLinear)
+    assert isinstance(model.model.transformer.blocks[0].att_proj, nn.QuantizedLinear)
+    assert isinstance(model.model.patch_q, nn.Linear)
+    assert isinstance(model.model.vit.patch_embedding, nn.Linear)
+    assert model.model.transformer.wte.embedding.dtype == mx.float32
+    restored = module.Model(build_config(module, model_case("molmo3")["config"]))
+    nn.quantize(
+        restored, group_size=group, bits=bits, mode=mode, class_predicate=predicate
+    )
+    restored.load_weights(tree_flatten(model.parameters()), strict=True)
+    output = model(mx.array([[1, 2, 3]])).logits
+    np.testing.assert_array_equal(
+        np.array(restored(mx.array([[1, 2, 3]])).logits), np.array(output)
+    )
+    assert output.shape == (1, 3, 256) and np.isfinite(np.array(output)).all()
+
+
+def test_molmo3_mask_diffusion_preserves_constant_field():
+    module = importlib.import_module("mlx_vlm.models.molmo3.grounding")
+    mask = mx.full((2, 1, 5, 6), 0.25)
+    weights = mx.random.normal((2, 8, 5, 6))
+    np.testing.assert_array_equal(
+        np.array(module.diffuse_mask(mask, weights, 3)), np.array(mask)
+    )
+
+
 def regression_cases(check):
     return [
         case

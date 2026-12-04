@@ -2510,6 +2510,58 @@
       "checks": ["language", "input_embeddings"]
     },
     {
+      "id": "molmo3",
+      "module": "molmo3",
+      "config": {
+        "text_config": {
+          "hidden_size": 64,
+          "intermediate_size": 128,
+          "num_hidden_layers": 2,
+          "num_attention_heads": 4,
+          "num_key_value_heads": 2,
+          "head_dim": 16,
+          "vocab_size": 256,
+          "eos_token_id": 2,
+          "pad_token_id": 0
+        },
+        "vision_config": {
+          "hidden_size": 12,
+          "intermediate_size": 24,
+          "num_hidden_layers": 2,
+          "num_attention_heads": 2,
+          "num_key_value_heads": 2,
+          "head_dim": 6,
+          "image_size": [28, 28],
+          "patch_size": 14
+        },
+        "adapter_config": {
+          "hidden_size": 12,
+          "intermediate_size": 128,
+          "text_hidden_size": 64,
+          "num_attention_heads": 2,
+          "head_dim": 6,
+          "vision_feature_layer": [0, 1]
+        },
+        "point_query_dims": [16, 16, 4],
+        "subpatch_hidden_size": 16,
+        "image_start_token_id": 130,
+        "image_end_token_id": 131,
+        "image_patch_id": 132,
+        "image_col_id": 133,
+        "low_res_image_start_token_id": 134,
+        "image_low_res_id": 135,
+        "frame_start_token_id": 136,
+        "frame_end_token_id": 137,
+        "point_patch_id": 138,
+        "point_subpatch_id": 139,
+        "point_loc_id": 140,
+        "seg_mask_id": 141,
+        "center_patch_id": 142,
+        "corresponding_patch_id": 143
+      },
+      "checks": ["input_embeddings", "forward_cache"]
+    },
+    {
       "id": "TestModels.deepseek_vl_v2",
       "module": "deepseek_vl_v2",
       "config": {

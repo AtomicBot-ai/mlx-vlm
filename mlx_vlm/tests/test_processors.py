@@ -2121,6 +2121,52 @@ class TestLfm2VlProcessorPatch:
             )
 
 
+@pytest.mark.parametrize("value", [False, True])
+def test_molmo3_mask_rle_round_trip(value):
+    mask = np.full((13, 19), value)
+    mask[2:7, 4:9] = not value
+    np.testing.assert_array_equal(
+        m.molmo3.rle_to_mask(m.molmo3.mask_to_rle(mask)), mask
+    )
+
+
+def test_molmo3_uint8_resize_uses_bilinear_rounding():
+    pixels = np.array(
+        [[[0, 20, 40], [100, 120, 140]], [[200, 220, 240], [240, 250, 254]]], np.uint8
+    )
+    out = m.molmo3.resize(pixels, (1, 1))
+    np.testing.assert_array_equal(
+        out, np.round(pixels.astype(float).mean((0, 1))).astype(np.uint8)[None, None]
+    )
+    np.testing.assert_array_equal(
+        m.molmo3.resize(np.stack([pixels, pixels]), (1, 1)), np.repeat(out[None], 2, 0)
+    )
+
+
+def test_molmo3_video_uses_independent_patch_indices_and_timestamps():
+    video = {"frames": np.zeros((2, 28, 42, 3), np.uint8), "timestamps": [0.25, 1.25]}
+    result = m.molmo3.preprocess_video(video)
+    assert result["pixels"].shape == (2, 729, 588)
+    assert "0.2 " in result["tokens"] and "1.2 " in result["tokens"]
+    pool = result["token_pooling"]
+    assert pool.shape == (162, 9)
+    np.testing.assert_array_equal(pool[81:], pool[:81] + 729)
+    assert np.all(result["patch_pos_ids"][1, :, 0] == 1)
+
+
+def test_molmo3_native_processor_save_reload_and_metadata(tmp_path):
+    tokenizer = fast_tokenizer(("<unk>", "<pad>"), split=False)
+    processor = c.molmo3(tokenizer, max_crops=2, max_frames=4, max_fps=1)
+    processor.save_pretrained(tmp_path)
+    loaded = c.molmo3.from_pretrained(tmp_path, trust_remote_code=False)
+    assert (loaded.max_crops, loaded.max_frames, loaded.max_fps) == (2, 4, 1)
+    video = np.zeros((2, 3, 28, 42), np.uint8)
+    meta = SimpleNamespace(timestamps=[0.0, 0.5])
+    data = loaded("<|video|> describe", videos=[video], video_metadata=[meta])
+    assert data["pixel_values"].shape == (1, 2, 729, 588)
+    assert isinstance(data["input_ids"], mx.array)
+
+
 def test_molmo_point_processor_uses_image_processor_for_images():
     fields = _stub("molmo").outputs
     fields["image_token_pooling"] = fields["image_token_pooling"].astype(np.int64)
