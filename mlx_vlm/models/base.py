@@ -708,8 +708,8 @@ def install_auto_processor_patch(target_model_types, processor_cls):
                     cfg = {}
 
             model_type = str(cfg.get("model_type", "")).lower()
-            if model_type == "deepseek_vl_v2":
-                # OCR and VL2 share a checkpoint type but use different processors.
+            if model_type in {"deepseek_vl_v2", "deepseekocr"}:
+                # OCR, SVG and VL2 can share a checkpoint type.
                 from ..utils import get_model_type
 
                 model_type = get_model_type(cfg)

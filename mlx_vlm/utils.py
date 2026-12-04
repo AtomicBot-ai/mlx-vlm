@@ -233,10 +233,11 @@ def get_model_type(config: dict) -> Optional[str]:
         model_type = "nemotron_parse_v3_5"
     elif "BoundaryExtractor" in architectures:
         model_type = "gliner2_5"
-    elif model_type == "deepseek_vl_v2" and (
-        "DeepseekOCRForCausalLM" in architectures
-        or "UnlimitedSVGForCausalLM" in architectures
+    elif model_type in {"deepseek_vl_v2", "deepseekocr"} and (
+        "UnlimitedSVGForCausalLM" in architectures
     ):
+        model_type = "unlimited_svg"
+    elif model_type == "deepseek_vl_v2" and ("DeepseekOCRForCausalLM" in architectures):
         model_type = "deepseekocr"
     elif model_type == "qwen3_5" and (
         "Qwen3_5ForSequenceClassification" in architectures
