@@ -431,7 +431,16 @@ class VisionModel(nn.Module):
                 #   [out_channels, in_channels, kH, KW]
                 # MLX conv2d expects the weight be of shape:
                 #   [out_channels, kH, KW, in_channels]
-                if check_array_shape(v):
+                if v.ndim == 2:
+                    c = self.config
+                    sanitized_weights[k] = v.reshape(
+                        c.hidden_size,
+                        c.in_channels,
+                        c.temporal_patch_size,
+                        c.patch_size,
+                        c.patch_size,
+                    ).transpose(0, 2, 3, 4, 1)
+                elif check_array_shape(v):
                     sanitized_weights[k] = v
                 else:
                     sanitized_weights[k] = v.transpose(0, 2, 3, 4, 1)
