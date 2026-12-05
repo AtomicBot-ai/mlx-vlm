@@ -1978,6 +1978,38 @@ def test_get_cached_model_omitted_adapter_inherits_loaded_adapter(monkeypatch):
     assert cache["adapter_path"] == "adapter-a"
 
 
+def test_get_cached_model_reloads_after_worker_exits(monkeypatch):
+    generators = []
+
+    def make(model_path, adapter_path=None, **kwargs):
+        resources = NS(), NS(), NS(model_type="qwen2_vl")
+        generator = NS(
+            model=resources[0],
+            processor=resources[1],
+            config=resources[2],
+            exited=False,
+            wait_until_ready=lambda: resources,
+            stop_and_join=MagicMock(),
+        )
+        generator.worker_exited = lambda: generator.exited
+        generators.append(generator)
+        return generator
+
+    monkeypatch.setattr(server._app_module, "ResponseGenerator", make)
+    monkeypatch.setattr(server._app_module._apc, "from_env", lambda *a, **kw: None)
+    _reset_runtime(monkeypatch, model_cache={})
+    first = server.get_cached_model("demo-model")
+    assert server.get_cached_model("demo-model")[0] is first[0]
+    assert len(generators) == 1
+
+    generators[0].exited = True
+    reloaded = server.get_cached_model("demo-model")
+    assert len(generators) == 2
+    assert reloaded[0] is generators[1].model
+    assert server.runtime.response_generator is generators[1]
+    generators[0].stop_and_join.assert_called_once_with()
+
+
 def test_unload_model_cache_group_resets_apc_around_generator_shutdown(monkeypatch):
     events = []
 
@@ -7095,6 +7127,46 @@ class TestResponseGenerator:
         assert batch.apc.prepare_prefill.call_count == 2 and batch.sizes == [2]
         batch.apc.prepare_prefill.assert_called_with(1, prefill_step_size=3072)
         manager.close.assert_called_once_with()
+
+    def test_failed_batch_release_keeps_worker_alive(self, monkeypatch):
+        gen, batches = _worker_setup(monkeypatch)
+        original_step = gen._step
+        oom = RuntimeError("[METAL] Insufficient Memory")
+
+        def step(engine, active):
+            if engine is batches[0]:
+                # The cleanup after a failed prefill can fail the same way.
+                engine.remove = MagicMock(side_effect=oom)
+                engine.close = MagicMock()
+                raise oom
+            return original_step(engine, active)
+
+        gen._step = step
+        failed = _enqueue(gen, 1, max_tokens=1)
+        with _running(gen) as worker:
+            assert isinstance(failed.get(timeout=1), server.GenerationContext)
+            assert failed.get(timeout=1) is oom
+            assert failed.get(timeout=1) is None
+            _, tokens = _drain(_enqueue(gen, 2, max_tokens=1))
+            assert worker.is_alive()
+        assert len(tokens) == 1 and tokens[0].finish_reason == "length"
+        assert len(batches) == 2
+        batches[0].close.assert_called_once_with()
+
+    def test_worker_exit_answers_queued_requests(self):
+        gen = _generator()
+        gen._run_impl = MagicMock(side_effect=RuntimeError("worker failed"))
+        queue = _enqueue(gen, max_tokens=1)
+        # _run clears the calling thread's MLX streams, so keep it off this one.
+        worker = Thread(target=lambda: pytest.raises(RuntimeError, gen._run))
+        worker.start()
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+        gen._run_impl.assert_called_once_with()
+        error = queue.get(timeout=1)
+        assert isinstance(error, RuntimeError)
+        assert "generation worker stopped" in str(error)
+        assert queue.get(timeout=1) is None
 
     def test_new_sampler_recreates_idle_batch(self, monkeypatch):
         gen, batches = _worker_setup(monkeypatch, idle=True)

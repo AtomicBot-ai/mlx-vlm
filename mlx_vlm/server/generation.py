@@ -1176,6 +1176,30 @@ class ResponseGenerator:
                 "letting it finish in the background."
             )
 
+    def worker_exited(self) -> bool:
+        """True once the generation thread has ended and can take no requests."""
+        thread = getattr(self, "_thread", None)
+        return thread is not None and not thread.is_alive()
+
+    def _fail_queued_requests(self):
+        # Nothing reads the queue once the worker ends; answer what is left so
+        # those callers do not block until their client times out.
+        requests = getattr(self, "requests", None)
+        if requests is None:
+            return
+        error = RuntimeError("The generation worker stopped. Retry the request.")
+        while True:
+            try:
+                request = requests.get_nowait()
+            except QueueEmpty:
+                return
+            if request is None:
+                continue
+            queues = {id(request.rqueue): request.rqueue}
+            if request.session is not None:
+                queues[id(request.session)] = request.session
+            _notify_queues(queues.values(), error, None)
+
     def wait_until_ready(self, timeout: Optional[float] = None):
         if not self._ready.wait(timeout):
             raise RuntimeError("Timed out waiting for generation thread to load model.")
@@ -1889,6 +1913,7 @@ class ResponseGenerator:
             self._run_impl()
         finally:
             self._stop = True
+            self._fail_queued_requests()
             wire_context = getattr(self, "_wire_context", None)
             if wire_context is not None:
                 wire_context.__exit__(None, None, None)
@@ -2253,8 +2278,21 @@ class ResponseGenerator:
                     _notify_queues(
                         (info["rqueue"] for info in active.values()), error, None
                     )
-                    for uid in list(active):
-                        engine.remove(uid)
+                    try:
+                        for uid in list(active):
+                            engine.remove(uid)
+                    except Exception:
+                        # Removal evaluates arrays and can hit the same Metal
+                        # out-of-memory error. Drop the engine instead of
+                        # letting the error end the worker thread.
+                        logger.exception("Error releasing a failed batch")
+                        try:
+                            if callable(getattr(engine, "close", None)):
+                                engine.close()
+                        except Exception:
+                            logger.exception("Error closing a failed batch")
+                        groups[key] = (None, active)
+                        mx.clear_cache()
                     active.clear()
 
         for session, (_, checkpoint, _, _) in suspended.items():
