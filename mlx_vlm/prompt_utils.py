@@ -150,6 +150,10 @@ MODEL_CONFIG = {
     "limite": MessageFormat.TEXT_ONLY,
 }
 
+# Chat templates in this family concatenate non-user message content as plain strings.
+# Those roles never carry images, so keep their content as text rather than a list of parts.
+STRING_NON_USER_CONTENT_MODELS = {"dots_ocr"}
+
 # Models that don't support multi-image
 SINGLE_IMAGE_ONLY_MODELS = {
     "llava_next",
@@ -1197,6 +1201,12 @@ def apply_chat_template(
                         # Templates replay earlier reasoning, e.g. with preserve_thinking
                         message.update({k: p[k] for k in _REASONING_KEYS if k in p})
                     messages.append(message)
+
+    # dots.ocr's template concatenates system/assistant content as strings.
+    if model_type in STRING_NON_USER_CONTENT_MODELS:
+        for message in messages:
+            if isinstance(message, dict) and message.get("role") in ("system", "assistant", "tool"):
+                message["content"] = extract_text_from_content(message.get("content", ""))
 
     if return_messages:
         return messages
