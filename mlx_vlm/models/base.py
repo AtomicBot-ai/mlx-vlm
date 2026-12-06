@@ -341,11 +341,26 @@ def align_attention_mask_to_scores(mask, scores: mx.array):
     if mask is None or isinstance(mask, str):
         return mask
 
+    # Per-query-head biases must follow the same GQA grouping as the scores.
+    if (
+        scores.ndim == 5
+        and mask.ndim == 4
+        and mask.shape[1] == scores.shape[1] * scores.shape[2]
+    ):
+        return mask.reshape(mask.shape[0], *scores.shape[1:3], *mask.shape[-2:])
+
     # Grow rank by inserting size-1 axes immediately before (L, K).
     while mask.ndim < scores.ndim:
         insert_at = max(mask.ndim - 2, 0)
         mask = mx.expand_dims(mask, axis=insert_at)
     return mask
+
+
+def _attention_sink_logits(sinks, queries):
+    """Broadcast per-head or per-query sink logits to [B, H, L, 1]."""
+    if sinks.ndim == 1:
+        sinks = sinks[None, :, None, None]
+    return mx.broadcast_to(sinks, (*queries.shape[:-1], 1))
 
 
 def quantized_scaled_dot_product_attention(
@@ -356,6 +371,7 @@ def quantized_scaled_dot_product_attention(
     mask: Optional[mx.array],
     group_size: int = 64,
     bits: int = 8,
+    sinks: Optional[mx.array] = None,
 ) -> mx.array:
     B, n_q_heads, L, D = queries.shape
     n_kv_heads = q_keys[0].shape[-3]
@@ -382,7 +398,14 @@ def quantized_scaled_dot_product_attention(
             scores = mx.where(mask, scores, mx.finfo(scores.dtype).min)
         else:
             scores += mask
+    if sinks is not None:
+        sink_logits = _attention_sink_logits(sinks, queries.reshape(B, n_q_heads, L, D))
+        sink_logits = sink_logits.reshape(*scores.shape[:-1], 1)
+        scores = mx.concatenate([scores, sink_logits.astype(scores.dtype)], axis=-1)
     scores = mx.softmax(scores, axis=-1, precise=True)
+    if sinks is not None:
+        # A sink contributes only to the denominator: its value is zero.
+        scores = scores[..., :-1]
     out = mx.quantized_matmul(
         scores, *q_values, transpose=False, group_size=group_size, bits=bits
     )
@@ -390,7 +413,7 @@ def quantized_scaled_dot_product_attention(
     if n_repeats > 1:
         out = mx.reshape(out, (B, n_q_heads, L, D))
 
-    return out
+    return out.astype(queries.dtype)
 
 
 def _turboquant_attention_applies(cache) -> bool:
@@ -408,6 +431,24 @@ def _turboquant_attention_applies(cache) -> bool:
     return cache.fused_attention_eligible
 
 
+def _sdpa_sink_prefill_compatible(queries, keys, mask, sinks):
+    """Whether MLX can prefill these sinks without changing layout or dtype."""
+    if queries.shape[-2] == 1 or sinks.ndim != 1:
+        return False
+    if mx.result_type(sinks, queries) != queries.dtype:
+        return False
+    if isinstance(mask, mx.array):
+        score_shape = (*queries.shape[:-1], kv_sequence_length(keys))
+        return (
+            mx.result_type(mask, queries) == queries.dtype
+            and mask.ndim <= len(score_shape)
+            and all(
+                m == 1 or m == s for m, s in zip(mask.shape[::-1], score_shape[::-1])
+            )
+        )
+    return True
+
+
 def scaled_dot_product_attention(
     queries,
     keys,
@@ -418,9 +459,21 @@ def scaled_dot_product_attention(
     sinks: Optional[mx.array] = None,
 ) -> mx.array:
     if isinstance(cache, (TurboQuantKVCache, BatchTurboQuantKVCache)):
-        # The fused kernels have no sink term, and the batch cache only shares
-        # them when it holds a single unpadded row. Anything else dequantizes,
-        # which is also the only path that can apply sinks.
+        # Preserve MLX's tiled prefill for the per-head sinks it supports.
+        # Decode and query-dependent (or higher-precision) sink logits use
+        # packed attention without materializing the floating-point KV cache.
+        if sinks is not None and not _sdpa_sink_prefill_compatible(
+            queries, keys, mask, sinks
+        ):
+            return cache.quantized_attention(
+                queries,
+                keys_state=keys,
+                values_state=values,
+                scale=scale,
+                mask=mask,
+                sinks=sinks,
+            )
+        # The specialized fused kernels require a single unpadded row.
         if sinks is None and _turboquant_attention_applies(cache):
             if queries.shape[-2] == 1:
                 return cache.decode_attention(
@@ -450,8 +503,6 @@ def scaled_dot_product_attention(
         )
 
     if hasattr(cache, "bits"):
-        if sinks is not None:
-            raise ValueError("Quantized SDPA does not support attention sinks.")
         return quantized_scaled_dot_product_attention(
             queries,
             keys,
@@ -460,6 +511,7 @@ def scaled_dot_product_attention(
             mask=mask,
             group_size=cache.group_size,
             bits=cache.bits,
+            sinks=sinks,
         )
 
     return mx.fast.scaled_dot_product_attention(

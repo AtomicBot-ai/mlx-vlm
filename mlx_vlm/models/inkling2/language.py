@@ -19,7 +19,7 @@ import math
 import mlx.core as mx
 import mlx.nn as nn
 
-from ..base import LanguageModelOutput
+from ..base import LanguageModelOutput, kv_sequence_length, scaled_dot_product_attention
 from ..cache import (
     ArraysCache,
     AttentionSinkKVCache,
@@ -468,7 +468,10 @@ class Attention(nn.Module):
                 k, v = kv._temporal_order(k), kv._temporal_order(v)
             elif isinstance(kv, BatchRotatingKVCache) and kv.rotated:
                 k, v = mx.roll(k, -kv._idx, axis=2), mx.roll(v, -kv._idx, axis=2)
-        size = k.shape[2]
+        size = kv_sequence_length(k)
+        packed = not isinstance(k, mx.array)
+        # The mask kernel only reads this view's sequence dimension.
+        shape_ref = mx.broadcast_to(q[:1, :1, :1, :1], (1, 1, size, 1)) if packed else k
         padding = getattr(kv, "left_padding", None)
         mask = banded_additive_mask(
             r,
@@ -478,7 +481,7 @@ class Attention(nn.Module):
             self.sliding,
             self.rel_extent,
             left_padding=padding,
-            shape_ref=k,
+            shape_ref=shape_ref,
         )
         # A query-dependent sink is represented by a zero K/V and its own logit.
         # Keep this tiny projection's original width: splitting its 48 output
@@ -487,19 +490,24 @@ class Attention(nn.Module):
         if self.sharding_group is not None:
             sinks = sinks[..., self.head_start : self.head_start + self.n_heads]
         sinks = sinks.transpose(0, 2, 1)[..., None]
-        mask = mx.concatenate([mask, sinks], axis=-1)
-        if isinstance(kv, AttentionSinkKVCache):
-            k, v = kv.with_sink(size)
+        if packed:
+            out = scaled_dot_product_attention(
+                q, k, v, cache=kv, scale=self.head_dim**-0.5, mask=mask, sinks=sinks
+            )
         else:
-            k = mx.concatenate(
-                [k, mx.zeros((b, self.n_kv, 1, self.head_dim), k.dtype)], axis=2
+            mask = mx.concatenate([mask, sinks], axis=-1)
+            if isinstance(kv, AttentionSinkKVCache):
+                k, v = kv.with_sink(size)
+            else:
+                k = mx.concatenate(
+                    [k, mx.zeros((b, self.n_kv, 1, self.head_dim), k.dtype)], axis=2
+                )
+                v = mx.concatenate(
+                    [v, mx.zeros((b, self.n_kv, 1, self.head_dim), v.dtype)], axis=2
+                )
+            out = mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=self.head_dim**-0.5, mask=mask
             )
-            v = mx.concatenate(
-                [v, mx.zeros((b, self.n_kv, 1, self.head_dim), v.dtype)], axis=2
-            )
-        out = mx.fast.scaled_dot_product_attention(
-            q, k, v, scale=self.head_dim**-0.5, mask=mask
-        )
         out = out.transpose(0, 2, 1, 3).reshape(b, length, -1)
         out = (
             out.astype(mx.float32)

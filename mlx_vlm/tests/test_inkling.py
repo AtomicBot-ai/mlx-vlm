@@ -212,6 +212,83 @@ def test_inkling2_mini_attention_uses_head_kernel_only_in_inference(monkeypatch)
         assert mx.array_equal(actual, ref).item()
 
 
+@pytest.mark.parametrize(
+    "bits,scheme",
+    [(None, "uniform"), (4, "uniform"), (8, "uniform"), (3.5, "turboquant")],
+)
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+def test_inkling2_quantized_attention_padded_prefill_decode_and_extract(
+    bits, scheme, dtype, monkeypatch
+):
+    from mlx_vlm.models import cache as C
+    from mlx_vlm.models.inkling2.language import Attention
+    from mlx_vlm.turboquant import BatchTurboQuantKVCache, TurboQuantKVCache
+
+    mx.random.seed(194)
+    cfg = Inkling2TextConfig(
+        hidden_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        local_layer_ids=[],
+        d_rel=4,
+        rel_extent=16,
+        log_scaling_n_floor=4,
+    )
+    attention = Attention(cfg, 0)
+    attention.rel_proj = mx.random.normal(attention.rel_proj.shape)
+    attention.set_dtype(dtype)
+    attention.eval()
+    padding = [2, 0]
+    if bits is None:
+        kv = C.BatchKVCache(padding)
+        references = [C.KVCache() for _ in padding]
+    elif scheme == "uniform":
+        kv = C.BatchQuantizedKVCache(padding, bits=bits, group_size=64)
+        references = [C.QuantizedKVCache(bits=bits, group_size=64) for _ in padding]
+    else:
+        kv = BatchTurboQuantKVCache(padding, bits=bits)
+        references = [TurboQuantKVCache(bits=bits) for _ in padding]
+    cache = C.CacheList(kv, C.ArraysCache(2))
+    references = [C.CacheList(c, C.ArraysCache(2)) for c in references]
+    inputs = mx.random.normal((2, 8, cfg.hidden_size)).astype(dtype)
+    tolerance = 2e-2 if dtype == mx.bfloat16 else 2e-5
+
+    monkeypatch.setattr(mx, "dequantize", _forbid("full KV dequantization"))
+    for cls in (TurboQuantKVCache, BatchTurboQuantKVCache):
+        monkeypatch.setattr(cls, "dequantize", _forbid("TurboQuant dequantization"))
+    if mx.metal.is_available() and mx.default_device() == mx.gpu:
+        import mlx_vlm.turboquant as tq
+
+        monkeypatch.setattr(tq, "_unpack_lowbit", _forbid("unpacked KV tensors"))
+
+    # Chunked prefill followed by decode must preserve per-row relative positions
+    # and convolution history, including after extracting a row from the batch.
+    for start, end in [(0, 4), (4, 6), (6, 7)]:
+        mask = mx.arange(start, end)[None, :] >= mx.array(padding)[:, None]
+        actual = attention(inputs[:, start:end], cache=cache, conv_mask=mask)
+        mx.eval(actual)
+        assert bool(mx.all(mx.isfinite(actual)))
+        for row, left_padding in enumerate(padding):
+            valid_start = max(start, left_padding)
+            expected = attention(
+                inputs[row : row + 1, valid_start:end], cache=references[row]
+            )
+            assert mx.allclose(
+                actual[row : row + 1, valid_start - start :],
+                expected,
+                atol=tolerance,
+                rtol=tolerance,
+            ).item()
+
+    if bits is not None:
+        assert not isinstance(kv.keys, mx.array)
+    extracted = cache.extract(0)
+    actual = attention(inputs[:1, 7:], cache=extracted)
+    expected = attention(inputs[:1, 7:], cache=references[0])
+    assert mx.allclose(actual, expected, atol=tolerance, rtol=tolerance).item()
+
+
 def _experts(mode):
     # The up/gate widths select MLX's fast dot, while down has a partial tile.
     mlp = SwitchGLU(512, 96, 8)
