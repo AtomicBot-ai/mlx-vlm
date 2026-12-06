@@ -3,7 +3,7 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from ..base import InputEmbeddingsFeatures
+from ..base import InputEmbeddingsFeatures, masked_scatter
 from .config import ModelConfig
 from .language import LanguageModel, RMSNormNoScale
 from .vision import VisionModel, gelu
@@ -14,14 +14,6 @@ _NESTED_VISION_PREFIXES = (
     "model.vision_projection.",
     "model.perception_emb_norm.",
 )
-
-
-def masked_scatter(input_tensor: mx.array, mask: mx.array, source: mx.array):
-    shape = input_tensor.shape
-    flat_input = input_tensor.flatten()
-    flat_mask = mask.flatten()
-    flat_input[flat_mask] = source.flatten()
-    return flat_input.reshape(shape)
 
 
 class VisionAdapter(nn.Module):

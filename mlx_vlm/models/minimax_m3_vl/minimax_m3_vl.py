@@ -2,28 +2,13 @@ from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
-import numpy as np
 
-from ..base import InputEmbeddingsFeatures
+from ..base import InputEmbeddingsFeatures, masked_scatter
 from ..switch_layers import expand_expert_scales
 from .config import ModelConfig
 from .language import LanguageModel
 from .quantization import sanitize_nvfp4_experts
 from .vision import VisionModel
-
-
-def masked_scatter(
-    final_embedding: mx.array,
-    image_mask_expanded: mx.array,
-    scaled_image_features: mx.array,
-):
-    final_embedding_shape = final_embedding.shape
-    scaled_image_features_flattened = mx.flatten(scaled_image_features)
-    final_embedding_flattened = mx.flatten(final_embedding)
-    image_mask_expanded_flattened = mx.flatten(image_mask_expanded)
-    image_positions = mx.array(np.where(image_mask_expanded_flattened)[0], mx.uint32)
-    final_embedding_flattened[image_positions] = scaled_image_features_flattened
-    return mx.reshape(final_embedding_flattened, final_embedding_shape)
 
 
 def _pack_uint8_weight(weight: mx.array) -> mx.array:

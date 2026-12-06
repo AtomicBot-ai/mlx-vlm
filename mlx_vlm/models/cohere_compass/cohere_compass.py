@@ -2,23 +2,13 @@ from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
-import numpy as np
 
-from ..base import InputEmbeddingsFeatures
+from ..base import InputEmbeddingsFeatures, masked_scatter
 from . import processing_cohere_compass  # noqa: F401
 from .config import ModelConfig
 from .language import DeepstackVisualFeatures, LanguageModel
 from .processing_cohere_compass import CohereCompassImageProcessor
 from .vision import VisionModel
-
-
-def masked_scatter(inputs_embeds, image_mask, image_features):
-    shape = inputs_embeds.shape
-    flat_embeds = inputs_embeds.reshape(-1)
-    flat_mask = image_mask.reshape(-1)
-    positions = mx.array(np.where(flat_mask)[0], dtype=mx.uint32)
-    flat_embeds[positions] = image_features.reshape(-1)
-    return flat_embeds.reshape(shape)
 
 
 class Model(nn.Module):

@@ -9,23 +9,10 @@ from typing import List, Optional, Tuple
 import mlx.core as mx
 import mlx.nn as nn
 
-from ..base import InputEmbeddingsFeatures
+from ..base import InputEmbeddingsFeatures, masked_scatter
 from .config import ModelConfig, VisionConfig
 from .language import LanguageModel
 from .vision import VisionModel
-
-
-def masked_scatter(
-    final_embedding: mx.array,
-    image_mask_expanded: mx.array,
-    scaled_image_features: mx.array,
-) -> mx.array:
-    shape = final_embedding.shape
-    flat_embedding = mx.flatten(final_embedding)
-    flat_embedding[mx.flatten(image_mask_expanded).astype(mx.bool_)] = mx.flatten(
-        scaled_image_features
-    )
-    return mx.reshape(flat_embedding, shape)
 
 
 class Model(nn.Module):

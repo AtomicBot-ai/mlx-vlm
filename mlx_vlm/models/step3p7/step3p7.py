@@ -2,20 +2,11 @@ from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
-import numpy as np
 
-from ..base import InputEmbeddingsFeatures
+from ..base import InputEmbeddingsFeatures, masked_scatter
 from .config import ModelConfig
 from .language import LanguageModel
 from .vision import VisionModel
-
-
-def _masked_scatter(inputs_embeds, mask, image_features):
-    shape = inputs_embeds.shape
-    flat = inputs_embeds.reshape(-1)
-    idx = mx.array(np.where(mask.reshape(-1))[0], dtype=mx.uint32)
-    flat[idx] = image_features.reshape(-1)
-    return flat.reshape(shape)
 
 
 class Model(nn.Module):
@@ -102,7 +93,7 @@ class Model(nn.Module):
             raise ValueError(
                 f"Image features and image tokens do not match: tokens={int(image_mask.sum().item())}, features={image_features.shape[0]}"
             )
-        inputs_embeds = _masked_scatter(inputs_embeds, image_mask, image_features)
+        inputs_embeds = masked_scatter(inputs_embeds, image_mask, image_features)
         return InputEmbeddingsFeatures(inputs_embeds=inputs_embeds)
 
     def __call__(self, input_ids, pixel_values=None, mask=None, cache=None, **kwargs):

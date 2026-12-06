@@ -4171,3 +4171,86 @@ def test_indexed_sparse_attention_offsets_past_int32_max():
             mx.abs(out[0, h, 0].astype(mx.float32) - ref[0].astype(mx.float32))
         ).item()
         assert diff < 2e-2, f"head {h} max_abs_diff={diff}"
+
+
+SHARED_MASKED_SCATTER_MODULES = [
+    "mlx_vlm.models.cohere_compass.cohere_compass",
+    "mlx_vlm.models.gemma3.gemma3",
+    "mlx_vlm.models.idefics2.idefics2",
+    "mlx_vlm.models.idefics3.idefics3",
+    "mlx_vlm.models.lfm2_vl.lfm2_vl",
+    "mlx_vlm.models.mage_vl.mage_vl",
+    "mlx_vlm.models.minimax_m3_vl.minimax_m3_vl",
+    "mlx_vlm.models.muse_glimmer.muse_glimmer",
+    "mlx_vlm.models.nemotron_h_nano_omni.nemotron_h_nano_omni",
+    "mlx_vlm.models.qwen3_omni_moe.thinker",
+    "mlx_vlm.models.step3p7.step3p7",
+]
+
+
+def test_models_share_masked_scatter():
+    from mlx_vlm.models.base import masked_scatter
+
+    for module_name in SHARED_MASKED_SCATTER_MODULES:
+        module = importlib.import_module(module_name)
+        assert module.masked_scatter is masked_scatter, module_name
+
+
+@pytest.mark.parametrize(
+    "shape, image_runs",
+    [
+        ((1, 8, 5), [(0, 2), (5, 8)]),
+        ((2, 7, 3), [(1, 4)]),
+        ((1, 1, 4), []),
+        ((2, 5, 6), [(0, 5)]),
+        ((1, 4, 1), [(1, 3)]),
+    ],
+)
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+def test_shared_masked_scatter_matches_flat_scatter(shape, image_runs, dtype):
+    from mlx_vlm.models.base import masked_scatter
+
+    rng = np.random.default_rng(0)
+    embeds = rng.normal(size=shape).astype(np.float32)
+    token_mask = np.zeros(shape[:2], dtype=bool)
+    for start, end in image_runs:
+        token_mask[:, start:end] = True
+    mask = np.broadcast_to(token_mask[..., None], shape)
+    features = rng.normal(size=(int(token_mask.sum()), shape[-1])).astype(np.float32)
+
+    # Reference: the old flat scatter this implementation replaces.
+    expected = embeds.reshape(-1).copy()
+    expected[mask.reshape(-1)] = features.reshape(-1)
+    expected = expected.reshape(shape)
+
+    merged = masked_scatter(
+        mx.array(embeds, dtype=dtype),
+        mx.array(mask),
+        mx.array(features, dtype=dtype),
+    )
+
+    assert merged.shape == shape
+    assert merged.dtype == dtype
+    np.testing.assert_array_equal(
+        np.array(merged.astype(mx.float32)),
+        np.array(mx.array(expected, dtype=dtype).astype(mx.float32)),
+    )
+
+
+def test_shared_masked_scatter_accepts_more_than_int32_elements():
+    from mlx_vlm.models.base import masked_scatter
+
+    # One past floor((2**31 - 1) / 2560) tokens: the 1-D view of this
+    # embedding no longer fits MLX's int32 shape dimensions.
+    length, hidden = 838_861, 2_560
+    assert length * hidden > np.iinfo(np.int32).max
+
+    embeds = mx.zeros((1, length, hidden), dtype=mx.bfloat16)
+    token_mask = (mx.arange(length) >= length - 4)[None, :, None]
+    mask = mx.broadcast_to(token_mask, embeds.shape)
+    features = mx.ones((4, hidden), dtype=mx.bfloat16)
+
+    merged = masked_scatter(embeds, mask, features)
+
+    assert merged.shape == embeds.shape
+    assert merged.dtype == embeds.dtype
