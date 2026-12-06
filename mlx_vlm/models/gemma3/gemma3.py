@@ -110,7 +110,7 @@ class Model(nn.Module):
 
         final_inputs_embeds, final_attention_mask_4d = (
             self.prepare_inputs_for_multimodal(
-                self.config.hidden_size,
+                self.config.text_config.hidden_size,
                 self.config.pad_token_id,
                 self.config.image_token_index,
                 image_features,

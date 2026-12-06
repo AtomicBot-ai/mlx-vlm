@@ -4910,6 +4910,47 @@ def test_gemma4_modelopt_awq_strict_load_and_forward(tmp_path):
     assert mx.allclose(decoded, expected[:, 2:], atol=2e-5, rtol=2e-4).item()
 
 
+def test_gemma3_image_features_are_scaled_by_the_text_hidden_size():
+    module = importlib.import_module("mlx_vlm.models.gemma3")
+    image_token = 30
+    config = build_config(
+        module,
+        dict(
+            model_type="gemma3",
+            image_token_index=image_token,
+            text_config=TINY_DEFAULTS
+            | dict(
+                model_type="gemma3",
+                intermediate_size=32,
+                head_dim=8,
+                mm_tokens_per_image=4,
+            ),
+            vision_config=dict(
+                model_type="siglip_vision_model",
+                num_hidden_layers=1,
+                hidden_size=16,
+                intermediate_size=32,
+                num_attention_heads=2,
+                patch_size=2,
+                image_size=4,
+            ),
+        ),
+    )
+    model = module.Model(config)
+    image_features = mx.ones((1, 2, config.text_config.hidden_size))
+    input_ids = mx.array([[1, image_token, image_token, 2]])
+
+    embeddings = model.get_input_embeddings(
+        input_ids,
+        pixel_values=mx.zeros((1, 3, 4, 4)),
+        mask=mx.ones_like(input_ids),
+        cached_image_features=image_features,
+    ).inputs_embeds
+    decoder_input = embeddings * config.text_config.hidden_size**0.5
+
+    assert mx.allclose(decoder_input[:, 1:3], image_features).item()
+
+
 def test_gemma3_can_preserve_caller_supplied_embedding_scale():
     case = next(case for case in DATA["cases"] if case["module"] == "gemma3")
     module = importlib.import_module(f"mlx_vlm.models.{case['module']}.language")
