@@ -80,7 +80,9 @@ class Model(nn.Module):
         self.config = config
 
         self.vision_tower = VisionModel(config.vision_config)
-        self.language_model = LanguageModel(config.text_config)
+        self.language_model = LanguageModel(
+            config.text_config, image_token_index=config.image_token_index
+        )
         self.multi_modal_projector = Gemma3MultiModalProjector(config)
 
     def get_input_embeddings(

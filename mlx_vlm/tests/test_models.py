@@ -4930,6 +4930,155 @@ def test_gemma3_can_preserve_caller_supplied_embedding_scale():
     assert mx.array_equal(output, expected)
 
 
+IMAGE_TOKEN = 30
+PROMPT_WITH_TWO_IMAGES = [1, 5, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, 6]
+PROMPT_WITH_TWO_IMAGES += [7, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, 8, 9]
+FIRST_IMAGE_POSITION = 2
+
+
+def gemma3_tiny_model(sliding_window=2):
+    module = importlib.import_module("mlx_vlm.models.gemma3")
+    text = TINY_DEFAULTS | dict(
+        model_type="gemma3",
+        num_hidden_layers=2,
+        intermediate_size=32,
+        head_dim=8,
+        sliding_window_pattern=2,
+        sliding_window=sliding_window,
+        mm_tokens_per_image=4,
+    )
+    vision = dict(
+        model_type="siglip_vision_model",
+        num_hidden_layers=1,
+        hidden_size=16,
+        intermediate_size=32,
+        num_attention_heads=2,
+        patch_size=2,
+        image_size=4,
+    )
+    config = build_config(
+        module,
+        dict(
+            model_type="gemma3",
+            hidden_size=16,
+            image_token_index=IMAGE_TOKEN,
+            text_config=text,
+            vision_config=vision,
+        ),
+    )
+    mx.random.seed(3)
+    model = module.Model(config)
+    mx.eval(model.parameters())
+    return model.language_model
+
+
+def gemma3_reference_masks(token_types, sliding_window):
+    """The reference's prompt-pass rule, from the processor's token types."""
+    types = np.array(token_types)
+    starts = (types == 1) & ~np.concatenate([[False], types[:-1] == 1])
+    blocks = np.where(types == 1, np.cumsum(starts) - 1, -1)
+    q, k = np.indices((len(types), len(types)))
+    causal = k <= q
+    same_block = (blocks[q] == blocks[k]) & (blocks[q] >= 0)
+    window = k > q - sliding_window
+    return causal | same_block, window & (causal | same_block)
+
+
+def gemma3_layer_masks(language_model, ids, cache=None):
+    seen = []
+
+    def capture(h, mask, cache):
+        seen.append(mask)
+        return h
+
+    layers = language_model.model.layers
+    language_model.model.layers = [capture, capture]
+    try:
+        language_model(mx.array([ids]), cache=cache)
+    finally:
+        language_model.model.layers = layers
+    return seen
+
+
+def test_gemma3_image_tokens_attend_to_their_whole_block_in_the_prompt_pass():
+    language_model = gemma3_tiny_model(sliding_window=2)
+    sliding, full = gemma3_layer_masks(language_model, PROMPT_WITH_TWO_IMAGES)
+    token_types = [int(t == IMAGE_TOKEN) for t in PROMPT_WITH_TWO_IMAGES]
+    expected_full, expected_sliding = gemma3_reference_masks(token_types, 2)
+
+    assert (expected_sliding != expected_full).any()
+    np.testing.assert_array_equal(
+        np.array(full).reshape(expected_full.shape), expected_full
+    )
+    np.testing.assert_array_equal(
+        np.array(sliding).reshape(expected_sliding.shape), expected_sliding
+    )
+
+
+def test_gemma3_text_only_prompt_keeps_the_causal_masks():
+    language_model = gemma3_tiny_model(sliding_window=2)
+    ids = [1, 5, 6, 7, 8, 9]
+    sliding, full = gemma3_layer_masks(language_model, ids)
+    assert full == "causal"
+    np.testing.assert_array_equal(
+        np.array(sliding),
+        np.array(create_attention_mask(mx.zeros((1, 6, 1)), None, window_size=2)),
+    )
+
+    logits = language_model(mx.array([ids])).logits
+    language_model.model.image_token_index = None
+    np.testing.assert_array_equal(
+        np.array(logits), np.array(language_model(mx.array([ids])).logits)
+    )
+
+
+def test_gemma3_image_block_overlay_only_changes_logits_from_the_first_image_block():
+    language_model = gemma3_tiny_model(sliding_window=4)
+    ids = mx.array([PROMPT_WITH_TWO_IMAGES])
+    with_overlay = np.array(language_model(ids).logits)
+    language_model.model.image_token_index = None
+    causal = np.array(language_model(ids).logits)
+
+    np.testing.assert_allclose(
+        with_overlay[:, :FIRST_IMAGE_POSITION],
+        causal[:, :FIRST_IMAGE_POSITION],
+        atol=1e-5,
+    )
+    assert not np.allclose(
+        with_overlay[:, FIRST_IMAGE_POSITION + 4 :],
+        causal[:, FIRST_IMAGE_POSITION + 4 :],
+        atol=1e-5,
+    )
+
+
+def test_gemma3_image_block_overlay_follows_a_prompt_cache_offset():
+    language_model = gemma3_tiny_model(sliding_window=4)
+    ids = mx.array([PROMPT_WITH_TWO_IMAGES])
+    expected = np.array(language_model(ids).logits)
+
+    cache = language_model.make_cache()
+    language_model(ids[:, :2], cache=cache)
+    suffix = np.array(language_model(ids[:, 2:], cache=cache).logits)
+
+    np.testing.assert_allclose(suffix, expected[:, 2:], atol=1e-4, rtol=1e-4)
+    language_model.model.image_token_index = None
+    assert not np.allclose(
+        suffix, np.array(language_model(ids).logits)[:, 2:], atol=1e-4
+    )
+
+
+def test_gemma3_chunked_prefill_is_off_only_for_prompts_with_images():
+    language_model = gemma3_tiny_model()
+    with_images = mx.array([PROMPT_WITH_TWO_IMAGES])
+    text_only = mx.array([[1, 5, 6, 7]])
+
+    assert not language_model.chunked_prefill_policy(input_ids=with_images)
+    assert language_model.chunked_prefill_policy(input_ids=text_only)
+    assert not language_model.chunked_prefill_policy(
+        input_ids=text_only, draft_model=object()
+    )
+
+
 def rotating_language_model(case):
     """Reuse model contracts and tiny defaults for cache-specific model checks."""
     name = case["module"]

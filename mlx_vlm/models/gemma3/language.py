@@ -177,10 +177,16 @@ class TransformerBlock(nn.Module):
 
 
 class Gemma3Model(nn.Module):
-    def __init__(self, config: TextConfig, scale_inputs_embeds: bool = True):
+    def __init__(
+        self,
+        config: TextConfig,
+        scale_inputs_embeds: bool = True,
+        image_token_index: Optional[int] = None,
+    ):
         super().__init__()
         self.config = config
         self.scale_inputs_embeds = scale_inputs_embeds
+        self.image_token_index = image_token_index
         self.vocab_size = config.vocab_size
         self.window_size = config.sliding_window
         self.sliding_window_pattern = config.sliding_window_pattern
@@ -192,6 +198,25 @@ class Gemma3Model(nn.Module):
             for layer_idx in range(config.num_hidden_layers)
         ]
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+    def image_block_ids(self, inputs: Optional[mx.array]) -> Optional[mx.array]:
+        """Block id of each image token (-1 for text), None without image tokens."""
+        if self.image_token_index is None or inputs is None:
+            return None
+        is_image = inputs == self.image_token_index
+        if not is_image.any().item():
+            return None
+        previous = mx.pad(is_image, [(0, 0), (1, 0)])[:, :-1]
+        block_ids = mx.cumsum((is_image & ~previous).astype(mx.int32), axis=1) - 1
+        return mx.where(is_image, block_ids, -1)
+
+    @staticmethod
+    def same_block_mask(block_ids: mx.array, key_len: int) -> mx.array:
+        queries = block_ids[:, :, None]
+        keys = block_ids[:, None, :]
+        same_block = (queries >= 0) & (queries == keys)
+        cached_len = key_len - block_ids.shape[1]
+        return mx.pad(same_block, [(0, 0), (0, 0), (cached_len, 0)])[:, None]
 
     def __call__(
         self,
@@ -213,8 +238,11 @@ class Gemma3Model(nn.Module):
             cache = [None] * len(self.layers)
 
         if mask is None:
+            block_ids = self.image_block_ids(inputs) if h.shape[1] > 1 else None
             global_mask = create_attention_mask(
-                h, cache[self.sliding_window_pattern - 1]
+                h,
+                cache[self.sliding_window_pattern - 1],
+                return_array=block_ids is not None,
             )
 
             if self.sliding_window_pattern > 1:
@@ -222,9 +250,21 @@ class Gemma3Model(nn.Module):
                     h,
                     cache[0],
                     window_size=self.window_size,
+                    return_array=block_ids is not None,
                 )
             else:
                 sliding_window_mask = None
+
+            if block_ids is not None:
+                key_len = global_mask.shape[-1]
+                global_mask = global_mask | self.same_block_mask(block_ids, key_len)
+                if sliding_window_mask is not None:
+                    key_len = sliding_window_mask.shape[-1]
+                    queries = mx.arange(key_len - h.shape[1], key_len)[:, None]
+                    in_window = mx.arange(key_len)[None] > queries - self.window_size
+                    sliding_window_mask = sliding_window_mask | (
+                        self.same_block_mask(block_ids, key_len) & in_window
+                    )
 
         for i, (layer, c) in enumerate(zip(self.layers, cache)):
             is_global = (
@@ -243,11 +283,11 @@ class Gemma3Model(nn.Module):
 
 
 class LanguageModel(nn.Module):
-    def __init__(self, config: TextConfig):
+    def __init__(self, config: TextConfig, image_token_index: Optional[int] = None):
         super().__init__()
         self.config = config
         self.model_type = config.model_type
-        self.model = Gemma3Model(config)
+        self.model = Gemma3Model(config, image_token_index=image_token_index)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
     def __call__(
@@ -261,6 +301,14 @@ class LanguageModel(nn.Module):
         out = self.model(inputs, inputs_embeds=inputs_embeds, mask=mask, cache=cache)
         out = self.lm_head(out)
         return LanguageModelOutput(logits=out)
+
+    def chunked_prefill_policy(
+        self, *, input_ids=None, draft_model=None, **kwargs
+    ) -> bool:
+        # An image block must be prefilled in one pass so its tokens can see each other.
+        if self.model.image_block_ids(input_ids) is not None:
+            return False
+        return draft_model is None
 
     def sanitize(self, weights):
         if "lm_head.weight" not in weights:
