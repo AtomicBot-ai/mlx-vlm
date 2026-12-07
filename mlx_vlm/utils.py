@@ -2571,4 +2571,8 @@ def should_add_special_tokens(model_type: str, processor) -> bool:
     }
     if model_type not in template_owns_markers:
         return True
-    return getattr(processor, "chat_template", None) is None
+    tokenizer = getattr(processor, "tokenizer", None)
+    chat_template = getattr(processor, "chat_template", None) or getattr(
+        tokenizer, "chat_template", None
+    )
+    return chat_template is None

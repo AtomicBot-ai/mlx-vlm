@@ -58,6 +58,7 @@ class Gemma3Processor(ProcessorMixin):
                 List[PreTokenizedInput],
             ]
         ] = None,
+        add_special_tokens: bool = True,
         **kwargs,
     ) -> BatchFeature:
         if text is None and images is None:
@@ -151,7 +152,9 @@ class Gemma3Processor(ProcessorMixin):
 
         return_tensors = kwargs.pop("return_tensors", None)
         return_mm_token_type_ids = kwargs.pop("return_mm_token_type_ids", False)
-        text_inputs = self.tokenizer(text=text, **kwargs)
+        text_inputs = self.tokenizer(
+            text=text, add_special_tokens=add_special_tokens, **kwargs
+        )
 
         # Add token type ids manually
         if return_mm_token_type_ids:

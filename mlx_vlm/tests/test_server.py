@@ -73,9 +73,69 @@ from mlx_vlm.server.responses_state import (
     strip_protocol_markers,
 )
 from mlx_vlm.server.runtime_config import RuntimeConfig
-from mlx_vlm.tests.test_processors import MINICPM_MULTICALL, fast_tokenizer
+from mlx_vlm.tests.test_processors import (
+    MINICPM_MULTICALL,
+    _make_processor,
+    fast_tokenizer,
+)
 from mlx_vlm.tokenizer_utils import SPMStreamingDetokenizer, _ServerTokenStreamer
 from mlx_vlm.tools import load_tool_module, process_tool_calls
+
+
+@pytest.mark.parametrize("model_type", ["gemma3", "gemma3n"])
+@pytest.mark.parametrize("with_image", [False, True], ids=["text", "image"])
+@pytest.mark.parametrize("template_owner", ["tokenizer", "processor", None])
+def test_gemma_preprocessing_adds_bos_once(model_type, with_image, template_owner):
+    from tokenizers.processors import TemplateProcessing
+
+    processor = _make_processor(model_type)
+    tokenizer = fast_tokenizer(
+        ("[UNK]", "[PAD]", "<bos>", "hello", "<boi>", "<image>", "<eoi>"),
+        bos_token="<bos>",
+        additional_special_tokens=["<boi>", "<image>", "<eoi>"],
+    )
+    tokenizer.backend_tokenizer.post_processor = TemplateProcessing(
+        single="<bos> $A", special_tokens=[("<bos>", tokenizer.bos_token_id)]
+    )
+    processor.tokenizer = tokenizer
+    processor.image_token_id = tokenizer.convert_tokens_to_ids(processor.image_token)
+    processor.chat_template = None
+    prompt = "hello"
+    images = None
+    if with_image:
+        marker = (
+            processor.boi_token if model_type == "gemma3" else processor.image_token
+        )
+        prompt = f"{marker} {prompt}"
+        images = [Image.new("RGB", (16, 16))]
+    if template_owner is not None:
+        template = "{{ bos_token }}{{ messages[0]['content'] }}"
+        owner = tokenizer if template_owner == "tokenizer" else processor
+        owner.chat_template = template
+        prompt = tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            chat_template=template,
+            tokenize=False,
+        )
+
+    generator = Generator.__new__(Generator)
+    generator.model = NS(config=NS(model_type=model_type))
+    generator.processor = processor
+    inputs = generator._cpu_preprocess(prompt, images=images)
+
+    ids = inputs["input_ids"][0].tolist()
+    assert ids[0] == tokenizer.bos_token_id
+    assert ids.count(tokenizer.bos_token_id) == 1
+    if with_image:
+        assert ids.count(processor.image_token_id) == processor.image_seq_length
+    expected = processor(
+        text=prompt,
+        images=images,
+        padding=True,
+        add_special_tokens=template_owner is None,
+    )
+    for key in ("input_ids", "attention_mask"):
+        np.testing.assert_array_equal(inputs[key], expected[key])
 
 
 @pytest.mark.parametrize("interval", ["0", "0.001"])
