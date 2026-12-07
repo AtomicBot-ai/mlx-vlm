@@ -41,6 +41,10 @@ class Model(nn.Module):
         return weights
 
     @property
+    def cast_predicate(self):
+        return self.language_model.cast_predicate
+
+    @property
     def layers(self):
         return self.language_model.layers
 

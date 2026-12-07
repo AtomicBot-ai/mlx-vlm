@@ -83,6 +83,26 @@ def test_minicpm5_moe_draft_verification_and_rollback():
     assert mx.allclose(actual, expected[:, -1:], atol=1e-5)
 
 
+def test_minicpm5_moe_keeps_router_bias_float32_on_cast():
+    from mlx.utils import tree_flatten, tree_map_with_path
+
+    module, config = regression_config(model_case("minicpm5_moe"))
+    model = module.Model(config)
+    router = model.layers[1].mlp.gate
+    router.e_score_correction_bias = mx.full((config.n_routed_experts,), 200.25)
+    cast = getattr(model, "cast_predicate", lambda _: True)  # as convert reads it
+    model.update(
+        tree_map_with_path(
+            lambda k, v: v.astype(mx.bfloat16) if cast(k) else v, model.parameters()
+        )
+    )
+    dtypes = {k: v.dtype for k, v in tree_flatten(model.parameters())}
+    biases = {k for k in dtypes if k.endswith("e_score_correction_bias")}
+    assert biases and {dtypes[k] for k in biases} == {mx.float32}
+    assert {v for k, v in dtypes.items() if k not in biases} == {mx.bfloat16}
+    assert router.e_score_correction_bias[0].item() == 200.25
+
+
 def test_minicpm5_moe_group_routing_and_expert_weights():
     module, config = regression_config(
         model_case("minicpm5_moe"), {"n_group": 2, "topk_group": 1}
