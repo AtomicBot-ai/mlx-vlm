@@ -802,7 +802,10 @@ def test_worker_rejects_unstaged_paths_before_loading(cluster, monkeypatch):
     native.assert_not_called()
 
 
-def test_worker_uses_native_lazy_loader_before_sharding(cluster, monkeypatch):
+@pytest.mark.parametrize("metal_available", [True, False], ids=["metal", "cpu"])
+def test_worker_uses_native_lazy_loader_before_sharding(
+    cluster, monkeypatch, metal_available
+):
     import mlx.core as mx
 
     path = cluster.model_dir / "snapshot"
@@ -829,6 +832,14 @@ def test_worker_uses_native_lazy_loader_before_sharding(cluster, monkeypatch):
     monkeypatch.setattr(mx, "eval", evaluate)
     monkeypatch.setattr(mx, "clear_cache", lambda: None)
     monkeypatch.setattr(mx.distributed, "all_sum", lambda *a, **k: "barrier")
+    monkeypatch.setattr(mx.metal, "is_available", lambda: metal_available)
+    device_info = Mock(return_value={"max_recommended_working_set_size": 123})
+    set_wired_limit = Mock(side_effect=lambda n: calls.append(f"wire:{n}"))
+    if not metal_available:
+        device_info.side_effect = AssertionError("Metal device info queried on CPU")
+        set_wired_limit.side_effect = AssertionError("Memory wired on CPU")
+    monkeypatch.setattr(mx, "device_info", device_info)
+    monkeypatch.setattr(mx, "set_wired_limit", set_wired_limit)
     worker = DistributedWorker.__new__(DistributedWorker)
     worker.model_dir = cluster.model_dir
     worker.group = object()
@@ -845,7 +856,7 @@ def test_worker_uses_native_lazy_loader_before_sharding(cluster, monkeypatch):
         trust_remote_code=False,
         local_files_only=True,
     )
-    assert calls == [
+    assert calls == (["wire:123"] if metal_available else []) + [
         "load",
         "shard",
         "layer-parameters",
