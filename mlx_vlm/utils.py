@@ -471,7 +471,8 @@ def load_model(
         except (ValueError, OSError):
             weight_files = []
             declared_keys = set()
-    if not weight_files:
+    unindexed = not weight_files
+    if unindexed:
         weight_files = [
             wf
             for wf in glob.glob(str(model_path / "*.safetensors"))
@@ -501,9 +502,18 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
         raise FileNotFoundError(message)
 
     weights = {}
+    weight_sources = {}
     report("loading_checkpoint", completed_files=0, total_files=len(weight_files))
     for index, wf in enumerate(weight_files):
-        weights.update(_load_safetensors(wf))
+        shard_weights = _load_safetensors(wf)
+        if unindexed:
+            for key in shard_weights:
+                if key in weight_sources:
+                    raise ValueError(
+                        f"Duplicate weight {key!r} in {weight_sources[key]!r} and {wf!r}."
+                    )
+                weight_sources[key] = wf
+        weights.update(shard_weights)
         report(
             "loading_checkpoint",
             completed_files=index + 1,

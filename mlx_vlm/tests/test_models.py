@@ -5442,6 +5442,88 @@ def test_load_safetensors_reinterprets_f8_e8m0_header(tmp_path):
     assert restored["weight"]["dtype"] == "F8_E8M0"
 
 
+class TestUnindexedCheckpointWeights:
+    @pytest.fixture
+    def checkpoint(self, tmp_path):
+        from mlx_vlm.models.llama import Model, ModelConfig
+
+        config = dict(
+            model_type="llama",
+            hidden_size=16,
+            num_hidden_layers=1,
+            intermediate_size=32,
+            num_attention_heads=2,
+            vocab_size=16,
+            rms_norm_eps=1e-5,
+            tie_word_embeddings=True,
+        )
+        weights = dict(tree_flatten(Model(ModelConfig(**config)).parameters()))
+        key = "language_model.model.embed_tokens.weight"
+        weights[key] = mx.ones_like(weights[key])
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        return tmp_path, weights, key
+
+    @pytest.mark.parametrize("value", [0.0, 1.0])
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_rejects_duplicate_keys(self, checkpoint, value, reverse):
+        path, weights, key = checkpoint
+        backbone = path / "model.safetensors"
+        extra = path / "extra.safetensors"
+        mx.save_safetensors(str(backbone), weights)
+        mx.save_safetensors(str(extra), {key: mx.full_like(weights[key], value)})
+        files = [str(backbone), str(extra)]
+        if reverse:
+            files.reverse()
+        with patch("mlx_vlm.utils.glob.glob", return_value=files):
+            with pytest.raises(ValueError) as error:
+                load_model(path)
+        assert key in str(error.value)
+        assert backbone.name in str(error.value)
+        assert extra.name in str(error.value)
+
+    @pytest.mark.parametrize("indexed", [False, True])
+    @pytest.mark.parametrize("sharded", [False, True])
+    def test_loads_disjoint_weights(self, checkpoint, sharded, indexed):
+        path, weights, key = checkpoint
+        if sharded:
+            shards = [
+                dict(list(weights.items())[::2]),
+                dict(list(weights.items())[1::2]),
+            ]
+        else:
+            shards = [weights]
+        weight_map = {}
+        for index, shard in enumerate(shards):
+            filename = f"model-{index}.safetensors"
+            mx.save_safetensors(str(path / filename), shard)
+            weight_map.update(dict.fromkeys(shard, filename))
+        if indexed:
+            (path / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": weight_map})
+            )
+        # This file is deliberately excluded by unindexed discovery.
+        mx.save_safetensors(
+            str(path / "consolidated.safetensors"), {key: mx.zeros_like(weights[key])}
+        )
+        loaded = dict(tree_flatten(load_model(path).parameters()))
+        assert loaded.keys() == weights.keys()
+        for name, expected in weights.items():
+            assert mx.array_equal(loaded[name], expected).item(), name
+
+    def test_index_ignores_unlisted_file(self, checkpoint):
+        path, weights, key = checkpoint
+        mx.save_safetensors(str(path / "model.safetensors"), weights)
+        mx.save_safetensors(
+            str(path / "extra.safetensors"), {key: mx.zeros_like(weights[key])}
+        )
+        (path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": dict.fromkeys(weights, "model.safetensors")})
+        )
+        loaded = dict(tree_flatten(load_model(path).parameters()))
+        for name, expected in weights.items():
+            assert mx.array_equal(loaded[name], expected).item(), name
+
+
 class _CheckpointConfig:
     @classmethod
     def from_dict(cls, config):
