@@ -150,10 +150,6 @@ MODEL_CONFIG = {
     "limite": MessageFormat.TEXT_ONLY,
 }
 
-# Chat templates in this family concatenate non-user message content as plain strings.
-# Those roles never carry images, so keep their content as text rather than a list of parts.
-STRING_NON_USER_CONTENT_MODELS = {"dots_ocr"}
-
 # Models that don't support multi-image
 SINGLE_IMAGE_ONLY_MODELS = {
     "llava_next",
@@ -166,7 +162,7 @@ SINGLE_IMAGE_ONLY_MODELS = {
 }
 
 
-def extract_text_from_content(content: Any) -> str:
+def extract_text_from_content(content: Any, *, strip: bool = True) -> str:
     """
     Extract text from multimodal content.
 
@@ -181,6 +177,7 @@ def extract_text_from_content(content: Any) -> str:
 
     Args:
         content: Either a string or a list of content items
+        strip: Trim surrounding whitespace from joined text parts.
 
     Returns:
         A string containing only the text content
@@ -199,7 +196,8 @@ def extract_text_from_content(content: Any) -> str:
                     if text:
                         text_parts.append(text)
                 # Skip image_url, input_image, input_audio - these are handled separately
-        return " ".join(text_parts).strip() if text_parts else ""
+        text = " ".join(text_parts)
+        return text.strip() if strip else text
 
     # Fallback: convert to string (shouldn't happen in normal usage)
     return str(content) if content else ""
@@ -247,9 +245,21 @@ def normalize_image_content(content: Any) -> Union[str, List[Dict[str, Any]]]:
     return " ".join(part["text"] for part in parts).strip()
 
 
-def _normalize_tool_message(message: Dict[str, Any]) -> Dict[str, Any]:
+def _dots_ocr_role_text(model_type: str, role: str, content: Any) -> Union[str, None]:
+    # The dots.ocr template concatenates these roles directly into the prompt.
+    if model_type.lower() == "dots_ocr" and role in ("system", "assistant"):
+        return extract_text_from_content(content, strip=False)
+    return None
+
+
+def _normalize_tool_message(message: Dict[str, Any], model_type: str) -> Dict[str, Any]:
     """Copy a tool message and normalize fields consumed by chat templates."""
     normalized = dict(message)
+    text = _dots_ocr_role_text(
+        model_type, message.get("role", "user"), message.get("content")
+    )
+    if text is not None:
+        normalized["content"] = text
     tool_calls = normalized.get("tool_calls")
     if (
         normalized.get("role") == "assistant"
@@ -340,6 +350,10 @@ class MessageFormatter:
         **kwargs,
     ) -> Union[str, Dict[str, Any]]:
         """Format a message based on the model type."""
+
+        text = _dots_ocr_role_text(self.model_name, role, prompt)
+        if text is not None:
+            return {"role": role, "content": text}
 
         if isinstance(prompt, list):
             explicit_images = _content_media_count(
@@ -1071,7 +1085,7 @@ def apply_chat_template(
         if isinstance(prompt, str):
             messages = [{"role": "user", "content": prompt}]
         elif isinstance(prompt, dict):
-            msg = _normalize_tool_message(prompt)
+            msg = _normalize_tool_message(prompt, model_type)
             msg["content"] = extract_text_from_content(msg.get("content", ""))
             messages = [msg]
         elif isinstance(prompt, list):
@@ -1082,7 +1096,7 @@ def apply_chat_template(
                 elif (role_content := _get_role_content(item)) is not None:
                     role, content = role_content
                     msg = (
-                        _normalize_tool_message(item)
+                        _normalize_tool_message(item, model_type)
                         if isinstance(item, dict)
                         else {"role": role}
                     )
@@ -1114,7 +1128,7 @@ def apply_chat_template(
         # Single dict prompt
         role = prompt.get("role", "user")
         if "tool_calls" in prompt or "tool_call_id" in prompt or role == "tool":
-            messages.append(_normalize_tool_message(prompt))
+            messages.append(_normalize_tool_message(prompt, model_type))
         else:
             messages.append(
                 get_message_json(
@@ -1182,7 +1196,7 @@ def apply_chat_template(
                     "tool_calls" in p or "tool_call_id" in p or role == "tool"
                 )
                 if has_tool_metadata:
-                    messages.append(_normalize_tool_message(p))
+                    messages.append(_normalize_tool_message(p, model_type))
                 else:
                     message = get_message_json(
                         model_type,
@@ -1201,12 +1215,6 @@ def apply_chat_template(
                         # Templates replay earlier reasoning, e.g. with preserve_thinking
                         message.update({k: p[k] for k in _REASONING_KEYS if k in p})
                     messages.append(message)
-
-    # dots.ocr's template concatenates system/assistant content as strings.
-    if model_type in STRING_NON_USER_CONTENT_MODELS:
-        for message in messages:
-            if isinstance(message, dict) and message.get("role") in ("system", "assistant", "tool"):
-                message["content"] = extract_text_from_content(message.get("content", ""))
 
     if return_messages:
         return messages

@@ -3410,6 +3410,84 @@ def test_apply_chat_template_maps_enable_thinking_for_thinking_mode_templates(
 class TestModelSpecificPromptContracts:
     """Guard model-specific multimodal message formats from regressions."""
 
+    @pytest.mark.parametrize("num_images", [0, 1])
+    @pytest.mark.parametrize("entry_point", ["chat_ui", "apply_chat_template"])
+    def test_dots_ocr_renders_history_verbatim(self, entry_point, num_images):
+        from mlx_vlm.prompt_utils import get_message_json
+
+        tokenizer = fast_tokenizer(
+            chat_template=(
+                "{% for m in messages %}{% if m.role == 'user' %}"
+                "{% for part in m.content %}"
+                "{{ '<|imgpad|>' if part.type == 'image' else part.text }}"
+                "{% endfor %}{% else %}{{ '<|' + m.role + '|>' + m.content }}"
+                "{% endif %}{% endfor %}"
+            )
+        )
+        history = [
+            {"role": "system", "content": " Read verbatim.\n"},
+            {"role": "user", "content": "Read this."},
+            {"role": "assistant", "content": "    line one\n"},
+            {"role": "user", "content": "Continue."},
+        ]
+        if entry_point == "chat_ui":
+            messages = [
+                get_message_json(
+                    "dots_ocr",
+                    msg["content"],
+                    role=msg["role"],
+                    num_images=num_images if i == len(history) - 1 else 0,
+                )
+                for i, msg in enumerate(history)
+            ]
+            rendered = get_chat_template(
+                tokenizer, messages, add_generation_prompt=True
+            )
+        else:
+            rendered = apply_chat_template(
+                tokenizer, {"model_type": "dots_ocr"}, history, num_images=num_images
+            )
+        image = "<|imgpad|>" if num_images else ""
+        assert rendered == (
+            "<|system|> Read verbatim.\nRead this.<|assistant|>    line one\n"
+            f"{image}Continue."
+        )
+
+    def test_dots_ocr_preserves_tool_result_parts(self):
+        tool = {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": [{"type": "image"}, {"type": "text", "text": "Page one"}],
+        }
+        history = [tool, {"role": "user", "content": "Read it."}]
+        config = {"model_type": "dots_ocr"}
+        result = apply_chat_template(
+            None, config, history, num_images=1, return_messages=True
+        )
+        assert result[0] == tool
+        assert [part["type"] for part in result[1]["content"]] == ["text"]
+
+        template = "{% for part in messages[0].content %}{{ part.type }} {% endfor %}"
+        assert (
+            apply_chat_template(
+                fast_tokenizer(), config, history, num_images=1, chat_template=template
+            )
+            == "image text "
+        )
+
+    @pytest.mark.parametrize("single_message", [False, True])
+    def test_dots_ocr_preserves_assistant_tool_call_text(self, single_message):
+        message = _assistant_tool_call(
+            [{"type": "output_text", "text": "    reading\n"}]
+        )
+        result = apply_chat_template(
+            None,
+            {"model_type": "dots_ocr"},
+            message if single_message else [message],
+            return_messages=True,
+        )
+        assert result == [{**message, "content": "    reading\n"}]
+
     def test_ernie4_5_vl_uses_image_url_before_text(self):
         from mlx_vlm.prompt_utils import apply_chat_template
 
