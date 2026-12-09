@@ -4930,47 +4930,6 @@ def test_gemma4_modelopt_awq_strict_load_and_forward(tmp_path):
     assert mx.allclose(decoded, expected[:, 2:], atol=2e-5, rtol=2e-4).item()
 
 
-def test_gemma3_image_features_are_scaled_by_the_text_hidden_size():
-    module = importlib.import_module("mlx_vlm.models.gemma3")
-    image_token = 30
-    config = build_config(
-        module,
-        dict(
-            model_type="gemma3",
-            image_token_index=image_token,
-            text_config=TINY_DEFAULTS
-            | dict(
-                model_type="gemma3",
-                intermediate_size=32,
-                head_dim=8,
-                mm_tokens_per_image=4,
-            ),
-            vision_config=dict(
-                model_type="siglip_vision_model",
-                num_hidden_layers=1,
-                hidden_size=16,
-                intermediate_size=32,
-                num_attention_heads=2,
-                patch_size=2,
-                image_size=4,
-            ),
-        ),
-    )
-    model = module.Model(config)
-    image_features = mx.ones((1, 2, config.text_config.hidden_size))
-    input_ids = mx.array([[1, image_token, image_token, 2]])
-
-    embeddings = model.get_input_embeddings(
-        input_ids,
-        pixel_values=mx.zeros((1, 3, 4, 4)),
-        mask=mx.ones_like(input_ids),
-        cached_image_features=image_features,
-    ).inputs_embeds
-    decoder_input = embeddings * config.text_config.hidden_size**0.5
-
-    assert mx.allclose(decoder_input[:, 1:3], image_features).item()
-
-
 def test_gemma3_can_preserve_caller_supplied_embedding_scale():
     case = next(case for case in DATA["cases"] if case["module"] == "gemma3")
     module = importlib.import_module(f"mlx_vlm.models.{case['module']}.language")
@@ -4997,10 +4956,11 @@ PROMPT_WITH_TWO_IMAGES += [7, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, 8, 9]
 FIRST_IMAGE_POSITION = 2
 
 
-def gemma3_tiny_model(sliding_window=2):
+def gemma3_tiny_model(sliding_window=2, *, hidden_size=TINY_DEFAULTS["hidden_size"]):
     module = importlib.import_module("mlx_vlm.models.gemma3")
     text = TINY_DEFAULTS | dict(
         model_type="gemma3",
+        hidden_size=hidden_size,
         num_hidden_layers=2,
         intermediate_size=32,
         head_dim=8,
@@ -5021,7 +4981,6 @@ def gemma3_tiny_model(sliding_window=2):
         module,
         dict(
             model_type="gemma3",
-            hidden_size=16,
             image_token_index=IMAGE_TOKEN,
             text_config=text,
             vision_config=vision,
@@ -5031,6 +4990,24 @@ def gemma3_tiny_model(sliding_window=2):
     model = module.Model(config)
     mx.eval(model.parameters())
     return model
+
+
+@pytest.mark.parametrize("hidden_size", [2560, 3840, 5376])
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
+def test_gemma3_first_decoder_layer_receives_projected_image_features(
+    hidden_size, dtype
+):
+    model = gemma3_tiny_model(hidden_size=hidden_size)
+    model.set_dtype(dtype)
+    first_layer = MagicMock(wraps=model.layers[0])
+    model.layers[0] = first_layer
+    image_features = mx.ones((1, 4, hidden_size), dtype=dtype)
+    input_ids = mx.array([[1, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, 2]])
+
+    model(input_ids, mx.zeros((1, 3, 4, 4)), cached_image_features=image_features)
+
+    decoder_input = first_layer.call_args.args[0]
+    assert mx.allclose(decoder_input[:, 1:5], image_features).item()
 
 
 def gemma3_reference_masks(token_types, sliding_window):
