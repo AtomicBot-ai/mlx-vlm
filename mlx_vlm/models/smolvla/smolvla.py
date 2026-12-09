@@ -233,12 +233,22 @@ class VLMWithExpert(nn.Module):
         return self.lm_expert.layers[layer_idx // multiple if multiple else layer_idx]
 
     def embed_image(self, pixel_values: mx.array) -> mx.array:
-        """Image tokens (B, N, hidden) from channel-last pixels in [-1, 1]."""
+        """Image tokens (B, N, hidden) from preprocessed channel-last pixels."""
         vision = self.vlm.model.vision_model
         pixel_values = pixel_values.astype(
             vision.embeddings.patch_embedding.weight.dtype
         )
-        hidden, *_ = vision(pixel_values)
+        patch = vision.embeddings.patch_size
+        batch, height, width, _ = pixel_values.shape
+        grid = (height // patch, width // patch)
+        native = vision.embeddings.num_patches_per_side
+        # At other resolutions SmolVLM buckets patches across the trained grid.
+        mask = (
+            None
+            if grid == (native, native)
+            else mx.ones((batch, *grid), dtype=mx.bool_)
+        )
+        hidden, *_ = vision(pixel_values, patch_attention_mask=mask)
         return self.vlm.model.connector(hidden)
 
     def attend(self, queries, keys, values, mask):
@@ -322,7 +332,7 @@ class Model(nn.Module):
         """Embed cameras, task tokens and state into the VLM prefix.
 
         Args:
-            images: list of (B, H, W, 3) arrays in [-1, 1].
+            images: list of preprocessed (B, H, W, 3) camera arrays.
             image_masks: list of (B,) bool arrays, False for empty cameras.
             lang_tokens, lang_masks: (B, T) token ids and attention mask.
             state: (B, max_state_dim) normalized, zero-padded state.
@@ -474,8 +484,7 @@ class Model(nn.Module):
         """
         sanitized = {}
         for key, value in weights.items():
-            if key.startswith("model."):
-                key = key[len("model.") :]
+            key = key.removeprefix("model.").removeprefix("_orig_mod.")
             if _UNUSED_WEIGHTS.search(key):
                 continue
             layer = _TEXT_LAYER.match(key)

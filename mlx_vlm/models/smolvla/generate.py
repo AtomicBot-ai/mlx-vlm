@@ -35,7 +35,8 @@ class SmolVLAPredictor:
         Args:
             images: one RGB frame per camera, in the checkpoint's camera order
                 (``model.config.image_features``); (H, W, 3) frames or
-                (B, H, W, 3) batches, uint8 or float in [0, 1].
+                (B, H, W, 3) batches, uint8 or float in [0, 1]. A mapping
+                keyed by camera name can supply any subset in any order.
             state: (D,) or (B, D) robot state.
             task: the instruction, or one per batch element.
             noise: optional (B, chunk_size, max_action_dim) starting noise.

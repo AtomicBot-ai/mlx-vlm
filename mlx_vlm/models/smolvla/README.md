@@ -14,7 +14,7 @@ with cross-attention to the cached VLM keys and values.
 
 ## Converting a LeRobot checkpoint
 
-Any SmolVLA checkpoint trained with LeRobot, such as the pretrained
+A SmolVLA checkpoint trained with LeRobot, such as the pretrained
 [`lerobot/smolvla_base`](https://huggingface.co/lerobot/smolvla_base) or a
 fine-tune of it, converts with:
 
@@ -26,11 +26,15 @@ python -m mlx_vlm.models.smolvla.convert \
 
 The converter keeps the checkpoint's weight dtypes, drops the unused LM head,
 and writes the SmolVLM2 tokenizer files and a `config.json` that records the
-camera order (`image_features`), the state and action sizes, and the dataset
-normalization statistics from LeRobot's `policy_preprocessor` and
-`policy_postprocessor` files. Features without statistics are passed through
-unchanged, as LeRobot does (`lerobot/smolvla_base` ships none for its state
-and actions).
+camera order (`image_features`) and the state and action sizes. It honors
+backbone revisions in `vlm_model_name` (for example, `owner/model@revision`).
+
+Camera and state normalization come from the policy preprocessor. Action
+scaling comes from the postprocessor. For older checkpoints the converter
+reads the corresponding buffers from the weights. The base policy only ships
+robot-specific statistics, so its default conversion uses identity scaling.
+Policies with `adapt_to_pi_aloha` enabled also apply LeRobot's joint sign and
+gripper coordinate conversions.
 
 ## Usage
 
@@ -54,6 +58,10 @@ and one task per batch element. Pass `noise` (shape
 `(B, chunk_size, max_action_dim)`) for reproducible samples and `num_steps` to
 change the number of Euler steps.
 
+To supply a subset of cameras, pass a dictionary keyed by names from
+`model.config.image_features`. The processor orders the supplied frames and
+applies each camera's own normalization.
+
 In a control loop, `select_action` returns one action at a time like LeRobot's
 `SmolVLAPolicy.select_action`: it runs the model once per
 `n_action_steps` actions and replays the queued chunk in between. Call
@@ -68,8 +76,8 @@ while not done:
 ## Implementation notes
 
 - Frames may be uint8 or float in [0, 1], channel-last. They are resized
-  with bilinear interpolation (no antialiasing) to fit 512 x 512, padded on
-  the top and left with black, and scaled to [-1, 1], as in LeRobot.
+  with bilinear interpolation to the configured size (512 × 512 for the base
+  policy), padded on the top and left with zeros, and scaled by `2*x - 1`.
   Cameras the checkpoint expects but that are not given are replaced with
   blank images up to `empty_cameras`.
 - The task gets a trailing newline and is tokenized to
@@ -82,5 +90,6 @@ while not done:
   reference closely. With `lerobot/smolvla_base` cast to float32, actions
   match LeRobot's `VLAFlowMatching.sample_actions` to within 3e-6 for the
   same inputs and noise; with the original bfloat16 weights the difference
-  is at bfloat16 rounding level (0.8% relative).
+  is at bfloat16 rounding level (0.8% relative). For float32 reference
+  comparisons on M5 GPUs, set `MLX_ENABLE_TF32=0` before starting Python.
 - Real-time chunking (RTC) and training are not ported.

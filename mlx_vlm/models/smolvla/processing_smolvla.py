@@ -1,6 +1,7 @@
 """Inputs for SmolVLA, matching LeRobot's SmolVLA pre- and post-processors."""
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
 
 import mlx.core as mx
@@ -10,6 +11,25 @@ from ..base import install_auto_processor_patch
 
 STATE_KEY = "observation.state"
 ACTION_KEY = "action"
+
+
+def _adapt_aloha(values, key):
+    """Convert an ALOHA state to policy coordinates or policy actions to ALOHA."""
+    values = values.copy()
+    values[..., [1, 2, 8, 9]] *= -1
+    grippers = values[..., [6, 13]]
+    if key == STATE_KEY:
+        # ALOHA reports a normalized linear gripper position. Recover the
+        # Interbotix linkage angle, then scale it to the policy's angular range.
+        position = grippers * (0.05800 - 0.01844) + 0.01844
+        with np.errstate(divide="ignore"):
+            sine = (0.022**2 + position**2 - 0.036**2) / (2 * 0.022 * position)
+        grippers = (np.arcsin(np.clip(sine, -1, 1)) - 0.4) / (1.5 - 0.4)
+    else:
+        angle = grippers * (1.5 - 0.4) + 0.4
+        grippers = (angle + 0.6213) / (1.4910 + 0.6213)
+    values[..., [6, 13]] = grippers
+    return values
 
 
 def _bilinear_resize(images: np.ndarray, height: int, width: int) -> np.ndarray:
@@ -76,18 +96,28 @@ class SmolVLAProcessor:
 
         Each camera is an (H, W, 3) frame or a (B, H, W, 3) batch, either uint8
         or float in [0, 1]. Cameras the policy expects but the caller does not
-        provide are filled with blank images, up to ``empty_cameras``.
+        provide are filled with blank images, up to ``empty_cameras``. Pass a
+        mapping keyed by camera name to supply an arbitrary subset.
         """
         if not images:
             raise ValueError("SmolVLA needs at least one camera image")
-        expected = len(self.config.get("image_features", [])) or len(images)
-        if len(images) > expected + self.config.get("empty_cameras", 0):
+        names = self.config.get("image_features", [])
+        expected = len(names) or len(images)
+        if len(images) > expected:
             raise ValueError(
                 f"Got {len(images)} cameras, the checkpoint expects {expected}"
             )
+        if isinstance(images, Mapping):
+            names = names or list(images)
+            unknown = images.keys() - set(names)
+            if unknown:
+                raise ValueError(f"Unknown SmolVLA cameras: {sorted(unknown)}")
+            cameras = ((name, images[name]) for name in names if name in images)
+        else:
+            cameras = zip(names or [None] * len(images), images)
         size = self.config.get("resize_imgs_with_padding")
         pixels, masks = [], []
-        for image in images:
+        for name, image in cameras:
             image = np.asarray(image)
             if image.ndim == 3:
                 image = image[None]
@@ -102,12 +132,13 @@ class SmolVLAProcessor:
             if batch_size is not None and image.shape[0] != batch_size:
                 raise ValueError("Every camera needs one frame per batch element")
             batch_size = image.shape[0]
+            image = self._transform(name, image, inverse=False)
             if size is not None:
                 image = resize_with_pad(image, size[1], size[0])
             pixels.append(mx.array(image * 2.0 - 1.0))
             masks.append(mx.ones((batch_size,), dtype=mx.bool_))
         missing = min(expected - len(images), self.config.get("empty_cameras", 0))
-        for _ in range(max(missing, 0)):
+        for _ in range(missing):
             pixels.append(mx.full(pixels[-1].shape, -1.0))
             masks.append(mx.zeros((batch_size,), dtype=mx.bool_))
         return pixels, masks
@@ -137,12 +168,13 @@ class SmolVLAProcessor:
         values = np.asarray(values, dtype=np.float32)
         if mode == "IDENTITY":
             return values
+        eps = stats.get("eps", self.eps)
         if mode == "MEAN_STD":
             mean = np.asarray(stats["mean"], dtype=np.float32)
             std = np.asarray(stats["std"], dtype=np.float32)
             if inverse:
                 return values * std + mean
-            return (values - mean) / (std + self.eps)
+            return (values - mean) / (std + eps)
         low_key, high_key = {
             "MIN_MAX": ("min", "max"),
             "QUANTILES": ("q01", "q99"),
@@ -150,10 +182,27 @@ class SmolVLAProcessor:
         }[mode]
         low = np.asarray(stats[low_key], dtype=np.float32)
         high = np.asarray(stats[high_key], dtype=np.float32)
-        denom = np.where(high - low == 0, np.float32(self.eps), high - low)
+        denom = high - low
+        if stats.get("legacy") and mode == "MIN_MAX":
+            if not inverse:
+                denom = denom + eps
+        else:
+            denom = np.where(denom == 0, np.float32(eps), denom)
         if inverse:
             return (values + 1.0) / 2.0 * denom + low
         return 2.0 * (values - low) / denom - 1.0
+
+    def _policy_vector(self, key, values):
+        inverse = key == ACTION_KEY
+        if not self.config.get("adapt_to_pi_aloha"):
+            return self._transform(key, values, inverse)
+        # Processor pipelines run outside the policy. Legacy checkpoints
+        # normalized inside the policy, between the two ALOHA conversions.
+        legacy = self.normalization.get(key, {}).get("legacy", False)
+        adapt_first = (key == STATE_KEY) if legacy else (key == ACTION_KEY)
+        if adapt_first:
+            return self._transform(key, _adapt_aloha(values, key), inverse)
+        return _adapt_aloha(self._transform(key, values, inverse), key)
 
     def normalize_state(self, state):
         """Normalize a (D,) or (B, D) state and zero-pad it to max_state_dim."""
@@ -168,14 +217,14 @@ class SmolVLAProcessor:
         max_dim = self.config.get("max_state_dim", 32)
         if state.shape[-1] > max_dim:
             raise ValueError(f"State has more than {max_dim} dimensions")
-        state = self._transform(STATE_KEY, state, inverse=False)
+        state = self._policy_vector(STATE_KEY, state)
         return mx.array(np.pad(state, [(0, 0), (0, max_dim - state.shape[-1])]))
 
     def unnormalize_actions(self, actions):
         """Drop the action padding and map actions back to robot units."""
         actions = np.asarray(actions, dtype=np.float32)
         action_dim = self.config.get("action_dim") or actions.shape[-1]
-        return self._transform(ACTION_KEY, actions[..., :action_dim], inverse=True)
+        return self._policy_vector(ACTION_KEY, actions[..., :action_dim])
 
     def __call__(self, images, state, task):
         state = self.normalize_state(state)

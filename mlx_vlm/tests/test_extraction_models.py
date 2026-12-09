@@ -3805,3 +3805,250 @@ def test_smolvla_load_and_select_action(tmp_path):
     np.testing.assert_array_equal(actions[:4], chunk[:4])
     predictor.reset()
     assert not predictor._queue
+
+
+@pytest.mark.parametrize("grid_side", [4, 12])
+def test_smolvla_non_native_patch_positions(grid_side):
+    wrapper = _smolvla_model().vlm_with_expert
+    vision = wrapper.vlm.model.vision_model
+    embeddings = vision.embeddings
+    pixels = mx.zeros((2, grid_side * 8, grid_side * 8, 3))
+    # Transformers buckets both spatial axes into the 8x8 pretrained grid.
+    axis = np.arange(grid_side) * 8 // grid_side
+    ids = mx.array((axis[:, None] * 8 + axis).reshape(-1))
+    patches = embeddings.patch_embedding(pixels).reshape(2, grid_side**2, -1)
+    encoded, _ = vision.encoder(patches + embeddings.position_embedding(ids))
+    expected = wrapper.vlm.model.connector(vision.post_layernorm(encoded))
+    np.testing.assert_allclose(wrapper.embed_image(pixels), expected, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "legacy,expected_state,expected_action",
+    [
+        (False, [-0.47851583, 0.35385495], [1.4753065, 2.1002178]),
+        (True, [-0.58812487, 0.22216253], [0.84803301, 1.47294438]),
+    ],
+)
+def test_smolvla_aloha_coordinate_order(legacy, expected_state, expected_action):
+    # Gripper values from LeRobot's _pi_aloha_decode_state / _encode_actions,
+    # with v0.3.3 in-model normalization or the newer processor pipelines.
+    processor = _smolvla_processor(
+        adapt_to_pi_aloha=True,
+        state_dim=14,
+        action_dim=14,
+        normalization={
+            "observation.state": {
+                "mode": "MEAN_STD",
+                "mean": [0.1] * 14,
+                "std": [0.8] * 14,
+                "legacy": legacy,
+            },
+            "action": {
+                "mode": "MEAN_STD",
+                "mean": [0.3] * 14,
+                "std": [2.0] * 14,
+                "legacy": legacy,
+            },
+        },
+    )
+    state = np.full((2, 14), 0.5, dtype=np.float32)
+    state[:, [6, 13]] = [0.25, 0.7]
+    actions = np.full((2, 3, 32), 0.4, dtype=np.float32)
+    actions[..., [6, 13]] = [0.2, 0.8]
+    original_state, original_actions = state.copy(), actions.copy()
+    prepared = np.asarray(processor.normalize_state(state))
+    returned = processor.unnormalize_actions(actions)
+    expected = np.full((2, 32), 0.5, dtype=np.float32)
+    expected[:, 14:] = 0
+    expected[:, [1, 2, 8, 9]] = -0.75 if legacy else -0.5
+    expected[:, [6, 13]] = expected_state
+    np.testing.assert_allclose(prepared, expected, atol=1e-6)
+    expected = np.full((2, 3, 14), 1.1, dtype=np.float32)
+    expected[..., [1, 2, 8, 9]] = -1.1 if legacy else -0.5
+    expected[..., [6, 13]] = expected_action
+    np.testing.assert_allclose(returned, expected, atol=1e-6)
+    np.testing.assert_array_equal(state, original_state)
+    np.testing.assert_array_equal(actions, original_actions)
+
+
+def _smolvla_checkpoint(tmp_path):
+    """Tiny LeRobot policy and tokenizer-only backbone for offline conversion."""
+    source = tmp_path / "policy"
+    backbone = tmp_path / "backbone@local"
+    source.mkdir()
+    tokenizer = _decision_tokenizer(("pick",))
+    tokenizer.save_pretrained(backbone)
+    config = _extraction_config("smolvla")
+    config["text_config"]["vocab_size"] = len(tokenizer)
+    (backbone / "config.json").write_text(
+        json.dumps(
+            {
+                key: config[key]
+                for key in ("vision_config", "text_config", "scale_factor")
+            }
+        )
+    )
+    top, wrist = config.pop("image_features")
+    visual = {"type": "VISUAL", "shape": [3, 64, 64]}
+    config.update(
+        {
+            "type": "smolvla",
+            "vlm_model_name": str(backbone),
+            "input_features": {
+                top: visual,
+                wrist: visual,
+                "observation.state": {"type": "STATE", "shape": [5]},
+                "observation.images.empty_camera_0": visual,
+            },
+            "empty_cameras": 1,
+            "output_features": {"action": {"type": "ACTION", "shape": [4]}},
+            "normalization_mapping": {
+                "VISUAL": "IDENTITY",
+                "STATE": "MEAN_STD",
+                "ACTION": "MEAN_STD",
+            },
+        }
+    )
+    model = _smolvla_model(text_config=config["text_config"])
+    weights = _smolvla_lerobot_weights(model)
+    return source, backbone, config, weights
+
+
+@pytest.mark.parametrize("has_shared_stats", [False, True])
+def test_smolvla_converts_compiled_legacy_and_pinned_backbone(
+    tmp_path, has_shared_stats
+):
+    from mlx_vlm import load
+    from mlx_vlm.models.smolvla.convert import TOKENIZER_FILES, convert
+
+    source, backbone, config, weights = _smolvla_checkpoint(tmp_path)
+    config.update(vlm_model_name="example/backbone@v2", adapt_to_pi_aloha=True)
+    config["input_features"]["observation.state"]["shape"] = [14]
+    config["output_features"]["action"]["shape"] = [14]
+    del config["input_features"]["observation.images.empty_camera_0"]
+    (source / "config.json").write_text(json.dumps(config))
+    raw = {f"model._orig_mod.{k}": v for k, v in weights.items()}
+    raw["normalize_inputs.so100-blue_buffer_observation_state.mean"] = mx.full(
+        (6,), 42.0
+    )
+    raw["unnormalize_outputs.so100_buffer_action.std"] = mx.zeros((6,))
+    raw["normalize_targets.buffer_action.mean"] = mx.full((14,), 99.0)
+    if has_shared_stats:
+        raw.update(
+            {
+                "normalize_inputs.buffer_observation_state.mean": mx.zeros((14,)),
+                "normalize_inputs.buffer_observation_state.std": mx.ones((14,)),
+                "unnormalize_outputs.buffer_action.mean": mx.zeros((14,)),
+                "unnormalize_outputs.buffer_action.std": mx.ones((14,)),
+            }
+        )
+    mx.save_safetensors(str(source / "model.safetensors"), raw)
+    output = tmp_path / "converted"
+    with patch(
+        "mlx_vlm.models.smolvla.convert.get_model_path", side_effect=[source, backbone]
+    ) as resolve:
+        convert(str(source), output)
+    resolve.assert_called_with(
+        "example/backbone", revision="v2", allow_patterns=TOKENIZER_FILES
+    )
+    model, processor = load(str(output))
+    expected = model.sanitize(weights)
+    _assert_weights_equal(dict(tree_flatten(model.parameters())), expected)
+    assert model.config.adapt_to_pi_aloha
+    assert model.config.image_features[-1] == "observation.images.empty_camera_0"
+    if has_shared_stats:
+        assert processor.normalization["observation.state"]["mean"] == [0.0] * 14
+        assert processor.normalization["action"]["mean"] == [0.0] * 14
+        assert processor.normalization["action"]["legacy"]
+    else:
+        assert processor.normalization == {}
+
+
+@pytest.mark.parametrize("output_scaling", [False, True])
+def test_smolvla_converts_camera_and_output_pipelines(tmp_path, output_scaling):
+    from mlx_vlm import load
+    from mlx_vlm.models.smolvla.convert import convert
+
+    source, _, config, weights = _smolvla_checkpoint(tmp_path)
+    top, wrist = _extraction_config("smolvla")["image_features"]
+    state_key, empty = "observation.state", "observation.images.empty_camera_0"
+    (source / "config.json").write_text(json.dumps(config))
+    mx.save_safetensors(
+        str(source / "model.safetensors"), {f"model.{k}": v for k, v in weights.items()}
+    )
+    pre = {
+        "registry_name": "normalizer_processor",
+        "state_file": "inputs.safetensors",
+        "config": {
+            "norm_map": {
+                "VISUAL": "MEAN_STD",
+                "STATE": "MEAN_STD",
+                "ACTION": "MEAN_STD",
+            },
+            "features": config["input_features"],
+            "normalize_observation_keys": [wrist, state_key],
+            "eps": 0.25,
+        },
+    }
+    mx.save_safetensors(
+        str(source / pre["state_file"]),
+        {
+            f"{wrist}.mean": mx.array([0.0, 0.125, 0.25]).reshape(3, 1, 1),
+            f"{wrist}.std": mx.array([0.25, 0.25, 0.25]),
+            f"{top}.mean": mx.ones((3,)),
+            f"{top}.std": mx.ones((3,)),
+            f"{state_key}.mean": mx.ones((5,)),
+            f"{state_key}.std": mx.full((5,), 0.25),
+            "action.mean": mx.full((4,), 3.0),
+            "action.std": mx.full((4,), 2.0),
+        },
+    )
+    (source / "policy_preprocessor.json").write_text(json.dumps({"steps": [pre]}))
+    post = [{"registry_name": "device_processor", "config": {"device": "cpu"}}]
+    if output_scaling:
+        post.insert(
+            0,
+            {
+                "registry_name": "unnormalizer_processor",
+                "state_file": "outputs.safetensors",
+                "config": {
+                    "norm_map": {"ACTION": "MIN_MAX", "STATE": "IDENTITY"},
+                    "eps": 0.5,
+                },
+            },
+        )
+        mx.save_safetensors(
+            str(source / "outputs.safetensors"),
+            {
+                "action.min": mx.full((4,), 2.0),
+                "action.max": mx.full((4,), 2.0),
+                f"{state_key}.mean": mx.full((5,), -42.0),
+            },
+        )
+    (source / "policy_postprocessor.json").write_text(json.dumps({"steps": post}))
+    output = tmp_path / "converted"
+    convert(str(source), output)
+    model, processor = load(str(output))
+    assert model.config.image_features == [top, wrist, empty]
+    frame = np.full((32, 64, 3), 0.5, np.float32)
+    images, masks = processor.prepare_images({wrist: frame, top: frame})
+    assert [m.tolist() for m in masks] == [[True], [True], [False]]
+    np.testing.assert_array_equal(np.asarray(images[0])[0, -1, 0], [0, 0, 0])
+    np.testing.assert_array_equal(np.asarray(images[1])[0, -1, 0], [1, 0.5, 0])
+    assert mx.all(images[1][:, 0] == -1).item()  # padding added after normalization
+    assert mx.all(images[2] == -1).item()
+    subset, _ = processor.prepare_images({wrist: frame})
+    np.testing.assert_array_equal(subset[0], images[1])
+    ordered, _ = processor.prepare_images([frame, frame])
+    np.testing.assert_array_equal(ordered[1], images[1])
+    with pytest.raises(ValueError, match="expects 3"):
+        processor.prepare_images([frame] * 4)
+    with pytest.raises(ValueError, match="Unknown.*camera"):
+        processor.prepare_images({"unconfigured": frame})
+    np.testing.assert_array_equal(
+        np.asarray(processor.normalize_state([2] * 5))[0, :5], [2] * 5
+    )
+    np.testing.assert_array_equal(
+        processor.unnormalize_actions(np.ones((1, 32))),
+        np.full((1, 4), 2.5 if output_scaling else 1.0),
+    )

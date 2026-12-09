@@ -8,7 +8,6 @@ dataset normalization statistics and the backbone's tokenizer files.
 import argparse
 import json
 import logging
-import re
 import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -41,74 +40,91 @@ STAT_NAMES = {
     "QUANTILES": ("q01", "q99"),
     "QUANTILE10": ("q10", "q90"),
 }
-# Stats kept inside model.safetensors by LeRobot releases before the
-# processor pipelines (``normalize_inputs.buffer_observation_state.mean``).
-_LEGACY_STATS = re.compile(
-    r"^(?:normalize_inputs|normalize_targets|unnormalize_outputs)\.buffer_(.+)\.(\w+)$"
-)
+# Older checkpoints keep normalizer modules in the policy state dict. Some
+# contain separate buffers for several robots, with no default embodiment.
+_LEGACY_MODULES = ("normalize_inputs.", "normalize_targets.", "unnormalize_outputs.")
 
 
-def _feature_types(policy_config: dict) -> dict:
-    features = {
-        **policy_config.get("input_features", {}),
-        **policy_config.get("output_features", {}),
-    }
-    return {key: feature["type"] for key, feature in features.items()}
+def _read_normalization(
+    source: Path, policy_config: dict, weights: dict, *, inputs: bool
+) -> dict:
+    """Read the transform applied to observations or returned actions."""
+    if inputs:
+        pipeline, step_name, module = (
+            "policy_preprocessor",
+            "normalizer_processor",
+            "normalize_inputs",
+        )
+        features = {
+            k: v
+            for k, v in policy_config["input_features"].items()
+            if k == "observation.state" or v["type"] == "VISUAL"
+        }
+    else:
+        pipeline, step_name, module = (
+            "policy_postprocessor",
+            "unnormalizer_processor",
+            "unnormalize_outputs",
+        )
+        features = {
+            k: v
+            for k, v in policy_config.get("output_features", {}).items()
+            if k == "action"
+        }
 
-
-def _pipeline_stats(source: Path, pipeline: str, step_name: str):
-    """Normalization modes and stats of a LeRobot processor pipeline step."""
     path = source / f"{pipeline}.json"
     if not path.exists():
-        return None
-    for step in json.loads(path.read_text())["steps"]:
-        if step.get("registry_name") != step_name or "state_file" not in step:
-            continue
-        config = step["config"]
-        stats = mx.load(str(source / step["state_file"]))
-        return config.get("norm_map", {}), config.get("eps", 1e-8), stats
-    return None
-
-
-def normalization_from_checkpoint(source: Path, policy_config: dict, weights: dict):
-    """Collect the state and action statistics into ``{key: {mode, stat...}}``."""
-    types = _feature_types(policy_config)
-    norm_map = dict(policy_config.get("normalization_mapping", {}))
-    eps = 1e-8
-    stats = {}
-    for pipeline, step in (
-        ("policy_preprocessor", "normalizer_processor"),
-        ("policy_postprocessor", "unnormalizer_processor"),
-    ):
-        found = _pipeline_stats(source, pipeline, step)
-        if found is not None:
-            norm_map.update(found[0])
-            eps = found[1]
-            stats.update(found[2])
-    if not stats:
-        for name, value in weights.items():
-            match = _LEGACY_STATS.match(name)
-            if match:
-                key = match.group(1).replace("_", ".", 1)
-                stats[f"{key}.{match.group(2)}"] = value
-
-    normalization = {}
-    for key in ("observation.state", "action"):
-        mode = norm_map.get(types.get(key, ""), "IDENTITY")
-        names = [f"{key}.{stat}" for stat in STAT_NAMES[mode]]
-        if not all(name in stats for name in names):
-            # LeRobot passes features without statistics through unchanged.
-            if mode != "IDENTITY":
-                logging.warning("No %s statistics for %s; leaving it as is", mode, key)
-            mode, names = "IDENTITY", []
-        normalization[key] = {
-            "mode": mode,
-            **{
-                name[len(key) + 1 :]: stats[name].astype(mx.float32).tolist()
-                for name in names
-            },
+        modes = policy_config.get(
+            "normalization_mapping", {"STATE": "MEAN_STD", "ACTION": "MEAN_STD"}
+        )
+        return _feature_transforms(features, modes, weights, 1e-8, legacy_module=module)
+    steps = json.loads(path.read_text())["steps"]
+    step = next((s for s in steps if s.get("registry_name") == step_name), None)
+    if step is None or "state_file" not in step:
+        return {}
+    config = step["config"]
+    modes = config.get("norm_map", {})
+    eps = config.get("eps", 1e-8)
+    stats = mx.load(str(source / step["state_file"]))
+    if inputs:
+        selected = config.get("normalize_observation_keys")
+        features = {
+            k: v
+            for k, v in config.get("features", features).items()
+            if k in features and (selected is None or k in selected)
         }
-    return normalization, eps
+
+    return _feature_transforms(features, modes, stats, eps)
+
+
+def _feature_transforms(features, modes, stats, eps, legacy_module=None):
+    """Serialize per-feature statistics in the processor's channel-last layout."""
+    prefixes = {name.rsplit(".", 1)[0] for name in stats}
+    result = {}
+    for key, feature in features.items():
+        kind = feature["type"]
+        mode = modes.get(kind, "IDENTITY")
+        if mode == "IDENTITY":
+            continue
+        prefix = (
+            f"{legacy_module}.buffer_{key.replace('.', '_')}" if legacy_module else key
+        )
+        if prefix not in prefixes:
+            logging.warning("No %s statistics for %s; leaving it as is", mode, key)
+            continue
+        entry = {"mode": mode, "eps": eps}
+        if legacy_module:
+            entry["legacy"] = True
+        for stat in STAT_NAMES[mode]:
+            name = f"{prefix}.{stat}"
+            if name not in stats:
+                raise ValueError(f"Missing {name} for {mode} normalization")
+            value = stats[name].astype(mx.float32)
+            if kind == "VISUAL" and value.ndim == 3:
+                value = value.transpose(1, 2, 0)  # LeRobot CHW to MLX HWC
+            entry[stat] = value.tolist()
+        result[key] = entry
+    return result
 
 
 def convert(hf_path: str, output: str | Path, revision: str | None = None) -> None:
@@ -121,9 +137,16 @@ def convert(hf_path: str, output: str | Path, revision: str | None = None) -> No
     policy_config = json.loads((source / "config.json").read_text())
     if policy_config.get("type") != "smolvla":
         raise ValueError(f"{hf_path} is not a SmolVLA checkpoint")
+    backbone_id = policy_config.get("vlm_model_name", ModelConfig.vlm_model_name)
+    backbone_revision = None
+    if (
+        "@" in backbone_id
+        and not Path(backbone_id).is_absolute()
+        and not Path(backbone_id).exists()
+    ):
+        backbone_id, backbone_revision = backbone_id.split("@", 1)
     backbone = get_model_path(
-        policy_config.get("vlm_model_name", ModelConfig.vlm_model_name),
-        allow_patterns=TOKENIZER_FILES,
+        backbone_id, revision=backbone_revision, allow_patterns=TOKENIZER_FILES
     )
     vlm_config = json.loads((backbone / "config.json").read_text())
 
@@ -131,8 +154,19 @@ def convert(hf_path: str, output: str | Path, revision: str | None = None) -> No
 
     tokenizer = AutoTokenizer.from_pretrained(backbone)
     weights = mx.load(str(source / "model.safetensors"))
-    normalization, eps = normalization_from_checkpoint(source, policy_config, weights)
-    types = _feature_types(policy_config)
+    normalization = _read_normalization(source, policy_config, weights, inputs=True)
+    normalization.update(
+        _read_normalization(source, policy_config, weights, inputs=False)
+    )
+    image_features = [
+        key
+        for key, feature in policy_config["input_features"].items()
+        if feature["type"] == "VISUAL"
+    ]
+    for i in range(policy_config.get("empty_cameras", 0)):
+        slot = f"observation.images.empty_camera_{i}"
+        if slot not in image_features:
+            image_features.append(slot)
     outputs = policy_config.get("output_features", {})
     config = {
         **{
@@ -144,21 +178,25 @@ def convert(hf_path: str, output: str | Path, revision: str | None = None) -> No
         "text_config": vlm_config["text_config"],
         "vision_config": vlm_config["vision_config"],
         "scale_factor": vlm_config.get("scale_factor", 4),
-        "image_features": [key for key, kind in types.items() if kind == "VISUAL"],
+        "image_features": image_features,
         "state_dim": policy_config["input_features"]["observation.state"]["shape"][0],
         "action_dim": outputs["action"]["shape"][0] if "action" in outputs else None,
         "normalization": normalization,
-        "normalization_eps": eps,
         "fake_image_token_id": tokenizer.convert_tokens_to_ids(
             "<fake_token_around_image>"
         ),
         "global_image_token_id": tokenizer.convert_tokens_to_ids("<global-img>"),
     }
     config = {key: value for key, value in config.items() if value is not None}
+    config["resize_imgs_with_padding"] = policy_config.get(
+        "resize_imgs_with_padding", ModelConfig.resize_imgs_with_padding
+    )
 
     model = Model(ModelConfig.from_dict(config))
     weights = {
-        name: value for name, value in weights.items() if not _LEGACY_STATS.match(name)
+        name: value
+        for name, value in weights.items()
+        if not name.startswith(_LEGACY_MODULES)
     }
     model.load_weights(list(model.sanitize(weights).items()))
     del weights

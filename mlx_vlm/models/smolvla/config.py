@@ -14,7 +14,7 @@ class ModelConfig(BaseModelConfig):
     ``text_config`` and ``vision_config`` describe the SmolVLM2 backbone.
     ``image_features`` lists the camera names in the order the policy was
     trained with, and ``normalization`` holds the dataset statistics LeRobot
-    stores next to the checkpoint (``observation.state`` and ``action``).
+    stores for the cameras, robot state and actions.
     """
 
     text_config: TextConfig = field(default_factory=TextConfig)
@@ -28,6 +28,7 @@ class ModelConfig(BaseModelConfig):
     max_action_dim: int = 32
     resize_imgs_with_padding: Optional[tuple[int, int]] = (512, 512)
     empty_cameras: int = 0
+    adapt_to_pi_aloha: bool = False
     tokenizer_max_length: int = 48
     pad_language_to: str = "longest"
     num_steps: int = 10
