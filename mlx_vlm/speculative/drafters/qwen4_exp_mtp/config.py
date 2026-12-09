@@ -3,13 +3,24 @@ from dataclasses import dataclass
 from typing import Optional
 
 from ....models.base import BaseModelConfig
-from ....models.qwen4_exp.config import TextConfig
+from ....models.qwen4_exp.config import TextConfig as Qwen4ExpTextConfig
+from ....models.qwen4_moe.config import TextConfig as Qwen4MoeTextConfig
+
+QWEN4_MOE_MODEL_TYPES = ("qwen4_moe", "qwen4_moe_text")
+
+
+class TextConfig(Qwen4ExpTextConfig):
+    @classmethod
+    def from_dict(cls, params):
+        if params.get("model_type") in QWEN4_MOE_MODEL_TYPES:
+            return Qwen4MoeTextConfig.from_dict(params)
+        return Qwen4ExpTextConfig.from_dict(params)
 
 
 @dataclass
 class Qwen4ExpMTPConfig(BaseModelConfig):
     model_type: str = "qwen4_exp_mtp"
-    text_config: Optional[TextConfig] = None
+    text_config: Optional[Qwen4ExpTextConfig] = None
     block_size: int = 2
     tie_word_embeddings: bool = False
 
