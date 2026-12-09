@@ -80,7 +80,9 @@ class Model(nn.Module):
         self.config = config
 
         self.vision_tower = VisionModel(config.vision_config)
-        self.language_model = LanguageModel(config.text_config)
+        self.language_model = LanguageModel(
+            config.text_config, image_token_index=config.image_token_index
+        )
         self.multi_modal_projector = Gemma3MultiModalProjector(config)
 
     def get_input_embeddings(
@@ -108,20 +110,16 @@ class Model(nn.Module):
 
             image_features = self.multi_modal_projector(hidden_state)
 
-        final_inputs_embeds, final_attention_mask_4d = (
-            self.prepare_inputs_for_multimodal(
-                self.config.text_config.hidden_size,
-                self.config.pad_token_id,
-                self.config.image_token_index,
-                image_features,
-                inputs_embeds,
-                input_ids,
-                mask,
-            )
+        final_inputs_embeds, _ = self.prepare_inputs_for_multimodal(
+            self.config.text_config.hidden_size,
+            self.config.pad_token_id,
+            self.config.image_token_index,
+            image_features,
+            inputs_embeds,
+            input_ids,
+            None,
         )
-        return InputEmbeddingsFeatures(
-            inputs_embeds=final_inputs_embeds, attention_mask_4d=final_attention_mask_4d
-        )
+        return InputEmbeddingsFeatures(inputs_embeds=final_inputs_embeds)
 
     @staticmethod
     def prepare_inputs_for_multimodal(
@@ -164,13 +162,12 @@ class Model(nn.Module):
             final_embedding, image_mask_expanded, scaled_image_features
         )
 
-        attention_mask_expanded_1 = mx.expand_dims(attention_mask, 1)
-        attention_mask_expanded_2 = mx.expand_dims(attention_mask, 2)
-        final_attention_mask_4d = attention_mask_expanded_1 * attention_mask_expanded_2
-        final_attention_mask_4d = final_attention_mask_4d
-        final_attention_mask_4d = mx.expand_dims(final_attention_mask_4d, 1)
-        final_embedding = mx.array(final_embedding)
-        return final_embedding.astype(inputs_embeds.dtype), final_attention_mask_4d
+        padding = None
+        if attention_mask is not None:
+            padding = (
+                attention_mask[:, None, :, None] * attention_mask[:, None, None, :]
+            )
+        return final_embedding.astype(inputs_embeds.dtype), padding
 
     @property
     def layers(self):
@@ -184,16 +181,12 @@ class Model(nn.Module):
         cache: Optional[mx.array] = None,
         **kwargs,
     ):
-        input_embeddings_features = self.get_input_embeddings(
-            input_ids, pixel_values, mask
-        )
-        inputs_embeds = input_embeddings_features.inputs_embeds
-        attention_mask = input_embeddings_features.attention_mask_4d
-
-        logits = self.language_model(
+        features = self.get_input_embeddings(input_ids, pixel_values, mask, **kwargs)
+        return self.language_model(
             inputs=input_ids,
             cache=cache,
-            inputs_embeds=inputs_embeds,
-            mask=attention_mask,
+            inputs_embeds=features.inputs_embeds,
+            padding_mask=mask,
+            has_image_tokens=pixel_values is not None,
+            logits_to_keep=kwargs.get("logits_to_keep"),
         )
-        return logits

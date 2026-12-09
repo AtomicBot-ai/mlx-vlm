@@ -1481,6 +1481,32 @@ def test_finalize_noop_without_prepare():
     assert cache.left_padding.tolist() == before
 
 
+@pytest.mark.parametrize("container", [list, tuple])
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+def test_uniform_kv_memory_profile_accepts_packed_sequences(container, bits):
+    cache = C.QuantizedKVCache(group_size=64, bits=bits)
+    keys = mx.ones((1, 2, 17, 256), dtype=mx.float16)
+    values = mx.ones((1, 2, 17, 128), dtype=mx.float16)
+    cache.update_and_fetch(keys, values)
+    cache.keys = container(cache.keys)
+    cache.values = container(cache.values)
+    mx.eval(cache.keys, cache.values)
+
+    capacity = cache.keys[0].shape[2]
+    allocated = sum(part.nbytes for part in (*cache.keys, *cache.values))
+    assert cache.offset == 17 < capacity
+    profile = cache.memory_profile(cache.offset)
+    assert profile.source_bytes == allocated
+    assert profile.bytes_per_token == allocated / capacity
+    assert profile.step == cache.step
+    assert profile.footprint(cache.offset) == allocated
+    assert profile.footprint(capacity + 1) == 2 * allocated
+
+    profiles = cache_memory_components([cache], cache.offset)
+    assert profiles == [profile]
+    assert not profiles[0].fallback
+
+
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])

@@ -134,7 +134,7 @@ def cache_nbytes(value: Any, seen: Optional[set[int]] = None) -> int:
 def _kv_memory_profile(c, token_count):
     if c.keys is None:
         return CacheMemory()
-    keys = c.keys[0] if isinstance(c.keys, tuple) else c.keys
+    keys = c.keys[0] if isinstance(c.keys, (list, tuple)) else c.keys
     capacity = keys.shape[2]
     size = cache_nbytes(c.keys) + cache_nbytes(c.values)
     return CacheMemory(

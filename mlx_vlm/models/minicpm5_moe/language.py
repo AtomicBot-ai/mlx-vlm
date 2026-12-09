@@ -236,6 +236,15 @@ class LanguageModel(nn.Module):
         return rollback_speculative_cache(caches, state, accepted, block_size)
 
     @property
+    def cast_predicate(self):
+        # The router's correction biases are float32 in the checkpoint and sit
+        # near 200, where bfloat16 cannot separate them.
+        def predicate(k):
+            return "e_score_correction_bias" not in k
+
+        return predicate
+
+    @property
     def layers(self):
         return self.model.layers
 

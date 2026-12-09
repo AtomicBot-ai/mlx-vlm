@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -22,7 +23,7 @@ from functools import partial
 from itertools import count
 from pathlib import Path
 from queue import Queue
-from threading import Event, Lock, Thread, Timer
+from threading import Event, Lock, Thread, Timer, get_ident
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from urllib.request import Request, urlopen
@@ -62,6 +63,7 @@ from mlx_vlm.prompt_utils import apply_chat_template
 from mlx_vlm.server import GenerationArguments as Args
 from mlx_vlm.server import ResponseGenerator as Generator
 from mlx_vlm.server import compaction, continuation, realtime
+from mlx_vlm.server.audio_speaker_sessions import LiveDiarization, LiveOptions
 from mlx_vlm.server.model_discovery import (
     discover_models,
     is_model_directory,
@@ -73,9 +75,69 @@ from mlx_vlm.server.responses_state import (
     strip_protocol_markers,
 )
 from mlx_vlm.server.runtime_config import RuntimeConfig
-from mlx_vlm.tests.test_processors import MINICPM_MULTICALL, fast_tokenizer
+from mlx_vlm.tests.test_processors import (
+    MINICPM_MULTICALL,
+    _make_processor,
+    fast_tokenizer,
+)
 from mlx_vlm.tokenizer_utils import SPMStreamingDetokenizer, _ServerTokenStreamer
 from mlx_vlm.tools import load_tool_module, process_tool_calls
+
+
+@pytest.mark.parametrize("model_type", ["gemma3", "gemma3n"])
+@pytest.mark.parametrize("with_image", [False, True], ids=["text", "image"])
+@pytest.mark.parametrize("template_owner", ["tokenizer", "processor", None])
+def test_gemma_preprocessing_adds_bos_once(model_type, with_image, template_owner):
+    from tokenizers.processors import TemplateProcessing
+
+    processor = _make_processor(model_type)
+    tokenizer = fast_tokenizer(
+        ("[UNK]", "[PAD]", "<bos>", "hello", "<boi>", "<image>", "<eoi>"),
+        bos_token="<bos>",
+        additional_special_tokens=["<boi>", "<image>", "<eoi>"],
+    )
+    tokenizer.backend_tokenizer.post_processor = TemplateProcessing(
+        single="<bos> $A", special_tokens=[("<bos>", tokenizer.bos_token_id)]
+    )
+    processor.tokenizer = tokenizer
+    processor.image_token_id = tokenizer.convert_tokens_to_ids(processor.image_token)
+    processor.chat_template = None
+    prompt = "hello"
+    images = None
+    if with_image:
+        marker = (
+            processor.boi_token if model_type == "gemma3" else processor.image_token
+        )
+        prompt = f"{marker} {prompt}"
+        images = [Image.new("RGB", (16, 16))]
+    if template_owner is not None:
+        template = "{{ bos_token }}{{ messages[0]['content'] }}"
+        owner = tokenizer if template_owner == "tokenizer" else processor
+        owner.chat_template = template
+        prompt = tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            chat_template=template,
+            tokenize=False,
+        )
+
+    generator = Generator.__new__(Generator)
+    generator.model = NS(config=NS(model_type=model_type))
+    generator.processor = processor
+    inputs = generator._cpu_preprocess(prompt, images=images)
+
+    ids = inputs["input_ids"][0].tolist()
+    assert ids[0] == tokenizer.bos_token_id
+    assert ids.count(tokenizer.bos_token_id) == 1
+    if with_image:
+        assert ids.count(processor.image_token_id) == processor.image_seq_length
+    expected = processor(
+        text=prompt,
+        images=images,
+        padding=True,
+        add_special_tokens=template_owner is None,
+    )
+    for key in ("input_ids", "attention_mask"):
+        np.testing.assert_array_equal(inputs[key], expected[key])
 
 
 @pytest.mark.parametrize("interval", ["0", "0.001"])
@@ -10030,6 +10092,323 @@ def _speaker_upload(client, kind, samples=None, **fields):
         files={"file": ("audio.f32", samples.tobytes(), "application/octet-stream")},
         data={"input_format": "pcm_f32le", **fields},
     )
+
+
+@dataclass
+class _LiveSpeakerState:
+    samples_received: int = 0
+    finished: bool = False
+
+
+class _LiveSpeakerModel:
+    def __init__(self):
+        self.config, self.fail, self.threads = "saved-recording", False, []
+
+    def init_streaming_state(self):
+        return _LiveSpeakerState()
+
+    def set_streaming_config(self, value):
+        self.config = value
+
+    def feed(self, pcm, state, sample_rate=16000, final=False):
+        if self.fail:
+            raise RuntimeError("cancelled")
+        assert not state.finished
+        self.threads.append(get_ident())
+        start = state.samples_received / 16000
+        state.samples_received += len(pcm)
+        state.finished = final
+        segment = NS(
+            start=start, end=start + (len(pcm) / 16000 if len(pcm) else 0.01), speaker=1
+        )
+        return NS(segments=[segment]), state
+
+
+@pytest.fixture
+def live_speakers(monkeypatch):
+    case = NS(model=_LiveSpeakerModel(), sessions=LiveDiarization())
+    case.load = Mock(side_effect=lambda *a, **k: (case.model, None, None))
+    monkeypatch.setattr(server, "get_cached_model", case.load)
+
+    def feed(key="a", offset=0, count=16000, cancel=False):
+        request = NS(
+            payload=NS(chunks=lambda check: iter([np.zeros(count)])),
+            check_cancelled=lambda: None,
+        )
+        return case.sessions.run(
+            request, None if cancel else case.model, LiveOptions(key, offset, cancel)
+        )
+
+    case.feed = feed
+    return case
+
+
+def _live_speaker_upload(
+    client, key=None, offset=0, count=16000, endpoint="diarizations", **fields
+):
+    return _speaker_upload(
+        client,
+        endpoint,
+        np.zeros(count, dtype="<f4"),
+        **{
+            "stream_id": key or str(uuid.uuid4()),
+            "sample_offset": str(offset),
+            **fields,
+        },
+    )
+
+
+def test_live_speaker_preview_preserves_pending_state(live_speakers):
+    case = live_speakers
+    case.feed()
+    state = case.sessions.streams["a"].state
+    assert not state.finished and state.samples_received == 16000
+    case.feed(offset=16000)
+    assert state.samples_received == 32000 and not state.finished
+    assert case.model.config == "saved-recording"
+
+
+def test_live_speaker_sources_have_independent_state_and_clocks(live_speakers):
+    case = live_speakers
+    case.feed("a")
+    case.feed("b", count=32000)
+    case.feed("a", offset=16000)
+    streams = case.sessions.streams
+    assert streams["a"].state is not streams["b"].state
+    assert streams["b"].state.samples_received == 32000
+
+
+@pytest.mark.parametrize("offset", [0, 32000], ids=["duplicate", "gap"])
+def test_live_speaker_rejected_offset_does_not_advance(live_speakers, offset):
+    case = live_speakers
+    case.feed()
+    with pytest.raises(HTTPException) as error:
+        case.feed(offset=offset)
+    assert error.value.status_code == 409
+    assert case.sessions.streams["a"].state.samples_received == 16000
+    case.feed(offset=16000)
+
+
+def test_live_speaker_failure_discards_state_and_restores_config(live_speakers):
+    case = live_speakers
+    case.feed()
+    case.model.fail = True
+    with pytest.raises(RuntimeError, match="cancelled"):
+        case.feed(offset=16000)
+    assert not case.sessions.streams
+    assert case.model.config == "saved-recording"
+
+
+def test_live_speaker_close_releases_only_requested_session(live_speakers):
+    case = live_speakers
+    case.feed("a")
+    case.feed("b")
+    case.feed("a", cancel=True)
+    assert list(case.sessions.streams) == ["b"]
+    case.feed("a", cancel=True)
+
+
+@pytest.mark.parametrize("reason", ["unloaded", "expired"])
+def test_live_speaker_lost_session_never_restarts_mid_recording(live_speakers, reason):
+    case = live_speakers
+    case.feed()
+    stream = case.sessions.streams["a"]
+    if reason == "unloaded":
+        case.model = _LiveSpeakerModel()
+        gc.collect()
+        assert stream.model() is None
+    else:
+        stream.touched -= 1801
+    with pytest.raises(HTTPException):
+        case.feed(offset=16000)
+    assert not case.sessions.streams
+
+
+def test_live_speaker_history_is_bounded_and_isolated_from_preview(live_speakers):
+    case = live_speakers
+    for offset in range(0, 90 * 16000, 16000):
+        result = case.feed(offset=offset)
+    assert all(s["start"] >= 30 for s in result["segments"])
+    assert case.sessions.streams["a"].segments[-1]["end"] == 90
+    assert result["segments"][-1]["end"] > 90
+
+
+def test_live_speaker_capacity_is_released_on_close(live_speakers):
+    case = live_speakers
+    for i in range(16):
+        case.feed(str(i))
+    with pytest.raises(HTTPException) as error:
+        case.feed("new")
+    assert error.value.status_code == 429
+    case.feed("0", cancel=True)
+    case.feed("new")
+
+
+def test_live_speaker_endpoint_owns_state_on_shared_worker(audio_client, live_speakers):
+    model = live_speakers.model
+    key, second = str(uuid.uuid4()), str(uuid.uuid4())
+    for session, offset in ((key, 0), (second, 0), (key, 16000)):
+        response = _live_speaker_upload(
+            audio_client, session, offset, model="compatible-model", revision="test"
+        )
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["stream_id"] == session
+        assert result["processed_until"] == (offset + 16000) / 16000
+        assert result["model"] == "compatible-model" and result["revision"] == "test"
+        assert model.config == "saved-recording"
+    assert len(set(model.threads)) == 1 and model.threads[0] != get_ident()
+    assert _live_speaker_upload(audio_client, key, 0).status_code == 409
+    assert _live_speaker_upload(audio_client, key, 48000).status_code == 409
+    assert _live_speaker_upload(audio_client, key, 32000).status_code == 200
+    worker = server.runtime.audio_queue
+    worker.stop_and_join()
+    assert not worker.speaker_sessions.streams
+
+
+def test_live_speaker_cancel_is_idempotent_without_loading(audio_client, live_speakers):
+    key, other = str(uuid.uuid4()), str(uuid.uuid4())
+    assert _live_speaker_upload(audio_client, key).status_code == 200
+    assert _live_speaker_upload(audio_client, other).status_code == 200
+    live_speakers.load.reset_mock()
+    for _ in range(2):
+        response = _live_speaker_upload(
+            audio_client, key, count=512, stream_cancel="true"
+        )
+        assert response.status_code == 200 and response.json()["segments"] == []
+    live_speakers.load.assert_not_called()
+    assert list(server.runtime.audio_queue.speaker_sessions.streams) == [other]
+
+
+@pytest.mark.parametrize(
+    "fields,count,endpoint",
+    [
+        ({"stream_id": "invalid"}, 512, "diarizations"),
+        ({"sample_offset": "-1"}, 512, "diarizations"),
+        ({"sample_offset": "0.5"}, 512, "diarizations"),
+        ({"sample_offset": str(8 * 3600 * 16000)}, 512, "diarizations"),
+        ({"stream_cancel": "yes"}, 512, "diarizations"),
+        ({}, 60 * 16000 + 1, "diarizations"),
+        ({}, 512, "speaker_embeddings"),
+    ],
+    ids=[
+        "invalid-id",
+        "negative-offset",
+        "fractional-offset",
+        "duration-limit",
+        "invalid-cancel",
+        "oversized-chunk",
+        "embedding-endpoint",
+    ],
+)
+def test_live_speaker_invalid_fields_do_not_load_model(
+    audio_client, live_speakers, fields, count, endpoint
+):
+    response = _live_speaker_upload(
+        audio_client, count=count, endpoint=endpoint, **fields
+    )
+    assert response.status_code == 400, response.text
+    live_speakers.load.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "endpoint,fields",
+    [
+        ("diarizations", {"sample_offset": "1"}),
+        (
+            "transcriptions",
+            {
+                "model": "asr",
+                "response_format": "diarized_json",
+                "stream_id": str(uuid.UUID(int=1)),
+            },
+        ),
+    ],
+    ids=["missing-id", "combined-transcription"],
+)
+def test_live_speaker_options_require_standalone_session(
+    audio_client, endpoint, fields
+):
+    response = _speaker_upload(
+        audio_client, endpoint, np.zeros(512, dtype="<f4"), **fields
+    )
+    assert response.status_code == 400, response.text
+
+
+def test_live_speaker_endpoint_rejects_unsupported_and_replaced_models(
+    audio_client, live_speakers
+):
+    case = live_speakers
+    case.model = object()
+    assert _live_speaker_upload(audio_client).status_code == 400
+    case.model = _LiveSpeakerModel()
+    key = str(uuid.uuid4())
+    assert _live_speaker_upload(audio_client, key).status_code == 200
+    case.model = _LiveSpeakerModel()
+    assert _live_speaker_upload(audio_client, key, 16000).status_code == 409
+    assert not server.runtime.audio_queue.speaker_sessions.streams
+
+
+@pytest.mark.parametrize("queued", [False, True], ids=["active", "queued"])
+@pytest.mark.usefixtures("reset_audio_runtime")
+def test_live_speaker_cancelled_job_releases_state_and_upload(
+    monkeypatch, live_speakers, queued
+):
+    from tempfile import TemporaryFile
+
+    from mlx_vlm.server import audio_speakers
+
+    entered, release = Event(), Event()
+    case = live_speakers
+    worker = server_audio._get_audio_queue()
+    case.sessions = worker.speaker_sessions
+    key = str(uuid.uuid4())
+    case.feed(key)
+    original_feed = case.model.feed
+
+    def block(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        if not queued:
+            return original_feed(*args, **kwargs)
+
+    monkeypatch.setattr(server_audio, "_run_tts_request", block)
+    if not queued:
+        monkeypatch.setattr(case.model, "feed", block)
+    with TemporaryFile() as pcm:
+        pcm.write(np.zeros(16000, dtype="<f4").tobytes())
+        try:
+            if queued:
+                worker.submit(kind="tts", model_name="test", payload=None)
+                assert entered.wait(5)
+            handle = worker.submit(
+                kind="diarization",
+                model_name="test",
+                payload=audio_speakers.SpeakerTaskPayload(
+                    pcm, 16000, None, live_options=LiveOptions(key, 16000)
+                ),
+            )
+            assert entered.wait(5)
+            handle.cancel()
+        finally:
+            release.set()
+            # Check cleanup before worker shutdown clears all state.
+            with TemporaryFile() as barrier:
+                barrier.write(b"\0" * 2048)
+                following = worker.submit(
+                    kind="diarization",
+                    model_name="test",
+                    payload=audio_speakers.SpeakerTaskPayload(
+                        barrier,
+                        512,
+                        None,
+                        live_options=LiveOptions(str(uuid.uuid4()), cancel=True),
+                    ),
+                )
+                assert following.ready_event.wait(5)
+                assert not worker.speaker_sessions.streams
+                worker.stop_and_join()
+        assert pcm.closed
 
 
 @pytest.mark.parametrize("endpoint", ["diarizations", "speaker_embeddings"])

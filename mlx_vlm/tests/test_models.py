@@ -83,6 +83,26 @@ def test_minicpm5_moe_draft_verification_and_rollback():
     assert mx.allclose(actual, expected[:, -1:], atol=1e-5)
 
 
+def test_minicpm5_moe_keeps_router_bias_float32_on_cast():
+    from mlx.utils import tree_flatten, tree_map_with_path
+
+    module, config = regression_config(model_case("minicpm5_moe"))
+    model = module.Model(config)
+    router = model.layers[1].mlp.gate
+    router.e_score_correction_bias = mx.full((config.n_routed_experts,), 200.25)
+    cast = getattr(model, "cast_predicate", lambda _: True)  # as convert reads it
+    model.update(
+        tree_map_with_path(
+            lambda k, v: v.astype(mx.bfloat16) if cast(k) else v, model.parameters()
+        )
+    )
+    dtypes = {k: v.dtype for k, v in tree_flatten(model.parameters())}
+    biases = {k for k in dtypes if k.endswith("e_score_correction_bias")}
+    assert biases and {dtypes[k] for k in biases} == {mx.float32}
+    assert {v for k, v in dtypes.items() if k not in biases} == {mx.bfloat16}
+    assert router.e_score_correction_bias[0].item() == 200.25
+
+
 def test_minicpm5_moe_group_routing_and_expert_weights():
     module, config = regression_config(
         model_case("minicpm5_moe"), {"n_group": 2, "topk_group": 1}
@@ -4969,6 +4989,303 @@ def test_gemma3_can_preserve_caller_supplied_embedding_scale():
 
     assert mx.array_equal(capture.call_args.args[0], expected)
     assert mx.array_equal(output, expected)
+
+
+IMAGE_TOKEN = 30
+PROMPT_WITH_TWO_IMAGES = [1, 5, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, 6]
+PROMPT_WITH_TWO_IMAGES += [7, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, 8, 9]
+FIRST_IMAGE_POSITION = 2
+
+
+def gemma3_tiny_model(sliding_window=2):
+    module = importlib.import_module("mlx_vlm.models.gemma3")
+    text = TINY_DEFAULTS | dict(
+        model_type="gemma3",
+        num_hidden_layers=2,
+        intermediate_size=32,
+        head_dim=8,
+        sliding_window_pattern=2,
+        sliding_window=sliding_window,
+        mm_tokens_per_image=4,
+    )
+    vision = dict(
+        model_type="siglip_vision_model",
+        num_hidden_layers=1,
+        hidden_size=16,
+        intermediate_size=32,
+        num_attention_heads=2,
+        patch_size=2,
+        image_size=4,
+    )
+    config = build_config(
+        module,
+        dict(
+            model_type="gemma3",
+            hidden_size=16,
+            image_token_index=IMAGE_TOKEN,
+            text_config=text,
+            vision_config=vision,
+        ),
+    )
+    mx.random.seed(3)
+    model = module.Model(config)
+    mx.eval(model.parameters())
+    return model
+
+
+def gemma3_reference_masks(token_types, sliding_window):
+    """The reference's prompt-pass rule, from the processor's token types."""
+    types = np.array(token_types)
+    starts = (types == 1) & ~np.concatenate([[False], types[:-1] == 1])
+    blocks = np.where(types == 1, np.cumsum(starts) - 1, -1)
+    q, k = np.indices((len(types), len(types)))
+    causal = k <= q
+    same_block = (blocks[q] == blocks[k]) & (blocks[q] >= 0)
+    window = k > q - sliding_window
+    return causal | same_block, window & (causal | same_block)
+
+
+def gemma3_layer_masks(model, ids, cache=None):
+    seen = []
+
+    def capture(h, mask, cache):
+        seen.append(mask)
+        return h
+
+    language_model = getattr(model, "language_model", model)
+    layers = language_model.model.layers
+    language_model.model.layers = [capture, capture]
+    try:
+        model(mx.array([ids]), pixel_values=None, cache=cache)
+    finally:
+        language_model.model.layers = layers
+    return seen
+
+
+def test_gemma3_image_tokens_attend_to_their_whole_block_in_the_prompt_pass():
+    language_model = gemma3_tiny_model(sliding_window=2).language_model
+    sliding, full = gemma3_layer_masks(language_model, PROMPT_WITH_TWO_IMAGES)
+    token_types = [int(t == IMAGE_TOKEN) for t in PROMPT_WITH_TWO_IMAGES]
+    expected_full, expected_sliding = gemma3_reference_masks(token_types, 2)
+
+    assert (expected_sliding != expected_full).any()
+    np.testing.assert_array_equal(
+        np.array(full).reshape(expected_full.shape), expected_full
+    )
+    np.testing.assert_array_equal(
+        np.array(sliding).reshape(expected_sliding.shape), expected_sliding
+    )
+
+
+def test_gemma3_text_only_prompt_keeps_the_causal_masks():
+    model = gemma3_tiny_model(sliding_window=2)
+    language_model = model.language_model
+    ids = [1, 5, 6, 7, 8, 9]
+    sliding, full = gemma3_layer_masks(model, ids)
+    assert full == "causal"
+    np.testing.assert_array_equal(
+        np.array(sliding),
+        np.array(create_attention_mask(mx.zeros((1, 6, 1)), None, window_size=2)),
+    )
+
+    logits = language_model(mx.array([ids])).logits
+    language_model.model.image_token_index = None
+    np.testing.assert_array_equal(
+        np.array(logits), np.array(language_model(mx.array([ids])).logits)
+    )
+
+
+def test_gemma3_image_block_overlay_only_changes_logits_from_the_first_image_block():
+    language_model = gemma3_tiny_model(sliding_window=4).language_model
+    ids = mx.array([PROMPT_WITH_TWO_IMAGES])
+    with_overlay = np.array(language_model(ids).logits)
+    language_model.model.image_token_index = None
+    causal = np.array(language_model(ids).logits)
+
+    np.testing.assert_allclose(
+        with_overlay[:, :FIRST_IMAGE_POSITION],
+        causal[:, :FIRST_IMAGE_POSITION],
+        atol=1e-5,
+    )
+    assert not np.allclose(
+        with_overlay[:, FIRST_IMAGE_POSITION + 4 :],
+        causal[:, FIRST_IMAGE_POSITION + 4 :],
+        atol=1e-5,
+    )
+
+
+def test_gemma3_image_block_overlay_follows_a_prompt_cache_offset():
+    language_model = gemma3_tiny_model(sliding_window=4).language_model
+    ids = mx.array([PROMPT_WITH_TWO_IMAGES])
+    expected = np.array(language_model(ids).logits)
+
+    cache = language_model.make_cache()
+    language_model(ids[:, :2], cache=cache)
+    suffix = np.array(language_model(ids[:, 2:], cache=cache).logits)
+
+    np.testing.assert_allclose(suffix, expected[:, 2:], atol=1e-4, rtol=1e-4)
+    language_model.model.image_token_index = None
+    assert not np.allclose(
+        suffix, np.array(language_model(ids).logits)[:, 2:], atol=1e-4
+    )
+
+
+def test_gemma3_chunked_prefill_is_off_only_for_prompts_with_images():
+    language_model = gemma3_tiny_model().language_model
+    with_images = mx.array([PROMPT_WITH_TWO_IMAGES])
+    text_only = mx.array([[1, 5, 6, 7]])
+
+    assert not language_model.chunked_prefill_policy(input_ids=with_images)
+    assert language_model.chunked_prefill_policy(input_ids=text_only)
+    assert not language_model.chunked_prefill_policy(
+        input_ids=text_only, draft_model=object()
+    )
+
+
+def test_gemma3_compiled_text_prefill():
+    from mlx_vlm.trainer.vlm.cross_entropy.runtime import forward_vlm_logits
+
+    model = gemma3_tiny_model()
+    ids = mx.array([[1, 5, 6, 7]])
+
+    def forward(tokens):
+        return forward_vlm_logits(model, tokens, mx.ones_like(tokens), {})
+
+    np.testing.assert_allclose(mx.compile(forward)(ids), forward(ids), atol=1e-5)
+    # Raw language-model calls may also be traced without any modality hint.
+    compiled = mx.compile(lambda x: model.language_model(x).logits)
+    for tokens in (ids, mx.array([[1, IMAGE_TOKEN, IMAGE_TOKEN, 7]])):
+        np.testing.assert_allclose(
+            compiled(tokens), model.language_model(tokens).logits, atol=1e-5
+        )
+
+
+def test_gemma3_direct_image_prefill_composes_padding_and_limits_projection():
+    model = gemma3_tiny_model(sliding_window=3)
+    model.eval()
+    ids = mx.array([[1, 5, *([IMAGE_TOKEN] * 4), 6, 7]])
+    pixels = mx.random.normal((1, 3, 4, 4))
+    features = model.get_input_embeddings(ids, pixels)
+    expected = model.language_model(ids, inputs_embeds=features.inputs_embeds).logits
+    padded = mx.pad(ids, [(0, 0), (2, 0)])
+    padding = (padded != 0).astype(mx.int32)
+    actual = model(padded, pixels, padding).logits
+    np.testing.assert_allclose(actual[:, 2:], expected, atol=2e-5)
+
+    changed = mx.concatenate([padded[:, :-1], mx.array([[8]])], axis=1)
+    np.testing.assert_allclose(
+        model(changed, pixels, padding).logits[:, 2:-1], actual[:, 2:-1], atol=2e-5
+    )
+
+    projection = MagicMock(wraps=model.language_model.lm_head)
+    model.language_model.lm_head = projection
+    last = model(padded, pixels, padding, logits_to_keep=2).logits
+    assert projection.call_args.args[0].shape[1] == 2
+    np.testing.assert_allclose(last, expected[:, -2:], atol=2e-5)
+
+
+@pytest.mark.parametrize("step_size", [2, None])
+def test_gemma3_single_image_prefill_checkpoints(step_size):
+    from mlx_vlm.apc import snapshot_prompt_cache_row
+    from mlx_vlm.generate.ar import generate_step
+
+    model = gemma3_tiny_model(sliding_window=8)
+    ids = mx.array([[1, 5, *([IMAGE_TOKEN] * 4), 6, 7, 8, 9]])
+    pixels = mx.random.normal((1, 3, 4, 4))
+    mask = mx.ones_like(ids)
+    kwargs = dict(max_tokens=1, prefill_step_size=step_size)
+    _, expected = next(generate_step(ids, model, pixels, mask, **kwargs))
+    checkpoints = {}
+
+    def save(length, cache):
+        assert cache[-1].offset == length
+        checkpoints[length] = snapshot_prompt_cache_row(cache)
+
+    _, actual = next(
+        generate_step(
+            ids,
+            model,
+            pixels,
+            mask,
+            prompt_cache_checkpoint_lengths=[2, 4, 6, 8],
+            prompt_cache_checkpoint=save,
+            **kwargs,
+        )
+    )
+    assert list(checkpoints) == [2, 6, 8]
+    np.testing.assert_allclose(actual, expected, atol=2e-4)
+    _, resumed = next(
+        generate_step(
+            ids[:, 6:], model, None, None, prompt_cache=checkpoints[6], **kwargs
+        )
+    )
+    np.testing.assert_allclose(resumed, expected, atol=2e-4)
+
+
+@pytest.mark.parametrize("right_pad", [False, True])
+def test_gemma3_batched_checkpoints_respect_peer_image_blocks(right_pad):
+    from mlx_vlm.apc import APCManager
+    from mlx_vlm.generate.ar import BatchGenerator, PromptProcessingBatch
+
+    model = gemma3_tiny_model(sliding_window=16)
+    lm = model.language_model
+    cache_manager = APCManager(num_blocks=4, block_size=4)
+    cache_manager.exact_cache_min_tokens = 1
+    generator = BatchGenerator(
+        lm, MagicMock(), apc_manager=cache_manager, manage_wired_limit=False
+    )
+    assert generator._apc_media_token_ids() == {IMAGE_TOKEN}
+    assert not generator._apc_suffix_is_text_only([1, IMAGE_TOKEN, IMAGE_TOKEN, 2], 2)
+
+    rows = [[1, 2, 3, 4, 5, 6, 7, 8], [1, 2, 3, 4, 5, 6, *([IMAGE_TOKEN] * 4), 7, 8, 9]]
+    lengths = [len(row) for row in rows]
+    features = [
+        model.get_input_embeddings(mx.array([row]), pixel_values=pixels).inputs_embeds
+        for row, pixels in zip(rows, [None, mx.random.normal((1, 3, 4, 4))])
+    ]
+    expected = mx.concatenate(
+        [
+            lm(mx.array([row]), inputs_embeds=mx.array(emb)).logits[:, -1]
+            for row, emb in zip(rows, features)
+        ]
+    )
+    expected = expected - mx.logsumexp(expected, axis=-1, keepdims=True)
+    pads = [max(lengths) - length for length in lengths]
+    embeds = mx.concatenate(
+        [
+            mx.pad(emb, [(0, 0), (0, pad) if right_pad else (pad, 0), (0, 0)])
+            for pad, emb in zip(pads, features)
+        ]
+    )
+    # The first row requests a checkpoint at shared column 7, inside
+    # the second row's image [6, 10). With right padding the first row ends at 8.
+    meta = [
+        dict(full_input_ids=row, checkpoint_lengths=checkpoints)
+        for row, checkpoints in zip(rows, [[7 if right_pad else 2], [10, 12]])
+    ]
+    batch = PromptProcessingBatch(
+        lm,
+        [0, 1],
+        rows,
+        [1, 1],
+        embeds,
+        {},
+        prefill_step_size=2,
+        right_pad_per_row=pads if right_pad else None,
+        apc_meta=meta,
+        apc_manager=cache_manager,
+        apc_coordinator=generator.apc,
+    )
+    assert batch.prefill_step_size is None
+    assert batch.prompt_step() == 10
+    assert batch.prompt_step() == 2
+    assert meta[1]["checkpoint_saved"] and meta[1]["checkpoint_stored"] == 12
+    assert not batch.needs_processing()
+    sampler = MagicMock(side_effect=lambda logprobs: mx.argmax(logprobs, axis=-1))
+    sampler.sample_target = None
+    batch.generate(sampler, lambda _: False)
+    np.testing.assert_allclose(sampler.call_args.args[0], expected, atol=2e-4)
+    generator.close()
 
 
 def rotating_language_model(case):

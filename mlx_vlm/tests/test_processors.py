@@ -709,6 +709,28 @@ def test_tokenizer_loader_options(name):
         assert should_add_special_tokens("llama", p)
 
 
+@pytest.mark.parametrize("name", ["gemma3", "gemma3n"])
+def test_tokenizer_chat_template_owns_special_tokens(name):
+    processor = _make_processor(name)
+    processor.tokenizer.chat_template = "{{ bos_token }}{{ messages[0].content }}"
+
+    assert not should_add_special_tokens(name, processor)
+
+
+@pytest.mark.parametrize(
+    "name,prompt",
+    [("gemma3", "<bos><boi> Describe"), ("gemma3n", "<bos><image> Describe")],
+)
+def test_gemma_image_prompt_forwards_add_special_tokens(name, prompt):
+    processor = _make_processor(name)
+
+    prepare_inputs(
+        processor, images=[_make_image()], prompts=prompt, add_special_tokens=False
+    )
+
+    assert processor.tokenizer.last_kwargs["add_special_tokens"] is False
+
+
 class TestKimiTokenizer:
     @pytest.fixture
     def module(self):

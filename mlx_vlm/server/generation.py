@@ -51,7 +51,13 @@ from ..sample_utils import (
 from ..speculative.utils import speculative_stats_since, speculative_stats_snapshot
 from ..structured import ThinkingAwareLogitsProcessor
 from ..tokenizer_utils import _ServerTokenStreamer, make_streaming_detokenizer
-from ..utils import ThinkingBudgetCriteria, load, prepare_inputs, resolve_eos_token_ids
+from ..utils import (
+    ThinkingBudgetCriteria,
+    load,
+    prepare_inputs,
+    resolve_eos_token_ids,
+    should_add_special_tokens,
+)
 from ..vision_cache import processed_image_key
 from .runtime import runtime
 from .sessions import DecodeProgress, InferenceSession
@@ -1407,11 +1413,8 @@ class ResponseGenerator:
         self, prompt, images=None, audio=None, videos=None, **preprocessing_kwargs
     ) -> dict:
         """CPU-only: tokenize text, load/resize images. Thread-safe."""
-        add_special_tokens = (
-            getattr(self.processor, "chat_template", None) is None
-            if self.model.config.model_type
-            in ["gemma3", "gemma3n", "gemma4", "gemma4_unified"]
-            else True
+        add_special_tokens = should_add_special_tokens(
+            self.model.config.model_type, self.processor
         )
         image_token_index = getattr(self.model.config, "image_token_index", None)
         return prepare_inputs(

@@ -28,6 +28,7 @@ from mlx_audio.audio_io import write as audio_write
 from pydantic import Field
 
 from .._stream_cleanup import clear_mlx_streams
+from .audio_speaker_sessions import LiveDiarization
 from .runtime import runtime
 from .schemas import FlexibleBaseModel
 
@@ -182,6 +183,7 @@ class AudioRequestQueue:
         self._outstanding = 0
         self._realtime_reserved = False
         self._active_request = None
+        self.speaker_sessions = LiveDiarization()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -236,6 +238,7 @@ class AudioRequestQueue:
         try:
             self._run_impl()
         finally:
+            self.speaker_sessions.streams.clear()
             clear_mlx_streams()
 
     def _run_impl(self) -> None:
@@ -262,7 +265,7 @@ class AudioRequestQueue:
                 elif request.kind in ("diarization", "speaker_embedding"):
                     from .audio_speakers import run_request
 
-                    run_request(request, get_cached_model)
+                    run_request(request, get_cached_model, self.speaker_sessions)
                 elif request.kind == "diarized_stt":
                     from .audio_diarized import run_request
 
@@ -284,6 +287,9 @@ class AudioRequestQueue:
                         request.mark_ready(error)
                     request.emit_error(error)
                 if request.kind in ("diarization", "speaker_embedding", "diarized_stt"):
+                    options = request.payload.live_options
+                    if request.cancel_event.is_set() and options is not None:
+                        self.speaker_sessions.streams.pop(options.stream_id, None)
                     request.payload.close()
                 request.emit_done()
                 mx.clear_cache()
