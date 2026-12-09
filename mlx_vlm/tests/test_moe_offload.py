@@ -2,12 +2,14 @@
 
 import dataclasses
 import json
+import math
 import shutil
 import threading
 from unittest.mock import patch
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 import pytest
 
 from mlx_vlm.models import deepseek_v3, diffusion_gemma, inkling2, laguna, minimax
@@ -120,21 +122,25 @@ def _deepseek_config():
     )
 
 
-def _build_and_repack(root, model=None, config=None, quant_paths=("switch_mlp",)):
+def _build_and_repack(
+    root, model=None, config=None, quant_paths=("switch_mlp",), mode="affine"
+):
     if model is None:
         config = _deepseek_config()
         model = deepseek_v3.Model(config)
     mx.eval(model.parameters())
+    group_size = 16 if mode == "nvfp4" else 32
     nn.quantize(
         model,
-        group_size=32,
+        group_size=group_size,
         bits=4,
+        mode=mode,
         class_predicate=lambda path, module: any(q in path for q in quant_paths)
         and hasattr(module, "to_quantized"),
     )
     mx.eval(model.parameters())
     config = dict(config) if isinstance(config, dict) else dataclasses.asdict(config)
-    config["quantization"] = dict(group_size=32, bits=4, mode="affine")
+    config["quantization"] = dict(group_size=group_size, bits=4, mode=mode)
     build, offload = root / "build", root / "offload"
     save_weights(str(build), model)
     (build / "config.json").write_text(json.dumps(config))
@@ -735,6 +741,187 @@ def test_every_swappable_block_matches_resident(tmp_path, family, tokens):
     store = patch_model(model, str(offload))
     assert store.swapped == 1
     _assert_offload_parity(resident, model.model.layers[0].experts(x, indices))
+
+
+@pytest.mark.parametrize(
+    "mode", ["affine", "nvfp4", None], ids=["affine", "nvfp4", "dense"]
+)
+@pytest.mark.parametrize("shape", [(1, 8), (8, 3), (1, 31), (1, 32), (96,), (1, 512)])
+def test_switch_glu_prefill_is_bit_exact(tmp_path, shape, mode):
+    # Prefill has to pick the same gather kernel as SwitchGLU or the KV cache
+    # drifts. With quantized experts (1, 31) stays just below four routes per
+    # expert, so the resident call computes row by row; the larger shapes take
+    # the sorted kernel. Unquantized gather_mm sorts from 64 routes on. (1, 8)
+    # and (8, 3) are decode blocks, which SwitchGLU computes per position.
+    mx.random.seed(61)
+    hidden, inter, experts, top_k = 256, 128, 64, 8
+    model = _wrap_block(SwitchGLU(hidden, inter, experts))
+    # Real checkpoints carry BF16 scales; FP32 ones add a separate cast gap.
+    # The resident CPU gather_mm requires FP32. Dense BF16 offload on CPU
+    # has a matmul reference in test_dense_bfloat16_experts_still_run_on_cpu.
+    dtype = (
+        mx.float32 if mode is None and mx.default_device() == mx.cpu else mx.bfloat16
+    )
+    model.set_dtype(dtype)
+    _, offload = _build_and_repack(
+        tmp_path,
+        model,
+        model.config,
+        quant_paths=("experts",) if mode else (),
+        mode=mode or "affine",
+    )
+    model.eval()
+    tokens = math.prod(shape)
+    x = mx.random.normal((*shape, hidden)).astype(dtype)
+    # Real routers are skewed: a few experts take many routes, most take few.
+    rng = np.random.default_rng(61)
+    weights = 1.0 / np.arange(1, experts + 1) ** 1.1
+    weights = weights[rng.permutation(experts)] / weights.sum()
+    indices = mx.array(
+        np.stack(
+            [
+                rng.choice(experts, top_k, replace=False, p=weights)
+                for _ in range(tokens)
+            ]
+        ),
+        dtype=mx.uint32,
+    )
+    indices = indices.reshape(*shape, top_k)
+    mx.eval(x, indices)
+    resident = model.model.layers[0].experts(x, indices)
+    mx.eval(resident)
+
+    patch_model(model, str(offload))
+    model.eval()
+    offloaded = model.model.layers[0].experts(x, indices)
+    mx.eval(offloaded)
+    assert mx.array_equal(resident, offloaded).item()
+
+
+@pytest.mark.parametrize(
+    "family,shape,quant_paths,sorted_mm,sorted_qmm",
+    [
+        ("switch", (8, 8), ("experts",), None, False),
+        ("switch", (32, 3), ("experts",), None, True),
+        ("switch", (1, 31), ("gate_proj", "up_proj"), True, False),
+        ("switch", (1, 31), ("down_proj",), True, False),
+        ("laguna", (8, 8), ("experts",), None, True),
+        ("inkling", (8, 8), ("experts",), None, True),
+        ("minimax", (1, 5), (), True, None),
+    ],
+)
+def test_offload_matches_resident_routing_policy(
+    tmp_path, family, shape, quant_paths, sorted_mm, sorted_qmm
+):
+    mx.random.seed(61)
+    hidden, inter, experts, k = 256, 128, 64, 8
+    if family == "minimax":
+        block = MiniMaxPackedSwitchGLU(hidden, inter, experts, MiniMaxSwiGLUOAI())
+    elif family == "inkling":
+        block = InklingSwitchGLU(hidden, inter, experts)
+        block.gate_scale = mx.linspace(0.5, 1.5, experts)
+    elif family == "laguna":
+        block = LagunaPackedSwitchGLU(hidden, inter, experts)
+    else:
+        block = SwitchGLU(hidden, inter, experts)
+    model = _wrap_block(block)
+    dense = quant_paths != ("experts",)
+    dtype = mx.float32 if dense and mx.default_device() == mx.cpu else mx.bfloat16
+    model.set_dtype(dtype)
+    _, offload = _build_and_repack(
+        tmp_path, model, model.config, quant_paths=quant_paths, mode="nvfp4"
+    )
+    model.eval()
+    rng = np.random.default_rng(61)
+    indices = mx.array(
+        np.stack(
+            [rng.choice(experts, k, replace=False) for _ in range(math.prod(shape))]
+        ),
+        dtype=mx.uint32,
+    ).reshape(*shape, k)
+    x = mx.random.normal((*shape, hidden)).astype(dtype)
+    expected = block(x, indices)
+    mx.eval(expected)
+
+    store = patch_model(model, str(offload))
+    offloaded = model.model.layers[0].experts
+    with (
+        patch.object(store, "get_all", wraps=store.get_all) as bulk,
+        patch.object(store, "get_many", wraps=store.get_many) as selective,
+        patch.object(mx, "gather_mm", wraps=mx.gather_mm) as mm,
+        patch.object(mx, "gather_qmm", wraps=mx.gather_qmm) as qmm,
+    ):
+        actual = offloaded(x, indices)
+    assert bulk.call_count + selective.call_count == 1
+    for gather, expected_sort in ((mm, sorted_mm), (qmm, sorted_qmm)):
+        flags = {call.kwargs["sorted_indices"] for call in gather.call_args_list}
+        assert flags == (set() if expected_sort is None else {expected_sort})
+    assert mx.array_equal(actual, expected).item()
+
+
+def test_short_decode_keeps_selective_expert_cache(tmp_path):
+    model = _wrap_block(SwitchGLU(32, 32, 128))
+    _, offload = _build_and_repack(
+        tmp_path, model, model.config, quant_paths=("experts",)
+    )
+    model.eval()
+    store = patch_model(model, str(offload), expert_cache_gb=0.01)
+    block = model.model.layers[0].experts
+    # Each position touches half the experts. The full block touches all 128.
+    indices = mx.arange(128).reshape(2, 8, 8).transpose(1, 0, 2)
+    x = mx.ones((8, 2, 32))
+    mx.eval(block(x, indices))
+    mx.eval(block(x, indices))
+    assert store.stats()["misses"] == 128
+    assert store.stats()["hits"] == 128
+
+
+def test_offload_handles_empty_inputs_and_last_uint8_expert(tmp_path):
+    experts, k, hidden = 256, 8, 64
+    model = _wrap_block(SwitchGLU(hidden, hidden, experts))
+    model.set_dtype(mx.bfloat16)
+    _, offload = _build_and_repack(
+        tmp_path, model, model.config, quant_paths=("experts",)
+    )
+    model.eval()
+    x = mx.random.normal((1, 128, hidden)).astype(mx.bfloat16)
+    indices = (mx.arange(128 * k) % experts).astype(mx.uint8).reshape(1, 128, k)
+    expected = model.model.layers[0].experts(x, indices)
+    mx.eval(expected)
+    store = patch_model(model, str(offload))
+    block = model.model.layers[0].experts
+    assert mx.array_equal(block(x, indices), expected).item()
+    with patch.object(store, "get_many") as fetch:
+        empty = block(x[:, :0], indices[:, :0])
+    fetch.assert_not_called()
+    assert empty.shape == (1, 0, k, hidden)
+    assert empty.dtype == x.dtype
+
+
+@pytest.mark.parametrize("mode", ["affine", "nvfp4"])
+def test_sorted_qmm_with_partial_input_tile(tmp_path, mode):
+    mx.random.seed(1)
+    # Use the row-wise path as an independent reference for a partial Metal tile.
+    experts, k, width = 16, 4, 32
+    block = SwitchGLU(width, width, experts)
+    model = _wrap_block(block)
+    model.set_dtype(mx.bfloat16)
+    _, offload = _build_and_repack(
+        tmp_path, model, model.config, quant_paths=("experts",), mode=mode
+    )
+    model.eval()
+    x = mx.random.normal((1, 64, width)).astype(mx.bfloat16)
+    indices = (mx.arange(64 * k) % experts).reshape(1, 64, k)
+    expected = mx.concatenate(
+        [block(x[:, i : i + 1], indices[:, i : i + 1]) for i in range(64)], axis=1
+    )
+    mx.eval(expected)
+    patch_model(model, str(offload))
+    with patch.object(mx, "gather_qmm", wraps=mx.gather_qmm) as qmm:
+        actual = model.model.layers[0].experts(x, indices)
+    if mx.metal.is_available() and mx.default_device() == mx.gpu:
+        assert {call.args[0].shape[-1] for call in qmm.call_args_list} == {64}
+    _assert_offload_parity(expected, actual)
 
 
 @pytest.mark.parametrize("shape", [(1, 1), (2, 9)])

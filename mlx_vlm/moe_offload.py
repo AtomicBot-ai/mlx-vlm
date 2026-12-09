@@ -931,7 +931,10 @@ def patch_model(
                             gate_bias=gate_bias,
                             up_bias=up_bias,
                             down_bias=getattr(child.down_proj, "bias", None),
+                            tokenwise_decode=getattr(child, "tokenwise_decode", False),
+                            sort_threshold=getattr(child, "sort_threshold", 64),
                         )
+                        module[name].train(child.training)
                         swapped[0] += 1
                 else:
                     visit(child, cp)
