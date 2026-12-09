@@ -10,7 +10,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
-from mlx_vlm.models import deepseek_v3, diffusion_gemma, laguna, minimax
+from mlx_vlm.models import deepseek_v3, diffusion_gemma, inkling2, laguna, minimax
 from mlx_vlm.models.diffusion_gemma.language import DecoderLayer as DiffusionGemmaLayer
 from mlx_vlm.models.diffusion_gemma.language import Experts as DiffusionGemmaExperts
 from mlx_vlm.models.hy_v4.fused_switch_glu import FusedSwitchGLU
@@ -349,7 +349,9 @@ def test_patch_model_raises_on_missing_expert_layer_file(tmp_path):
         patch_model(model, str(offload))
 
 
-def test_repack_sanitizes_raw_mixtral_style_expert_naming(tmp_path):
+def _minimax_raw_build(tmp_path):
+    """A MiniMax-M2 checkpoint in its raw (Mixtral-style) upstream naming,
+    which sends repack() down the sanitize() fallback path."""
     config = minimax.ModelConfig(
         model_type="minimax_m2",
         hidden_size=64,
@@ -398,6 +400,11 @@ def test_repack_sanitizes_raw_mixtral_style_expert_naming(tmp_path):
     build_raw.mkdir()
     mx.save_safetensors(str(build_raw / "model.safetensors"), raw_weights)
     (build_raw / "config.json").write_text(json.dumps(dataclasses.asdict(config)))
+    return model, build_raw, offload_raw
+
+
+def test_repack_sanitizes_raw_mixtral_style_expert_naming(tmp_path):
+    model, build_raw, offload_raw = _minimax_raw_build(tmp_path)
     repack(str(build_raw), str(offload_raw))
     index = json.loads((offload_raw / "offload_index.json").read_text())
     # Both layers must be sanitized together for the model's global layer-0 guard.
@@ -409,6 +416,199 @@ def test_repack_sanitizes_raw_mixtral_style_expert_naming(tmp_path):
     offloaded = load_model(offload_raw)
     assert getattr(offloaded, "moe_offload_store", None) is not None
     _assert_offload_parity(resident, offloaded(prompt).logits)
+
+
+def test_repack_keeps_layerless_tensors_that_sanitize_to_layer_names(
+    tmp_path, monkeypatch
+):
+    # Inkling 2 stores its attn_res queries as model.llm.attn_res.*.<i>, with
+    # no layer index, and sanitize() renames them to per-layer names. They are
+    # grouped under None, so they must not be mistaken for probe leaks.
+    import mlx_vlm.moe_offload as moe_offload
+
+    _, build_raw, offload_raw = _minimax_raw_build(tmp_path)
+    raw = mx.load(str(build_raw / "model.safetensors"))
+    for i in (0, 1):
+        raw[f"model.extra_queries.{i}"] = mx.full((64,), float(i + 1))
+    mx.save_safetensors(str(build_raw / "model.safetensors"), raw)
+
+    real = moe_offload._get_language_sanitizer
+
+    def fake_get_sanitizer(config):
+        sanitize = real(config)
+
+        def wrapped(weights):
+            moved = {
+                f"language_model.model.layers.{k.rsplit('.', 1)[1]}.extra_query": v
+                for k, v in weights.items()
+                if k.startswith("model.extra_queries.")
+            }
+            rest = {
+                k: v
+                for k, v in weights.items()
+                if not k.startswith("model.extra_queries.")
+            }
+            return {**sanitize(rest), **moved}
+
+        return wrapped
+
+    monkeypatch.setattr(moe_offload, "_get_language_sanitizer", fake_get_sanitizer)
+    repack(str(build_raw), str(offload_raw))
+    weight_map = json.loads((offload_raw / "model.safetensors.index.json").read_text())[
+        "weight_map"
+    ]
+    for i in (0, 1):
+        name = f"language_model.model.layers.{i}.extra_query"
+        assert name in weight_map
+        value = mx.load(str(offload_raw / weight_map[name]))[name]
+        assert mx.array_equal(value, mx.full((64,), float(i + 1)))
+
+
+def test_repack_writes_native_sidecar_quantization(tmp_path, monkeypatch):
+    import mlx_vlm.moe_offload as moe_offload
+
+    _, build_raw, offload_raw = _minimax_raw_build(tmp_path)
+    native = {
+        "group_size": 16,
+        "bits": 4,
+        "mode": "nvfp4",
+        "language_model.model.layers.1.mlp.switch_mlp.down_proj": {
+            "group_size": 32,
+            "bits": 8,
+            "mode": "mxfp8",
+        },
+    }
+    seen = []
+
+    def fake_native(build, config):
+        seen.append(build)
+        return native
+
+    monkeypatch.setattr(moe_offload, "_native_quantization", fake_native)
+    repack(str(build_raw), str(offload_raw))
+    assert seen == [str(build_raw)]
+    config = json.loads((offload_raw / "config.json").read_text())
+    assert config["quantization"] == native
+    assert config["quantization_config"] == native
+
+
+def _inkling2_sidecar(build):
+    build.mkdir()
+    (build / "hf_quant_config.json").write_text(
+        json.dumps(
+            {
+                "quant_method": "inkling2",
+                "model": {
+                    "parameter_groups": [
+                        {
+                            "weight_transform": "cast",
+                            "tensors": ["model.llm.attn_res.attn_queries.0"],
+                        },
+                        {
+                            "weight_transform": "nvfp4_nearest",
+                            "tensors": [
+                                "model.llm.layers.0.mlp.experts.w13_weight",
+                                "model.llm.layers.0.mlp.experts.w2_weight",
+                            ],
+                        },
+                        {
+                            "weight_transform": "mxfp8_nearest",
+                            "tensors": ["model.llm.layers.1.mlp.experts.w2_weight"],
+                        },
+                    ]
+                },
+            }
+        )
+    )
+
+
+def test_native_quantization_resolves_inkling2_sidecar(tmp_path):
+    from mlx_vlm.moe_offload import _native_quantization
+
+    build = tmp_path / "build"
+    _inkling2_sidecar(build)
+    modelopt = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+    config = {"model_type": "inkling2", "quantization_config": modelopt}
+    quant = _native_quantization(str(build), config)
+    nvfp4 = {"group_size": 16, "bits": 4, "mode": "nvfp4"}
+    prefix = "language_model.model.layers"
+    assert {k: quant[k] for k in ("group_size", "bits", "mode")} == nvfp4
+    for projection in ("gate_proj", "up_proj", "down_proj"):
+        assert quant[f"{prefix}.0.mlp.switch_mlp.{projection}"] == nvfp4
+    assert quant[f"{prefix}.1.mlp.switch_mlp.down_proj"] == {
+        "group_size": 32,
+        "bits": 8,
+        "mode": "mxfp8",
+    }
+    # Only a ModelOpt (or absent) root config defers to the sidecar, as in
+    # load_model(); other quant methods and models without the hook do not.
+    fp8 = {**config, "quantization_config": {"quant_method": "fp8"}}
+    assert _native_quantization(str(build), fp8) is None
+    no_hook = {**config, "model_type": "minimax_m2"}
+    assert _native_quantization(str(build), no_hook) is None
+    unregistered = {**config, "model_type": "unregistered_moe"}
+    assert _native_quantization(str(build), unregistered) is None
+    assert _native_quantization(str(tmp_path), config) is None
+
+
+@pytest.mark.parametrize("with_native_sidecar", [False, True])
+def test_repack_converted_inkling2_short_prefill(tmp_path, with_native_sidecar):
+    from mlx_vlm.generate.ar import generate_step
+
+    config = inkling2.ModelConfig(
+        text_config=inkling2.TextConfig(
+            hidden_size=64,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            vocab_size=128,
+            unpadded_vocab_size=128,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            swa_num_attention_heads=2,
+            swa_num_key_value_heads=1,
+            swa_head_dim=32,
+        ),
+        vision_config=inkling2.VisionConfig(
+            hidden_size=64, num_hidden_layers=0, projection_hidden_dim=64
+        ),
+    )
+    if with_native_sidecar:
+        _inkling2_sidecar(tmp_path / "build")
+    build, offload = _build_and_repack(tmp_path, inkling2.Model(config), config)
+    source_config = json.loads((build / "config.json").read_text())
+    offload_config = json.loads((offload / "config.json").read_text())
+    assert offload_config["quantization"] == source_config["quantization"]
+
+    prompt = mx.array([[1, 2, 3, 4, 5]])
+
+    def next_logprobs(path):
+        model = load_model(path)
+        _, logprobs = next(generate_step(prompt, model, None, None, max_tokens=1))
+        return logprobs
+
+    _assert_offload_parity(next_logprobs(build), next_logprobs(offload))
+
+
+def test_repack_custom_model_with_sidecar(tmp_path):
+    config = _deepseek_config()
+    build, offload = tmp_path / "build", tmp_path / "offload"
+    save_weights(build, deepseek_v3.Model(config))
+    source_config = {
+        **dataclasses.asdict(config),
+        "model_type": "custom_moe",
+        "model_file": "custom_model.py",
+    }
+    (build / "config.json").write_text(json.dumps(source_config))
+    (build / "custom_model.py").write_text(
+        "from mlx_vlm.models.deepseek_v3 import Model, ModelConfig\n"
+    )
+    (build / "hf_quant_config.json").write_text("{}")
+    repack(str(build), str(offload))
+
+    prompt = mx.array([[1, 2, 3]])
+    resident = load_model(build, trust_remote_code=True)(prompt).logits
+    offloaded = load_model(offload, trust_remote_code=True)(prompt).logits
+    _assert_offload_parity(resident, offloaded)
 
 
 def test_repack_rewrites_stale_source_weight_index(tmp_path):
