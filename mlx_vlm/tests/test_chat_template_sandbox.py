@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import importlib
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 from jinja2 import Template
-from jinja2.exceptions import SecurityError, TemplateError
+from jinja2.exceptions import SecurityError, TemplateError, UndefinedError
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from mlx_vlm.models.chat_template import render_chat_template
@@ -46,12 +47,22 @@ PROCESSOR_SPECS = (
 ATTR_ESCAPE_TEMPLATES = (
     "{{ ''.__class__.__mro__ }}",
     "{{ ''.__class__.__subclasses__ }}",
+    # str.format reaching attributes (CVE-2024-56326)
+    "{{ '{0.__class__.__mro__}'.format('') }}",
 )
 
 
 def _processor(module_name: str, class_name: str):
     module = importlib.import_module(module_name)
     return object.__new__(getattr(module, class_name))
+
+
+def _processor_with_checkpoint_template(module_name, class_name, template):
+    """A processor whose template comes from the checkpoint, not the call."""
+    processor = _processor(module_name, class_name)
+    processor.chat_template = template
+    processor.tokenizer = SimpleNamespace(chat_template=template)
+    return processor
 
 
 def test_normal_chat_template_renders_identically():
@@ -150,3 +161,55 @@ def test_processors_reject_attribute_escape(module_name, class_name, template):
             chat_template=template,
             tokenize=False,
         )
+
+
+@pytest.mark.parametrize("module_name,class_name", PROCESSOR_SPECS)
+def test_processors_sandbox_the_checkpoint_template(module_name, class_name):
+    processor = _processor_with_checkpoint_template(
+        module_name, class_name, ATTR_ESCAPE_TEMPLATES[0]
+    )
+    with pytest.raises(SecurityError):
+        processor.apply_chat_template(
+            [{"role": "user", "content": "hi"}], tokenize=False
+        )
+
+
+def test_attr_filter_cannot_reach_internals():
+    # The |attr filter (CVE-2025-27516) yields Undefined instead of raising.
+    rendered = render_chat_template("{{ ''|attr('__class__')|attr('__mro__') }}")
+    assert rendered == ""
+
+
+def test_template_cannot_mutate_the_callers_messages():
+    messages = [{"role": "user", "content": "hi"}]
+    with pytest.raises(UndefinedError):
+        render_chat_template(
+            "{% set _ = dict.update(messages[0], {'role': 'x'}) %}", messages=messages
+        )
+    assert messages == [{"role": "user", "content": "hi"}]
+    assert render_chat_template("{{ dict(a=1)['a'] }}") == "1"
+
+
+@pytest.mark.parametrize(
+    "template,error",
+    [
+        ("{% set a = [] %}{% set _ = a.append(1) %}", SecurityError),
+        ("{% for i in range(100001) %}{% endfor %}", OverflowError),
+    ],
+)
+def test_sandbox_refuses_mutation_and_huge_ranges(template, error):
+    # Rendered by plain Jinja before; refused now, as in transformers.
+    Template(template).render()
+    with pytest.raises(error):
+        render_chat_template(template)
+
+
+def test_old_jinja_is_refused(monkeypatch):
+    import jinja2
+
+    from mlx_vlm.models import chat_template
+
+    monkeypatch.setattr(chat_template, "_CHAT_TEMPLATE_ENV", None)
+    monkeypatch.setattr(jinja2, "__version__", "3.1.5")
+    with pytest.raises(ImportError, match="3.1.6"):
+        render_chat_template("x")
