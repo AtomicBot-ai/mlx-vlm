@@ -191,11 +191,9 @@ def get_class_predicate(skip_vision=False, weights=None, quantization_config=Non
             return quantization_config[p]
         if not hasattr(m, "to_quantized"):
             return False
-        if hasattr(m, "weight") and m.weight.size % 64 != 0:
-            return False
         if weights is not None:
-            return f"{p}.scales" in weights
-        return True
+            return _has_quantized_weights(p, weights)
+        return not hasattr(m, "weight") or m.weight.size % 64 == 0
 
     return predicate
 
@@ -766,13 +764,7 @@ def load_model_weights(
             # by the model.
             if per_module_quantization is not None:
                 return per_module_quantization
-            if not hasattr(m, "to_quantized"):
-                return False
-            # Skip layers not divisible by 64
-            if hasattr(m, "weight") and m.weight.size % 64 != 0:
-                return False
-            # Handle legacy models which may not have everything quantized
-            return f"{p}.scales" in weights
+            return hasattr(m, "to_quantized") and _has_quantized_weights(p, weights)
 
         nn.quantize(
             quantized_model,

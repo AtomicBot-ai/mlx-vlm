@@ -10123,7 +10123,6 @@ def test_qwen4_mlx_lm_layout_sanitize_and_load(tmp_path):
             and not p.endswith("mlp.gate")
             and hasattr(m, "to_quantized")
             and m.weight.shape[-1] % 32 == 0
-            and m.weight.size % 64 == 0
         ),
     )
 
@@ -10215,6 +10214,8 @@ def test_qwen4_mlx_lm_layout_sanitize_and_load(tmp_path):
     values["quantization"] = {"group_size": 32, "bits": 4, "mode": "affine"}
     (tmp_path / "config.json").write_text(json.dumps(values))
     loaded = load_model(tmp_path)
+    shards = loaded.language_model.layers[0].ple.ple_embedding.ngram_embedding.shards
+    assert all(isinstance(shard, nn.QuantizedEmbedding) for shard in shards)
 
     ids = mx.array([[3, 5, 2, 7, 9]])
     expected_logits = ref_model.language_model(ids).logits
