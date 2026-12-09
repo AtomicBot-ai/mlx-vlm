@@ -7,6 +7,8 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_map_with_path
 
+from ..quant_utils import _quantization_for_module_path
+
 SUPPORTED_GROUP_SIZES = (32, 64, 128)
 
 
@@ -456,18 +458,18 @@ class OneBitEmbedding(nn.Module):
         )
 
 
-def _quantization_for_path(quantization: dict, path: str) -> dict:
+def _quantization_for_path(
+    quantization: dict, path: str, model: Optional[nn.Module] = None
+) -> dict:
+    per_layer = _quantization_for_module_path(quantization, path, model)
+    if per_layer == {}:
+        return {}
     base = {
         key: quantization[key]
         for key in ("group_size", "bits", "mode")
         if key in quantization
     }
-    per_layer = quantization.get(path)
-    if per_layer is None and path.startswith("language_model."):
-        # Config keys from the underlying text checkpoint omit the mlx-vlm
-        # ``language_model.`` wrapper prefix that loaded module paths carry.
-        per_layer = quantization.get(path[len("language_model.") :])
-    if isinstance(per_layer, dict):
+    if per_layer is not None:
         base.update(per_layer)
     return base
 
@@ -480,10 +482,10 @@ def replace_one_bit_modules(
     """Replace checkpoint-backed 1-bit Linear/Embedding leaves in ``model``."""
 
     def replace(path: str, module: nn.Module) -> nn.Module:
-        params = _quantization_for_path(quantization, path)
-        if params.get("bits") != 1:
-            return module
         if weights is not None and f"{path}.scales" not in weights:
+            return module
+        params = _quantization_for_path(quantization, path, model)
+        if params.get("bits") != 1:
             return module
         mode = params.get("mode", "affine")
         if mode != "affine":

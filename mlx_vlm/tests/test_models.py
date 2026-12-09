@@ -10469,6 +10469,248 @@ def test_qwen4_rope_and_gate_defaults(case):
     assert getattr(config, "text_config", config).output_gate_type == "sigmoid"
 
 
+def test_qwen3_vl_patch_embed_2d_sanitize():
+    from mlx_vlm.models.qwen3_vl.config import VisionConfig
+    from mlx_vlm.models.qwen3_vl.vision import VisionModel
+
+    config = VisionConfig(
+        model_type="qwen4_moe_vision",
+        depth=1,
+        hidden_size=8,
+        intermediate_size=16,
+        out_hidden_size=8,
+        num_heads=2,
+        num_position_embeddings=4,
+        in_channels=3,
+        patch_size=4,
+        temporal_patch_size=2,
+        spatial_merge_size=1,
+        deepstack_visual_indexes=[],
+    )
+    vision = VisionModel(config)
+    flat_dim = (
+        config.in_channels
+        * config.temporal_patch_size
+        * config.patch_size
+        * config.patch_size
+    )
+    weight_2d = mx.arange(config.hidden_size * flat_dim, dtype=mx.float32).reshape(
+        config.hidden_size, flat_dim
+    )
+    key = "vision_tower.patch_embed.proj.weight"
+    sanitized = vision.sanitize({key: weight_2d})
+    expected_shape = (
+        config.hidden_size,
+        config.temporal_patch_size,
+        config.patch_size,
+        config.patch_size,
+        config.in_channels,
+    )
+    assert sanitized[key].shape == expected_shape
+
+    # PatchEmbed flattens NDHWC back via moveaxis(4, 1), so matmul matches 2-D weight.
+    vision.patch_embed.proj.weight = sanitized[key]
+    vision.patch_embed.proj.bias = mx.zeros((config.hidden_size,), dtype=mx.float32)
+    patches = mx.arange(2 * flat_dim, dtype=mx.float32).reshape(2, flat_dim)
+    assert mx.allclose(vision.patch_embed(patches), patches @ weight_2d.T)
+
+    # Already-NDHWC 5-D weights pass through unchanged; NCDHW 5-D weights transpose.
+    assert mx.array_equal(vision.sanitize({key: sanitized[key]})[key], sanitized[key])
+    ncdhw = weight_2d.reshape(
+        config.hidden_size,
+        config.in_channels,
+        config.temporal_patch_size,
+        config.patch_size,
+        config.patch_size,
+    )
+    assert mx.array_equal(vision.sanitize({key: ncdhw})[key], sanitized[key])
+
+
+@pytest.mark.parametrize("first_head_bits", [4, 1])
+def test_qwen4_mlx_lm_layout_sanitize_and_load(tmp_path, first_head_bits):
+    from mlx_vlm.models.qwen4_exp.language import _find_nth_prime_after
+    from mlx_vlm.models.qwen4_exp.qwen4_exp import _LM_FOLDED_NORMS
+    from mlx_vlm.quantization.one_bit import OneBitEmbedding
+    from mlx_vlm.utils import _quantization_for_module_path
+
+    mx.random.seed(11)
+    values = regression_fields(model_case("qwen4_moe"))
+    text = values["text_config"]
+    text["hidden_size"] = 64
+    text["head_dim"] = 32
+    text["linear_key_head_dim"] = 32
+    text["linear_value_head_dim"] = 32
+    text["moe_intermediate_size"] = 32
+    text["shared_expert_intermediate_size"] = 32
+    text["hc_lowrank"] = 32
+    text["ple_embed_dim"] = 128
+    text["heads_per_ngram"] = 2
+    text["ngram_size"] = 3
+    text["ngram_vocab_size_base"] = 31
+    text["split_ngram_parts"] = 8
+    text["ple_layer_ids"] = [1]
+    values["vision_config"]["out_hidden_size"] = 64
+
+    module, _ = get_model_and_args(values)
+    config = module.ModelConfig.from_dict(values)
+    ref_model = module.Model(config)
+
+    # Rebind ref_model to per-head prime PLE tables so we can compare exact outputs
+    # against a quantized mlx-lm-layout checkpoint.
+    ple_emb = ref_model.language_model.layers[0].ple.ple_embedding
+    expected_sizes = [
+        _find_nth_prime_after(text["ngram_vocab_size_base"] - 1, h + 1)
+        for h in range(ple_emb.ngram_heads)
+    ]
+    assert ple_emb.ngram_heads_vocab_sizes.tolist() == expected_sizes
+    table = ple_emb.ngram_embedding
+    table.shard_sizes = tuple(expected_sizes)
+    table.shards = [nn.Embedding(size, table.dims) for size in expected_sizes]
+    offsets = [0]
+    for size in expected_sizes:
+        offsets.append(offsets[-1] + size)
+    table.shard_offsets = tuple(offsets)
+
+    head_prefix = "model.layers.0.ple.ple_embedding.ngram_embedding"
+    quantization = {"group_size": 32, "bits": 4, "mode": "affine"}
+    if first_head_bits == 1:
+        quantization[f"{head_prefix}.0"] = {
+            "group_size": 32,
+            "bits": 1,
+            "mode": "affine",
+        }
+
+    def quantize_reference(path, module):
+        if path == f"language_model.{head_prefix}.shards.0" and first_head_bits == 1:
+            return quantization[f"{head_prefix}.0"]
+        return (
+            "vision_tower" not in path
+            and not path.endswith("mlp.gate")
+            and hasattr(module, "to_quantized")
+            and module.weight.shape[-1] % 32 == 0
+        )
+
+    nn.quantize(
+        ref_model,
+        group_size=32,
+        bits=4,
+        class_predicate=quantize_reference,
+    )
+
+    ref_weights = dict(tree_flatten(ref_model.parameters()))
+    # Build an mlx-lm-layout checkpoint dictionary from ref_weights.
+    lm_weights = {}
+    for key, value in ref_weights.items():
+        if key.startswith("vision_tower."):
+            lm_key = "model." + key
+            if key == "vision_tower.patch_embed.proj.weight":
+                # NDHWC -> NCDHW -> flattened 2-D Linear weight
+                value = value.transpose(0, 4, 1, 2, 3).reshape(value.shape[0], -1)
+            lm_weights[lm_key] = value
+            continue
+        lm_key = key.removeprefix("language_model.")
+        if lm_key.endswith(
+            (
+                ".layer_multipliers",
+                ".ngram_heads_vocab_sizes",
+                ".ngram_heads_offsets",
+            )
+        ):
+            continue
+        if ".ngram_embedding.shards." in lm_key:
+            lm_key = lm_key.replace(".ngram_embedding.shards.", ".ngram_embedding.")
+        if lm_key.endswith(_LM_FOLDED_NORMS):
+            value = value.astype(mx.float32) + 1.0
+        lm_weights[lm_key] = value
+
+    # Merge block_inject_weight into input_mix_weight_down (weight, scales, biases).
+    for key in [k for k in lm_weights if k.endswith(".block_inject_weight.weight")]:
+        base = key[: -len("block_inject_weight.weight")]
+        for part in ("weight", "scales", "biases"):
+            inject_k = f"{base}block_inject_weight.{part}"
+            down_k = f"{base}input_mix_weight_down.{part}"
+            if inject_k in lm_weights:
+                lm_weights[down_k] = mx.concatenate(
+                    [lm_weights[down_k], lm_weights.pop(inject_k)], axis=0
+                )
+
+    # 1) Direct sanitize checks: key remap, norm unfold, mix split, PLE rebind, aliases.
+    target = module.Model(module.ModelConfig.from_dict(values))
+    sanitized = target.sanitize(lm_weights)
+    sanitized = module.VisionModel(config.vision_config).sanitize(sanitized)
+
+    assert set(sanitized.keys()) == set(ref_weights.keys())
+    for key in ref_weights:
+        assert sanitized[key].shape == ref_weights[key].shape, key
+
+    # Folded norms are unfolded; linear_attn.norm.weight is untouched.
+    norm_key = "language_model.model.layers.0.attn_hyper_connection.hc_norm.weight"
+    assert mx.allclose(sanitized[norm_key], ref_weights[norm_key], atol=1e-5)
+    gdn_norm = "language_model.model.layers.0.linear_attn.norm.weight"
+    assert mx.array_equal(sanitized[gdn_norm], ref_weights[gdn_norm])
+
+    # ShardedEmbedding was rebound to the per-head prime sizes.
+    rebound_table = target.language_model.layers[0].ple.ple_embedding.ngram_embedding
+    assert rebound_table.shard_sizes == tuple(expected_sizes)
+    assert len(rebound_table.shards) == len(expected_sizes)
+
+    # quantization_path_aliases maps mlx-lm per-head PLE and merged mix-down keys.
+    quant_map = {
+        "group_size": 32,
+        "bits": 4,
+        "model.layers.0.ple.ple_embedding.ngram_embedding.0": {
+            "group_size": 32,
+            "bits": 4,
+            "mode": "affine",
+        },
+        "model.layers.0.attn_hyper_connection.input_mix_weight_down": {
+            "group_size": 32,
+            "bits": 4,
+            "mode": "affine",
+        },
+    }
+    assert _quantization_for_module_path(
+        quant_map,
+        "language_model.model.layers.0.ple.ple_embedding.ngram_embedding.shards.0",
+        target,
+    ) == {"group_size": 32, "bits": 4, "mode": "affine"}
+    assert _quantization_for_module_path(
+        quant_map,
+        "language_model.model.layers.0.attn_hyper_connection.block_inject_weight",
+        target,
+    ) == {"group_size": 32, "bits": 4, "mode": "affine"}
+
+    # 2) Full load_model roundtrip from disk with strict loading and forward parity.
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), lm_weights)
+    values["quantization"] = quantization
+    (tmp_path / "config.json").write_text(json.dumps(values))
+    loaded = load_model(tmp_path)
+    shards = loaded.language_model.layers[0].ple.ple_embedding.ngram_embedding.shards
+    assert isinstance(
+        shards[0], OneBitEmbedding if first_head_bits == 1 else nn.QuantizedEmbedding
+    )
+    assert [shard.bits for shard in shards] == [first_head_bits, 4, 4, 4]
+
+    ids = mx.array([[3, 5, 2, 7, 9]])
+    expected_logits = ref_model.language_model(ids).logits
+    actual_logits = loaded.language_model(ids).logits
+    assert mx.allclose(actual_logits, expected_logits, atol=1e-4)
+
+    pixels = mx.random.normal((4, 24))
+    grid = mx.array([[1, 2, 2]])
+    expected_vis, _ = ref_model.vision_tower(pixels, grid)
+    actual_vis, _ = loaded.vision_tower(pixels, grid)
+    assert mx.allclose(actual_vis, expected_vis, atol=1e-4)
+
+    # 3) Existing mlx-vlm layout remains a no-op (no double unfold or key corruption).
+    bf16_model = module.Model(module.ModelConfig.from_dict(values))
+    bf16_weights = dict(tree_flatten(bf16_model.parameters()))
+    bf16_sanitized = bf16_model.sanitize(bf16_weights)
+    assert bf16_sanitized.keys() == bf16_weights.keys()
+    for key in bf16_weights:
+        assert mx.array_equal(bf16_sanitized[key], bf16_weights[key])
+
+
 @pytest.fixture
 def qwen4_reference_checkpoint(tmp_path, case, original_format):
     family = case["module"]
