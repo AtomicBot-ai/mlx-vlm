@@ -20,6 +20,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+import weakref
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict
 from fnmatch import fnmatchcase
@@ -5737,6 +5738,125 @@ def test_load_safetensors_reinterprets_f8_e8m0_header(tmp_path):
 
     restored = json.loads(path.read_bytes()[8 : 8 + len(header_bytes)])
     assert restored["weight"]["dtype"] == "F8_E8M0"
+
+
+class TestUnindexedCheckpointWeights:
+    @pytest.fixture
+    def checkpoint(self, tmp_path):
+        from mlx_vlm.models.llama import Model, ModelConfig
+
+        config = dict(
+            model_type="llama",
+            hidden_size=16,
+            num_hidden_layers=1,
+            intermediate_size=32,
+            num_attention_heads=2,
+            vocab_size=16,
+            rms_norm_eps=1e-5,
+            tie_word_embeddings=True,
+        )
+        weights = dict(tree_flatten(Model(ModelConfig(**config)).parameters()))
+        key = "language_model.model.embed_tokens.weight"
+        weights[key] = mx.ones_like(weights[key])
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        return tmp_path, weights, key
+
+    @pytest.mark.parametrize("value", [0.0, 1.0])
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_rejects_duplicate_keys(self, checkpoint, value, reverse):
+        path, weights, key = checkpoint
+        backbone = path / "model.safetensors"
+        extra = path / "extra.safetensors"
+        mx.save_safetensors(str(backbone), weights)
+        mx.save_safetensors(str(extra), {key: mx.full_like(weights[key], value)})
+        files = [str(backbone), str(extra)]
+        if reverse:
+            files.reverse()
+        with patch("mlx_vlm.utils.glob.glob", return_value=files):
+            with pytest.raises(ValueError) as error:
+                load_model(path)
+        assert key in str(error.value)
+        assert backbone.name in str(error.value)
+        assert extra.name in str(error.value)
+
+    @pytest.mark.parametrize("indexed", [False, True])
+    @pytest.mark.parametrize("sharded", [False, True])
+    def test_loads_disjoint_weights(self, checkpoint, sharded, indexed):
+        path, weights, key = checkpoint
+        if sharded:
+            shards = [
+                dict(list(weights.items())[::2]),
+                dict(list(weights.items())[1::2]),
+            ]
+        else:
+            shards = [weights]
+        weight_map = {}
+        for index, shard in enumerate(shards):
+            filename = f"model-{index}.safetensors"
+            mx.save_safetensors(str(path / filename), shard)
+            weight_map.update(dict.fromkeys(shard, filename))
+        if indexed:
+            (path / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": weight_map})
+            )
+        # This file is deliberately excluded by unindexed discovery.
+        mx.save_safetensors(
+            str(path / "consolidated.safetensors"), {key: mx.zeros_like(weights[key])}
+        )
+        loaded = dict(tree_flatten(load_model(path).parameters()))
+        assert loaded.keys() == weights.keys()
+        for name, expected in weights.items():
+            assert mx.array_equal(loaded[name], expected).item(), name
+
+    def test_index_ignores_unlisted_file(self, checkpoint):
+        path, weights, key = checkpoint
+        mx.save_safetensors(str(path / "model.safetensors"), weights)
+        mx.save_safetensors(
+            str(path / "extra.safetensors"), {key: mx.zeros_like(weights[key])}
+        )
+        (path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": dict.fromkeys(weights, "model.safetensors")})
+        )
+        loaded = dict(tree_flatten(load_model(path).parameters()))
+        for name, expected in weights.items():
+            assert mx.array_equal(loaded[name], expected).item(), name
+
+    @pytest.mark.parametrize("indexed", [False, True])
+    def test_releases_fp8_source_before_installing_weights(self, checkpoint, indexed):
+        path, weights, key = checkpoint
+        config_path = path / "config.json"
+        config = json.loads(config_path.read_text())
+        config["quantization_config"] = {
+            "quant_method": "compressed-tensors",
+            "format": "float-quantized",
+        }
+        config_path.write_text(json.dumps(config))
+        weights[key] = mx.zeros(weights[key].shape, dtype=mx.uint8)
+        weights[key + "_scale"] = mx.ones((weights[key].shape[0], 1), dtype=mx.bfloat16)
+        filename = "model.safetensors"
+        mx.save_safetensors(str(path / filename), weights)
+        if indexed:
+            (path / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": dict.fromkeys(weights, filename)})
+            )
+
+        source = None
+
+        def track_source(filename):
+            nonlocal source
+            shard = _load_safetensors(filename)
+            source = weakref.ref(shard[key])
+            return shard
+
+        released_at_install = []
+
+        def record_lifetime(event):
+            if event["stage"] == "installing_weights":
+                released_at_install.append(source() is None)
+
+        with patch("mlx_vlm.utils._load_safetensors", new=track_source):
+            load_model(path, progress_callback=record_lifetime)
+        assert released_at_install == [True]
 
 
 class _CheckpointConfig:
