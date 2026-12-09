@@ -9,7 +9,7 @@ from typing import List, Optional, Tuple
 import mlx.core as mx
 import mlx.nn as nn
 
-from ..base import InputEmbeddingsFeatures, masked_scatter
+from ..base import InputEmbeddingsFeatures, masked_scatter_mlx
 from .config import ModelConfig, VisionConfig
 from .language import LanguageModel
 from .vision import VisionModel
@@ -57,11 +57,12 @@ class Model(nn.Module):
         image_token_id = self.config.image_token_id
         video_token_id = self.config.video_token_id
         is_image = (input_ids == image_token_id) | (input_ids == video_token_id)
-        mask_expanded = mx.expand_dims(is_image, -1)
-        mask_expanded = mx.repeat(mask_expanded, inputs_embeds.shape[-1], axis=-1)
 
-        merged = masked_scatter(
-            inputs_embeds, mask_expanded, hidden_states.astype(inputs_embeds.dtype)
+        merged = masked_scatter_mlx(
+            inputs_embeds,
+            is_image,
+            hidden_states.astype(inputs_embeds.dtype),
+            allow_truncation=True,
         )
         # The generate dispatch consumes `.inputs_embeds` — a bare array is our internal shape,
         # InputEmbeddingsFeatures is the mlx-vlm interface.

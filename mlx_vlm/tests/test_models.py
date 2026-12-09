@@ -4910,6 +4910,58 @@ def test_gemma4_modelopt_awq_strict_load_and_forward(tmp_path):
     assert mx.allclose(decoded, expected[:, 2:], atol=2e-5, rtol=2e-4).item()
 
 
+def test_mage_vl_masked_scatter_compiles_after_prompt_truncation():
+    from mlx_vlm.models.mage_vl import Model, ModelConfig
+    from mlx_vlm.models.mage_vl.mage_vl import _positions_from_grid
+
+    config = ModelConfig.from_dict(model_case("mage_vl_cowork")["config"])
+    model = Model(config)
+    positions = _positions_from_grid([(1, 2, 6)], config.vision_config)
+    pixels = mx.arange(12 * 12, dtype=mx.float32).reshape(12, 12) / 100
+
+    @mx.compile
+    def embed(ids, pixels, positions):
+        return model.get_input_embeddings(
+            ids, pixels, patch_positions=positions
+        ).inputs_embeds
+
+    features = model.vision_tower(pixels, positions, [])
+    # The processor can truncate anywhere within the three-placeholder block.
+    for tokens in ([1, 60, 61, 60], [1, 60, 61], [1, 60], [1]):
+        ids = mx.array([tokens])
+        text = model.language_model.model.embed_tokens(ids[:, :1])
+        expected = mx.concatenate([text, features[None, : len(tokens) - 1]], axis=1)
+        actual = embed(ids, pixels, positions)
+        assert mx.allclose(actual, expected, atol=1e-5)
+
+
+@pytest.mark.parametrize("n_features", [1, 2, 3])
+def test_muse_glimmer_masked_scatter_checks_image_and_video_tokens(n_features):
+    from mlx_vlm.models.muse_glimmer import Model
+
+    ids = mx.array([[1, 7, 8]])
+    embeds = mx.zeros((1, 3, 4))
+    language = NS(embed_tokens=lambda ids: embeds, embed_norm=nn.Identity())
+    model = NS(
+        config=NS(image_token_id=7, video_token_id=8),
+        language_model=NS(model=language),
+    )
+    features = mx.arange(n_features * 4).reshape(n_features, 4).astype(mx.float32)
+
+    def merge():
+        return Model.get_input_embeddings(
+            model, ids, pixel_values=mx.zeros((1,)), cached_image_features=features
+        ).inputs_embeds
+
+    if n_features == 2:
+        assert mx.array_equal(
+            merge(), mx.concatenate([embeds[:, :1], features[None]], axis=1)
+        )
+    else:
+        with pytest.raises(ValueError, match=f"tokens=2, features={n_features}"):
+            merge()
+
+
 def test_gemma3_can_preserve_caller_supplied_embedding_scale():
     case = next(case for case in DATA["cases"] if case["module"] == "gemma3")
     module = importlib.import_module(f"mlx_vlm.models.{case['module']}.language")

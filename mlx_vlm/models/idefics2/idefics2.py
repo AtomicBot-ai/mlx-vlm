@@ -246,8 +246,7 @@ class Model(nn.Module):
         special_image_mask = mx.broadcast_to(special_image_mask, inputs_embeds.shape)
 
         n_image_features = image_features.shape[0]
-        n_image_mask_elements = special_image_mask.sum()
-        if n_image_mask_elements != image_features.size:
+        if n_image_tokens.item() * inputs_embeds.shape[-1] != image_features.size:
             raise ValueError(
                 f"Image features and image tokens do not match: tokens: {n_image_tokens}, features {n_image_features}"
             )

@@ -51,13 +51,14 @@ class Model(nn.Module):
             )
 
         image_mask = input_ids == self.config.image_token_id
-        image_mask = mx.broadcast_to(image_mask[..., None], inputs_embeds.shape)
-        if int(image_mask.sum().item()) != image_features.size:
+        n_image_tokens = image_mask.sum().item()
+        if n_image_tokens * inputs_embeds.shape[-1] != image_features.size:
             raise ValueError(
                 "Image features and image tokens do not match: "
-                f"tokens: {int(image_mask.sum().item()) // inputs_embeds.shape[-1]}, "
+                f"tokens: {n_image_tokens}, "
                 f"features: {image_features.shape[0]}"
             )
+        image_mask = mx.broadcast_to(image_mask[..., None], inputs_embeds.shape)
         inputs_embeds = masked_scatter(inputs_embeds, image_mask, image_features)
         visual_pos_masks = image_mask[..., 0]
         if deepstack_visual_embeds is not None:

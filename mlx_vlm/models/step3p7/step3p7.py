@@ -87,12 +87,13 @@ class Model(nn.Module):
         if vision_embeddings is None:
             return InputEmbeddingsFeatures(inputs_embeds=inputs_embeds)
         image_features = mx.concatenate(vision_embeddings, axis=0)
-        image_mask = (input_ids == self.config.image_token_index)[..., None]
-        image_mask = mx.broadcast_to(image_mask, inputs_embeds.shape)
-        if image_mask.sum() != image_features.size:
+        image_mask = input_ids == self.config.image_token_index
+        n_image_tokens = image_mask.sum().item()
+        if n_image_tokens * inputs_embeds.shape[-1] != image_features.size:
             raise ValueError(
-                f"Image features and image tokens do not match: tokens={int(image_mask.sum().item())}, features={image_features.shape[0]}"
+                f"Image features and image tokens do not match: tokens={n_image_tokens}, features={image_features.shape[0]}"
             )
+        image_mask = mx.broadcast_to(image_mask[..., None], inputs_embeds.shape)
         inputs_embeds = masked_scatter(inputs_embeds, image_mask, image_features)
         return InputEmbeddingsFeatures(inputs_embeds=inputs_embeds)
 

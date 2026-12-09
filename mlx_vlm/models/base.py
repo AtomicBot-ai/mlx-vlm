@@ -75,10 +75,55 @@ def masked_scatter(
     # One column of the broadcast mask marks whole token rows.
     image_token_mask = image_mask_expanded[..., 0].reshape(-1)
     image_positions = mx.array(np.where(image_token_mask)[0], mx.uint32)
-    final_embedding_rows[image_positions] = scaled_image_features.reshape(
-        -1, hidden_size
-    )
+    feature_rows = scaled_image_features.reshape(-1, hidden_size)
+    if image_positions.size != feature_rows.shape[0]:
+        raise ValueError(
+            "Image features and image tokens do not match: "
+            f"tokens={image_positions.size}, features={feature_rows.shape[0]}"
+        )
+    if image_positions.size:
+        final_embedding_rows[image_positions] = feature_rows
     return final_embedding_rows.reshape(final_embedding_shape)
+
+
+def masked_scatter_mlx(
+    embeddings: mx.array,
+    token_mask: mx.array,
+    features: mx.array,
+    *,
+    allow_truncation: bool = False,
+) -> mx.array:
+    """Scatter packed feature rows using a token mask without a host read.
+
+    By default the caller must have checked that the feature and token counts
+    match. Mage-VL allows tokenization to truncate the image block.
+    """
+    width = embeddings.shape[-1]
+    rows = embeddings.reshape(-1, width)
+    count = features.shape[0]
+    features = features.reshape(count, width)
+    token_mask = token_mask.reshape(-1)
+    if token_mask.size == 0:
+        return rows.reshape(embeddings.shape)
+
+    if allow_truncation:
+        # Apply MLX's boolean assignment to one integer per token. It consumes
+        # the available source prefix, including when truncation removed every
+        # placeholder, without scanning a (tokens, hidden) mask.
+        feature_ids = mx.full(token_mask.shape, count, dtype=mx.uint32)
+        feature_ids[token_mask] = mx.arange(count, dtype=mx.uint32)
+        # Matched rows sort first in feature order. Fill any remaining slots
+        # with their original embeddings so every scatter index is unique.
+        positions = mx.argsort(feature_ids)[:count]
+        features = mx.where(
+            (feature_ids[positions] != count)[:, None],
+            features[: positions.size],
+            rows[positions],
+        )
+    else:
+        positions = mx.searchsorted(mx.cumsum(token_mask), mx.arange(1, count + 1))
+    rows[positions] = features
+    return rows.reshape(embeddings.shape)
 
 
 @dataclass
