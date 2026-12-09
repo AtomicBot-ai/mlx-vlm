@@ -31,12 +31,13 @@ from .load_progress import (
     evaluate_model,
 )
 from .models.base import BaseImageProcessor
+from .quant_utils import _quantization_for_module_path
 from .quantization.checkpoint import (
     merge_quantization_configs,
     transform_quantized_weights,
 )
 from .quantization.nvfp4 import replace_scaled_quantized_linears
-from .quantization.one_bit import _quantization_for_path, replace_one_bit_modules
+from .quantization.one_bit import replace_one_bit_modules
 from .tokenizer_utils import load_tokenizer
 from .trainer.peft.utils import apply_lora_layers
 
@@ -318,33 +319,6 @@ def get_model_and_args(
     msg = f"Model type {model_type} not supported. Error: {last_err}"
     logging.error(msg)
     raise ValueError(msg)
-
-
-def _quantization_path_aliases(
-    path: str, model: Optional[nn.Module] = None
-) -> Tuple[str, ...]:
-    """Return checkpoint quantization keys that may refer to a module path."""
-    aliases = [path]
-    if path.startswith("language_model."):
-        aliases.append(path[len("language_model.") :])
-
-    model_aliases = getattr(model, "quantization_path_aliases", None)
-    if callable(model_aliases):
-        aliases.extend(model_aliases(path))
-
-    return tuple(dict.fromkeys(aliases))
-
-
-def _quantization_for_module_path(
-    quantization: dict, path: str, model: Optional[nn.Module] = None
-) -> Optional[dict]:
-    for alias in _quantization_path_aliases(path, model):
-        value = quantization.get(alias)
-        if isinstance(value, dict):
-            return value
-        if value is False:
-            return {}
-    return None
 
 
 def _drop_modules_without_weights(
@@ -742,7 +716,7 @@ def load_model_weights(
 
         def get_class_predicate(p, m):
             per_module_quantization = _quantization_for_module_path(
-                config["quantization"], p, model
+                quantization, p, model
             )
             # Skip legacy multimodal layers unless the checkpoint has quantized
             # tensors for this exact module.
@@ -756,9 +730,9 @@ def load_model_weights(
             module_quantization = (
                 per_module_quantization
                 if per_module_quantization is not None
-                else _quantization_for_path(config["quantization"], p)
+                else quantization
             )
-            if module_quantization.get("bits") == 1:
+            if module_quantization.get("bits", quantization["bits"]) == 1:
                 return False
             # Handle custom per-layer quantization, including aliases supplied
             # by the model.

@@ -10071,9 +10071,11 @@ def test_qwen3_vl_patch_embed_2d_sanitize():
     assert mx.array_equal(vision.sanitize({key: ncdhw})[key], sanitized[key])
 
 
-def test_qwen4_mlx_lm_layout_sanitize_and_load(tmp_path):
+@pytest.mark.parametrize("first_head_bits", [4, 1])
+def test_qwen4_mlx_lm_layout_sanitize_and_load(tmp_path, first_head_bits):
     from mlx_vlm.models.qwen4_exp.language import _find_nth_prime_after
     from mlx_vlm.models.qwen4_exp.qwen4_exp import _LM_FOLDED_NORMS
+    from mlx_vlm.quantization.one_bit import OneBitEmbedding
     from mlx_vlm.utils import _quantization_for_module_path
 
     mx.random.seed(11)
@@ -10114,16 +10116,30 @@ def test_qwen4_mlx_lm_layout_sanitize_and_load(tmp_path):
         offsets.append(offsets[-1] + size)
     table.shard_offsets = tuple(offsets)
 
+    head_prefix = "model.layers.0.ple.ple_embedding.ngram_embedding"
+    quantization = {"group_size": 32, "bits": 4, "mode": "affine"}
+    if first_head_bits == 1:
+        quantization[f"{head_prefix}.0"] = {
+            "group_size": 32,
+            "bits": 1,
+            "mode": "affine",
+        }
+
+    def quantize_reference(path, module):
+        if path == f"language_model.{head_prefix}.shards.0" and first_head_bits == 1:
+            return quantization[f"{head_prefix}.0"]
+        return (
+            "vision_tower" not in path
+            and not path.endswith("mlp.gate")
+            and hasattr(module, "to_quantized")
+            and module.weight.shape[-1] % 32 == 0
+        )
+
     nn.quantize(
         ref_model,
         group_size=32,
         bits=4,
-        class_predicate=lambda p, m: (
-            "vision_tower" not in p
-            and not p.endswith("mlp.gate")
-            and hasattr(m, "to_quantized")
-            and m.weight.shape[-1] % 32 == 0
-        ),
+        class_predicate=quantize_reference,
     )
 
     ref_weights = dict(tree_flatten(ref_model.parameters()))
@@ -10211,11 +10227,14 @@ def test_qwen4_mlx_lm_layout_sanitize_and_load(tmp_path):
 
     # 2) Full load_model roundtrip from disk with strict loading and forward parity.
     mx.save_safetensors(str(tmp_path / "model.safetensors"), lm_weights)
-    values["quantization"] = {"group_size": 32, "bits": 4, "mode": "affine"}
+    values["quantization"] = quantization
     (tmp_path / "config.json").write_text(json.dumps(values))
     loaded = load_model(tmp_path)
     shards = loaded.language_model.layers[0].ple.ple_embedding.ngram_embedding.shards
-    assert all(isinstance(shard, nn.QuantizedEmbedding) for shard in shards)
+    assert isinstance(
+        shards[0], OneBitEmbedding if first_head_bits == 1 else nn.QuantizedEmbedding
+    )
+    assert [shard.bits for shard in shards] == [first_head_bits, 4, 4, 4]
 
     ids = mx.array([[3, 5, 2, 7, 9]])
     expected_logits = ref_model.language_model(ids).logits
