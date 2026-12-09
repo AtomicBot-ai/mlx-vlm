@@ -3447,6 +3447,53 @@ def test_load_registered_native_drafter(
     equal(actual, dict(tree_flatten(standalone.parameters())))
 
 
+@parametrize("model_type", ["qwen4_moe", "qwen4_moe_text"])
+@parametrize(
+    "gate",
+    [{}, {"output_gate_type": None}, {"output_gate_type": "sigmoid"}],
+    ids=["missing-gate", "null-gate", "explicit-gate"],
+)
+def test_qwen4_moe_mtp_config_roundtrip(tmp_path, model_type, gate):
+    config = deepcopy(model_case(model_type)["config"])
+    text = config.get("text_config", config)
+    if model_type == "qwen4_moe":
+        # The target can infer the nested text type from its wrapper.
+        del text["model_type"]
+    del text["output_gate_type"]
+    text.update(gate)
+    text["rope_parameters"] = {"rope_type": "default", "rope_theta": 20000}
+    target_arch, _ = get_model_and_args(config)
+    target = target_arch.Model(target_arch.ModelConfig.from_dict(config))
+    expected = target.language_model.args
+    draft_arch = module("speculative.drafters.qwen4_exp_mtp")
+    reference = draft_arch.Model(draft_arch.ModelConfig(text_config=expected))
+    weights = dict(tree_flatten(reference.parameters()))
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"),
+        {"mtp." + key: value for key, value in weights.items()},
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    output = split_mtp(str(tmp_path), str(tmp_path / "draft"))
+    config_path = output / "config.json"
+    saved = json.loads(config_path.read_text())
+    assert saved["text_config"]["output_gate_type"] == expected.output_gate_type
+    assert saved["text_config"]["rope_parameters"] == expected.rope_parameters
+    assert saved["text_config"]["model_type"] == expected.model_type
+    for path in (tmp_path, output):
+        draft, kind = load_drafter(str(path))
+        assert kind == "mtp"
+        validate_drafter_compatibility(target, draft, kind)
+        assert draft.args.to_dict() == expected.to_dict()
+        equal(dict(tree_flatten(draft.parameters())), weights)
+
+    # Previously extracted heads can contain the unnormalized source config.
+    saved["text_config"] = dict(text, model_type=expected.model_type)
+    config_path.write_text(json.dumps(saved))
+    draft, _ = load_drafter(str(output))
+    assert draft.args.to_dict() == expected.to_dict()
+
+
 @parametrize("prefix", ["mtp.", "language_model.mtp.", "model.mtp."])
 @parametrize("quantize_down", [True, False])
 def test_load_bundled_qwen4_exp_mtp_per_layer_quantization(
