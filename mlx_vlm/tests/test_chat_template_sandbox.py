@@ -137,6 +137,29 @@ def test_loopcontrols_continue_is_supported():
     assert rendered == "13"
 
 
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{% set ns = namespace(_private=1) %}",
+        "{% set ns = namespace({'_private': 1}) %}",
+        "{% set ns = namespace() %}{% set ns._private = 1 %}",
+    ],
+    ids=["keyword", "mapping", "assignment"],
+)
+def test_namespace_rejects_private_names(template):
+    with pytest.raises(SecurityError, match="_private"):
+        render_chat_template(template)
+
+
+def test_namespace_preserves_public_fields_across_loop_iterations():
+    template = (
+        "{% set ns = namespace({'count': 0}, self='images') %}"
+        "{% for message in messages %}{% set ns.count = ns.count + 1 %}{% endfor %}"
+        "{{ ns.self }}={{ ns.count }}"
+    )
+    assert render_chat_template(template, messages=NORMAL_MESSAGES) == "images=2"
+
+
 @pytest.mark.parametrize("module_name,class_name", PROCESSOR_SPECS)
 def test_processors_render_normal_templates_identically(module_name, class_name):
     expected = Template(NORMAL_CHAT_TEMPLATE).render(

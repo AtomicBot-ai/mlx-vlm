@@ -20,8 +20,9 @@ def _get_chat_template_env():
     the same string as before.
 
     What the sandbox refuses, as transformers does: access to underscore
-    attributes, in-place mutation (``list.append``, ``dict.update`` and
-    similar), and ``range`` above 100000 items.
+    attributes, storing underscore-prefixed names on namespaces, in-place
+    mutation (``list.append``, ``dict.update`` and similar), and ``range``
+    above 100000 items.
     """
     global _CHAT_TEMPLATE_ENV
     if _CHAT_TEMPLATE_ENV is not None:
@@ -55,6 +56,24 @@ def _get_chat_template_env():
         def fromkeys(self, *args, **kwargs):
             return dict.fromkeys(*args, **kwargs)
 
+    def check_namespace_key(name):
+        if isinstance(name, str) and name.startswith("_"):
+            raise jinja2.exceptions.SecurityError(
+                f"Chat templates cannot set private namespace attribute {name!r}."
+            )
+
+    class TemplateNamespace(jinja2.utils.Namespace):
+        def __init__(self, /, *args, **kwargs):
+            # A positional-only receiver preserves namespace(self=...) as data.
+            attrs = dict(*args, **kwargs)
+            for name in attrs:
+                check_namespace_key(name)
+            super().__init__(attrs)
+
+        def __setitem__(self, name, value):
+            check_namespace_key(name)
+            super().__setitem__(name, value)
+
     def strftime_now(format):
         return datetime.now().strftime(format)
 
@@ -62,6 +81,7 @@ def _get_chat_template_env():
     env.globals["raise_exception"] = raise_exception
     env.globals["strftime_now"] = strftime_now
     env.globals["dict"] = TemplateDict()
+    env.globals["namespace"] = TemplateNamespace
     _CHAT_TEMPLATE_ENV = env
     return env
 
