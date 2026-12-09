@@ -4957,10 +4957,11 @@ PROMPT_WITH_TWO_IMAGES += [7, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, 8, 9]
 FIRST_IMAGE_POSITION = 2
 
 
-def gemma3_tiny_model(sliding_window=2):
+def gemma3_tiny_model(sliding_window=2, *, hidden_size=TINY_DEFAULTS["hidden_size"]):
     module = importlib.import_module("mlx_vlm.models.gemma3")
     text = TINY_DEFAULTS | dict(
         model_type="gemma3",
+        hidden_size=hidden_size,
         num_hidden_layers=2,
         intermediate_size=32,
         head_dim=8,
@@ -4981,7 +4982,6 @@ def gemma3_tiny_model(sliding_window=2):
         module,
         dict(
             model_type="gemma3",
-            hidden_size=16,
             image_token_index=IMAGE_TOKEN,
             text_config=text,
             vision_config=vision,
@@ -4991,6 +4991,24 @@ def gemma3_tiny_model(sliding_window=2):
     model = module.Model(config)
     mx.eval(model.parameters())
     return model
+
+
+@pytest.mark.parametrize("hidden_size", [2560, 3840, 5376])
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
+def test_gemma3_first_decoder_layer_receives_projected_image_features(
+    hidden_size, dtype
+):
+    model = gemma3_tiny_model(hidden_size=hidden_size)
+    model.set_dtype(dtype)
+    first_layer = MagicMock(wraps=model.layers[0])
+    model.layers[0] = first_layer
+    image_features = mx.ones((1, 4, hidden_size), dtype=dtype)
+    input_ids = mx.array([[1, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, 2]])
+
+    model(input_ids, mx.zeros((1, 3, 4, 4)), cached_image_features=image_features)
+
+    decoder_input = first_layer.call_args.args[0]
+    assert mx.allclose(decoder_input[:, 1:5], image_features).item()
 
 
 def gemma3_reference_masks(token_types, sliding_window):

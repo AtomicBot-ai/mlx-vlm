@@ -7,7 +7,7 @@ import numpy as np
 from ..base import InputEmbeddingsFeatures
 from . import processing_gemma3  # noqa: F401
 from .config import ModelConfig
-from .language import LanguageModel, RMSNorm
+from .language import LanguageModel, RMSNorm, embedding_scale
 from .vision import VisionModel
 
 
@@ -111,7 +111,7 @@ class Model(nn.Module):
             image_features = self.multi_modal_projector(hidden_state)
 
         final_inputs_embeds, _ = self.prepare_inputs_for_multimodal(
-            self.config.hidden_size,
+            self.config.text_config.hidden_size,
             self.config.pad_token_id,
             self.config.image_token_index,
             image_features,
@@ -134,7 +134,9 @@ class Model(nn.Module):
         _, _, embed_dim = image_features.shape
 
         batch_size, sequence_length = input_ids.shape
-        scaled_image_features = image_features / (hidden_size**0.5)
+        scaled_image_features = image_features / embedding_scale(
+            hidden_size, image_features.dtype
+        )
         final_embedding = mx.zeros((batch_size, sequence_length, embed_dim))
 
         pad_token_id = pad_token_id

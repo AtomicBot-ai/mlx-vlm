@@ -16,6 +16,11 @@ from ..rope_utils import initialize_rope
 from .config import TextConfig
 
 
+def embedding_scale(hidden_size: int, dtype: mx.Dtype) -> mx.array:
+    # Gemma 3 rounds the decoder scale to bfloat16 even for higher-precision inputs.
+    return mx.array(hidden_size**0.5, mx.bfloat16).astype(dtype)
+
+
 class RMSNorm(nn.Module):
     def __init__(self, dims: int, eps: float = 1e-5):
         super().__init__()
@@ -233,7 +238,7 @@ class Gemma3Model(nn.Module):
             h = inputs_embeds
 
         if embedded_tokens or self.scale_inputs_embeds:
-            h *= mx.array(self.config.hidden_size**0.5, mx.bfloat16).astype(h.dtype)
+            h *= embedding_scale(self.config.hidden_size, h.dtype)
 
         if cache is None:
             cache = [None] * len(self.layers)
