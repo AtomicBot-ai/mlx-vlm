@@ -8530,6 +8530,25 @@ class TestReranking:
             )
         fake.cache.assert_called_once_with("reranker", model_kind="reranker")
 
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_clears_mlx_cache(self, client, fails):
+        kwargs = (
+            dict(side_effect=ValueError("boom"))
+            if fails
+            else dict(return_value=([0.5], 1))
+        )
+        with (
+            _endpoint(),
+            patch.object(reranking, "score_documents", **kwargs),
+            patch.object(reranking.mx, "clear_cache") as clear_cache,
+        ):
+            response = client.post(
+                "/v1/rerank",
+                json=dict(query="query", documents=["document"], model="reranker"),
+            )
+        assert response.status_code == (400 if fails else 200)
+        clear_cache.assert_called_once_with()
+
     @pytest.mark.parametrize(
         "value,expected",
         [
