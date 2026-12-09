@@ -2,20 +2,11 @@ from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
-import numpy as np
 
-from ..base import InputEmbeddingsFeatures
+from ..base import InputEmbeddingsFeatures, masked_scatter
 from .config import ModelConfig
 from .language import LanguageModel
 from .vision import VisionModel
-
-
-def _masked_scatter(inputs_embeds, mask, image_features):
-    shape = inputs_embeds.shape
-    flat = inputs_embeds.reshape(-1)
-    idx = mx.array(np.where(mask.reshape(-1))[0], dtype=mx.uint32)
-    flat[idx] = image_features.reshape(-1)
-    return flat.reshape(shape)
 
 
 class Model(nn.Module):
@@ -96,13 +87,14 @@ class Model(nn.Module):
         if vision_embeddings is None:
             return InputEmbeddingsFeatures(inputs_embeds=inputs_embeds)
         image_features = mx.concatenate(vision_embeddings, axis=0)
-        image_mask = (input_ids == self.config.image_token_index)[..., None]
-        image_mask = mx.broadcast_to(image_mask, inputs_embeds.shape)
-        if image_mask.sum() != image_features.size:
+        image_mask = input_ids == self.config.image_token_index
+        n_image_tokens = image_mask.sum().item()
+        if n_image_tokens * inputs_embeds.shape[-1] != image_features.size:
             raise ValueError(
-                f"Image features and image tokens do not match: tokens={int(image_mask.sum().item())}, features={image_features.shape[0]}"
+                f"Image features and image tokens do not match: tokens={n_image_tokens}, features={image_features.shape[0]}"
             )
-        inputs_embeds = _masked_scatter(inputs_embeds, image_mask, image_features)
+        image_mask = mx.broadcast_to(image_mask[..., None], inputs_embeds.shape)
+        inputs_embeds = masked_scatter(inputs_embeds, image_mask, image_features)
         return InputEmbeddingsFeatures(inputs_embeds=inputs_embeds)
 
     def __call__(self, input_ids, pixel_values=None, mask=None, cache=None, **kwargs):

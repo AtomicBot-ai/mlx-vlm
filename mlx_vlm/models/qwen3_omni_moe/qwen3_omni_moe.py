@@ -14,24 +14,6 @@ from . import processing_qwen3_omni_moe  # noqa: F401
 from .config import ModelConfig
 
 
-def masked_scatter(
-    final_embedding: mx.array,
-    image_mask_expanded: mx.array,
-    scaled_image_features: mx.array,
-):
-    final_embedding_shape = final_embedding.shape
-    scaled_image_features_flattened = mx.flatten(scaled_image_features)
-    final_embedding_flattened = mx.flatten(final_embedding)
-    image_mask_expanded_flattened = mx.flatten(image_mask_expanded)
-
-    image_positions = mx.array(np.where(image_mask_expanded_flattened)[0], mx.uint32)
-    final_embedding_flattened[image_positions] = scaled_image_features_flattened
-
-    final_embedding = mx.reshape(final_embedding_flattened, final_embedding_shape)
-
-    return final_embedding
-
-
 class Model(nn.Module):
     def __init__(self, config: ModelConfig):
         super().__init__()
