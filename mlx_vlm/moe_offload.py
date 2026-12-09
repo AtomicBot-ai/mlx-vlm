@@ -143,11 +143,13 @@ def _native_quantization(build: str, config: dict) -> Optional[dict]:
     if source_quant is not None and source_quant.get("quant_method") != "modelopt":
         return None
     sidecar = os.path.join(build, "hf_quant_config.json")
-    if not os.path.exists(sidecar):
+    # A checkpoint's model_file can override a built-in with the same model_type.
+    # Repacking canonical tensors does not require importing checkpoint code.
+    if config.get("model_file") or not os.path.exists(sidecar):
         return None
     try:
         model_class, _ = get_model_and_args(config=dict(config))
-    except KeyError:
+    except (KeyError, ValueError):
         return None
     if not hasattr(getattr(model_class, "Model", None), "quantization_from_metadata"):
         return None
@@ -492,7 +494,7 @@ def repack(build: str, out: str, resident_shard_gb: float = 5.0) -> None:
                 dirs_exist_ok=True,
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
             )
-    if converted_quant is None:
+    if converted_quant is None and "quantization" not in config:
         converted_quant = _native_quantization(build, config)
     if converted_quant is not None:
         config["quantization"] = converted_quant

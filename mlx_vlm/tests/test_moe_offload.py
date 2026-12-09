@@ -10,7 +10,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
-from mlx_vlm.models import deepseek_v3, diffusion_gemma, laguna, minimax
+from mlx_vlm.models import deepseek_v3, diffusion_gemma, inkling2, laguna, minimax
 from mlx_vlm.models.diffusion_gemma.language import DecoderLayer as DiffusionGemmaLayer
 from mlx_vlm.models.diffusion_gemma.language import Experts as DiffusionGemmaExperts
 from mlx_vlm.models.hy_v4.fused_switch_glu import FusedSwitchGLU
@@ -534,7 +534,69 @@ def test_native_quantization_resolves_inkling2_sidecar(tmp_path):
     assert _native_quantization(str(build), fp8) is None
     no_hook = {**config, "model_type": "minimax_m2"}
     assert _native_quantization(str(build), no_hook) is None
+    unregistered = {**config, "model_type": "unregistered_moe"}
+    assert _native_quantization(str(build), unregistered) is None
     assert _native_quantization(str(tmp_path), config) is None
+
+
+@pytest.mark.parametrize("with_native_sidecar", [False, True])
+def test_repack_converted_inkling2_short_prefill(tmp_path, with_native_sidecar):
+    from mlx_vlm.generate.ar import generate_step
+
+    config = inkling2.ModelConfig(
+        text_config=inkling2.TextConfig(
+            hidden_size=64,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            vocab_size=128,
+            unpadded_vocab_size=128,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            swa_num_attention_heads=2,
+            swa_num_key_value_heads=1,
+            swa_head_dim=32,
+        ),
+        vision_config=inkling2.VisionConfig(
+            hidden_size=64, num_hidden_layers=0, projection_hidden_dim=64
+        ),
+    )
+    if with_native_sidecar:
+        _inkling2_sidecar(tmp_path / "build")
+    build, offload = _build_and_repack(tmp_path, inkling2.Model(config), config)
+    source_config = json.loads((build / "config.json").read_text())
+    offload_config = json.loads((offload / "config.json").read_text())
+    assert offload_config["quantization"] == source_config["quantization"]
+
+    prompt = mx.array([[1, 2, 3, 4, 5]])
+
+    def next_logprobs(path):
+        model = load_model(path)
+        _, logprobs = next(generate_step(prompt, model, None, None, max_tokens=1))
+        return logprobs
+
+    _assert_offload_parity(next_logprobs(build), next_logprobs(offload))
+
+
+def test_repack_custom_model_with_sidecar(tmp_path):
+    config = _deepseek_config()
+    build, offload = tmp_path / "build", tmp_path / "offload"
+    save_weights(build, deepseek_v3.Model(config))
+    source_config = {
+        **dataclasses.asdict(config),
+        "model_type": "custom_moe",
+        "model_file": "custom_model.py",
+    }
+    (build / "config.json").write_text(json.dumps(source_config))
+    (build / "custom_model.py").write_text(
+        "from mlx_vlm.models.deepseek_v3 import Model, ModelConfig\n"
+    )
+    (build / "hf_quant_config.json").write_text("{}")
+    repack(str(build), str(offload))
+
+    prompt = mx.array([[1, 2, 3]])
+    resident = load_model(build, trust_remote_code=True)(prompt).logits
+    offloaded = load_model(offload, trust_remote_code=True)(prompt).logits
+    _assert_offload_parity(resident, offloaded)
 
 
 def test_repack_rewrites_stale_source_weight_index(tmp_path):
