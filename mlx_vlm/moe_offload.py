@@ -53,7 +53,9 @@ def plan(tensor_names) -> dict:
     """
     resident, experts = [], {}
     for name in tensor_names:
-        if "shared_expert" in name:  # shared_expert / shared_experts -> resident
+        # shared_expert / shared_experts -> resident; so do bundled MTP heads
+        # ("mtp.layers.0..."), which reuse decoder layer numbers.
+        if "shared_expert" in name or "mtp." in name:
             resident.append(name)
             continue
         m = PEREXPERT_RE.match(name)
