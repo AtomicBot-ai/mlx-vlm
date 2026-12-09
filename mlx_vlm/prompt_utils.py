@@ -252,14 +252,9 @@ def _dots_ocr_role_text(model_type: str, role: str, content: Any) -> Union[str, 
     return None
 
 
-def _normalize_tool_message(message: Dict[str, Any], model_type: str) -> Dict[str, Any]:
+def _normalize_tool_message(message: Dict[str, Any]) -> Dict[str, Any]:
     """Copy a tool message and normalize fields consumed by chat templates."""
     normalized = dict(message)
-    text = _dots_ocr_role_text(
-        model_type, message.get("role", "user"), message.get("content")
-    )
-    if text is not None:
-        normalized["content"] = text
     tool_calls = normalized.get("tool_calls")
     if (
         normalized.get("role") == "assistant"
@@ -286,6 +281,16 @@ def _normalize_tool_message(message: Dict[str, Any], model_type: str) -> Dict[st
         normalized_calls.append(tool_call)
 
     normalized["tool_calls"] = normalized_calls
+    return normalized
+
+
+def _format_tool_message(message: Dict[str, Any], model_type: str) -> Dict[str, Any]:
+    normalized = _normalize_tool_message(message)
+    text = _dots_ocr_role_text(
+        model_type, normalized.get("role", "user"), normalized.get("content")
+    )
+    if text is not None:
+        normalized["content"] = text
     return normalized
 
 
@@ -1085,7 +1090,7 @@ def apply_chat_template(
         if isinstance(prompt, str):
             messages = [{"role": "user", "content": prompt}]
         elif isinstance(prompt, dict):
-            msg = _normalize_tool_message(prompt, model_type)
+            msg = _normalize_tool_message(prompt)
             msg["content"] = extract_text_from_content(msg.get("content", ""))
             messages = [msg]
         elif isinstance(prompt, list):
@@ -1096,7 +1101,7 @@ def apply_chat_template(
                 elif (role_content := _get_role_content(item)) is not None:
                     role, content = role_content
                     msg = (
-                        _normalize_tool_message(item, model_type)
+                        _normalize_tool_message(item)
                         if isinstance(item, dict)
                         else {"role": role}
                     )
@@ -1128,7 +1133,7 @@ def apply_chat_template(
         # Single dict prompt
         role = prompt.get("role", "user")
         if "tool_calls" in prompt or "tool_call_id" in prompt or role == "tool":
-            messages.append(_normalize_tool_message(prompt, model_type))
+            messages.append(_format_tool_message(prompt, model_type))
         else:
             messages.append(
                 get_message_json(
@@ -1196,7 +1201,7 @@ def apply_chat_template(
                     "tool_calls" in p or "tool_call_id" in p or role == "tool"
                 )
                 if has_tool_metadata:
-                    messages.append(_normalize_tool_message(p, model_type))
+                    messages.append(_format_tool_message(p, model_type))
                 else:
                     message = get_message_json(
                         model_type,
