@@ -274,15 +274,8 @@ class DistributedBatchScheduler:
         if values:
             self.worker.inference_validated_at = time.time()
 
-    def abort(self, error, generator, groups):
-        generator._load_error = error
-        queued, _ = generator._collect_pending_requests(active=True)
-        queues = [item.rqueue for item in [*self.pending.values(), *queued]]
-        queues += [
-            info["rqueue"] for _, rows in groups.values() for info in rows.values()
-        ]
-        for queue in queues:
-            queue.put(error)
-            queue.put(None)
+    def fail_pending(self, error):
+        for request in self.pending.values():
+            request.fail(error)
         self.pending.clear()
         self.signatures.clear()

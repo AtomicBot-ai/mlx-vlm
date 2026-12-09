@@ -2180,8 +2180,7 @@ class PromptProcessingBatch:
             for c in self.prompt_cache:
                 prepare = getattr(c, "prepare", None)
                 if not callable(prepare):
-                    self._apc_harvest_enabled = False
-                    self._release_apc_meta_blocks()
+                    # The admitting engine still owns the picks if construction fails.
                     raise RuntimeError(
                         "APC mixed prefill requires a prompt cache with prepare()"
                     )
@@ -2240,10 +2239,8 @@ class PromptProcessingBatch:
             list(self._finished_prompt_logits.values()),
             self._speculative_prefill.chunks,
         )
-        if self._apc_manager is not None and self._apc_meta:
-            meta = self._apc_meta[idx]
-            if meta is not None:
-                self._apc_manager.release(meta.get("apc_blocks", []))
+        if self._apc_meta:
+            self._release_apc_row(self._apc_meta[idx])
 
         for rows in (
             self.uids,
@@ -2280,12 +2277,15 @@ class PromptProcessingBatch:
                 axis = 1 if _is_mrope_position_ids_prompt_kwarg(key, value) else 0
                 self._prompt_kwargs[key] = mx.take(value, keep_arr, axis=axis)
 
+    def _release_apc_row(self, meta):
+        if self._apc_manager is not None and meta is not None:
+            blocks = meta.pop("apc_blocks", None)
+            if blocks:
+                self._apc_manager.release(blocks)
+
     def _release_apc_meta_blocks(self):
-        if self._apc_manager is None:
-            return
         for meta in self._apc_meta:
-            if meta is not None:
-                self._apc_manager.release(meta.get("apc_blocks", []))
+            self._release_apc_row(meta)
 
     def _apc_uses_checkpoints(self) -> bool:
         coordinator = getattr(self, "_apc_coordinator", None)
@@ -2705,7 +2705,7 @@ class PromptProcessingBatch:
                         # A third, full-prompt copy would evict the intermediate
                         # checkpoint from the default two-entry LRU. The guard
                         # checkpoint also serves conversation extensions.
-                        self._apc_manager.release(meta.get("apc_blocks", []))
+                        self._release_apc_row(meta)
                         continue
                     coordinator = getattr(self, "_apc_coordinator", None)
                     if coordinator is not None:
@@ -2715,7 +2715,6 @@ class PromptProcessingBatch:
                             batch_idx=batch_idx,
                             extra_hash=meta.get("extra_hash", 0),
                             skip_first_n_tokens=meta.get("prefix_len", 0),
-                            blocks_in_use=meta.get("apc_blocks", []),
                         )
                     elif self._apc_mode == "exact":
                         prompt_cache = self._apc_prompt_cache_for_store(batch_idx)
@@ -2725,7 +2724,6 @@ class PromptProcessingBatch:
                                 prompt_cache,
                                 extra_hash=meta.get("extra_hash", 0),
                             )
-                        self._apc_manager.release(meta.get("apc_blocks", []))
                     else:
                         _apc.commit_prefix_blocks(
                             self._apc_manager,
@@ -2734,14 +2732,12 @@ class PromptProcessingBatch:
                             batch_idx=batch_idx,
                             extra_hash=meta.get("extra_hash", 0),
                             skip_first_n_tokens=meta.get("prefix_len", 0),
-                            blocks_in_use=meta.get("apc_blocks", []),
                         )
+                    self._release_apc_row(meta)
             except Exception as e:
                 logger.warning("APC harvest failed during batched prefill: %s", e)
                 # Best effort — release any acquired prefix blocks.
-                for meta in self._apc_meta:
-                    if meta is not None:
-                        self._apc_manager.release(meta.get("apc_blocks", []))
+                self._release_apc_meta_blocks()
 
         self.uids = []
         self.prompt_cache = []
@@ -3343,6 +3339,12 @@ class BatchGenerator:
         return self._stream
 
     def close(self):
+        # A failed prefill may still own warm-prefix leases. Releasing them
+        # must not evaluate the failed prompt's MLX arrays.
+        prompt_batch = getattr(self, "_prompt_batch", None)
+        if prompt_batch is not None and getattr(self, "apc_manager", None) is not None:
+            prompt_batch._release_apc_meta_blocks()
+            self._prompt_batch = None
         if self._wire_stack is not None:
             self._wire_stack.close()
             self._wire_stack = None

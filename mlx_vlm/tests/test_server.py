@@ -2040,6 +2040,38 @@ def test_get_cached_model_omitted_adapter_inherits_loaded_adapter(monkeypatch):
     assert cache["adapter_path"] == "adapter-a"
 
 
+def test_get_cached_model_reloads_after_worker_exits(monkeypatch):
+    generators = []
+
+    def make(model_path, adapter_path=None, **kwargs):
+        resources = NS(), NS(), NS(model_type="qwen2_vl")
+        generator = NS(
+            model=resources[0],
+            processor=resources[1],
+            config=resources[2],
+            exited=False,
+            wait_until_ready=lambda: resources,
+            stop_and_join=MagicMock(),
+        )
+        generator.worker_exited = lambda: generator.exited
+        generators.append(generator)
+        return generator
+
+    monkeypatch.setattr(server._app_module, "ResponseGenerator", make)
+    monkeypatch.setattr(server._app_module._apc, "from_env", lambda *a, **kw: None)
+    _reset_runtime(monkeypatch, model_cache={})
+    first = server.get_cached_model("demo-model")
+    assert server.get_cached_model("demo-model")[0] is first[0]
+    assert len(generators) == 1
+
+    generators[0].exited = True
+    reloaded = server.get_cached_model("demo-model")
+    assert len(generators) == 2
+    assert reloaded[0] is generators[1].model
+    assert server.runtime.response_generator is generators[1]
+    generators[0].stop_and_join.assert_called_once_with()
+
+
 def test_unload_model_cache_group_resets_apc_around_generator_shutdown(monkeypatch):
     events = []
 
@@ -2201,6 +2233,7 @@ def _generator(**overrides):
         quantized_kv_start=server.DEFAULT_QUANTIZED_KV_START,
         top_logprobs_k=0,
         requests=Queue(),
+        _admission_lock=Lock(),
         _stop=False,
         _ready=Event(),
         _cancelled=set(),
@@ -7158,6 +7191,151 @@ class TestResponseGenerator:
         batch.apc.prepare_prefill.assert_called_with(1, prefill_step_size=3072)
         manager.close.assert_called_once_with()
 
+    def test_failed_batch_release_keeps_worker_alive(self, monkeypatch):
+        gen, batches = _worker_setup(monkeypatch)
+        original_step = gen._step
+        oom = RuntimeError("[METAL] Insufficient Memory")
+
+        def step(engine, active):
+            if engine is batches[0]:
+                # The cleanup after a failed prefill can fail the same way.
+                engine.remove = MagicMock(side_effect=oom)
+                engine.close = MagicMock()
+                raise oom
+            return original_step(engine, active)
+
+        gen._step = step
+        failed = _enqueue(gen, 1, max_tokens=1)
+        with _running(gen) as worker:
+            assert isinstance(failed.get(timeout=1), server.GenerationContext)
+            assert failed.get(timeout=1) is oom
+            assert failed.get(timeout=1) is None
+            _, tokens = _drain(_enqueue(gen, 2, max_tokens=1))
+            assert worker.is_alive()
+        assert len(tokens) == 1 and tokens[0].finish_reason == "length"
+        assert len(batches) == 2
+        batches[0].close.assert_called_once_with()
+
+    def test_worker_exit_during_preprocessing_rejects_request(self, monkeypatch):
+        gen = _ready_generator()
+        stop_worker = Event()
+        gen._run_impl = lambda: stop_worker.wait(5)
+        gen._thread = Thread(target=gen._run)
+        gen._thread.start()
+
+        def preprocess(*args, **kwargs):
+            stop_worker.set()
+            gen._thread.join(timeout=5)
+            assert gen.worker_exited()
+            return {"input_ids": mx.array([[1]])}
+
+        monkeypatch.setattr(gen, "_preprocess_request", preprocess)
+        # A late enqueue would otherwise leave this test waiting for context.
+        monkeypatch.setattr(gen.requests, "put", lambda _: pytest.fail("late enqueue"))
+        with pytest.raises(RuntimeError, match="worker stopped"):
+            gen.generate("hi", args=Args(max_tokens=1))
+
+    @pytest.mark.parametrize("resumable", [False, True])
+    def test_worker_exit_notifies_active_peer(self, monkeypatch, resumable):
+        gen, _ = _worker_setup(monkeypatch)
+        cancelled = _enqueue(gen)
+        session = sessions.InferenceSession() if resumable else None
+        peer = Queue()
+        gen.requests.put(
+            generation.QueuedGenerationRequest(
+                rqueue=peer,
+                raw_inputs={"request_id": 2},
+                prompt_tokens=1,
+                args=Args(),
+                session=session,
+            )
+        )
+
+        def cancel_first_row(engine, active):
+            gen._cancel(next(iter(active)))
+            engine.remove = Mock(side_effect=RuntimeError("cancellation failed"))
+
+        gen._step = cancel_first_row
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            worker = pool.submit(gen._run)
+            with pytest.raises(RuntimeError, match="cancellation failed"):
+                worker.result(timeout=5)
+        for queue in (cancelled, peer):
+            assert isinstance(queue.get_nowait(), server.GenerationContext)
+        assert isinstance(cancelled.get_nowait(), RuntimeError)
+        assert cancelled.get_nowait() is None
+        if resumable:
+            with pytest.raises(ValueError, match="worker stopped"):
+                next(session.reader(timeout=1))
+        else:
+            assert isinstance(peer.get_nowait(), RuntimeError)
+            assert peer.get_nowait() is None
+
+    def test_resume_after_peer_discards_failed_engine(self, monkeypatch):
+        gen, batches = _worker_setup(monkeypatch, steps=2)
+        session = sessions.InferenceSession()
+        context = Queue()
+        gen.requests.put(
+            generation.QueuedGenerationRequest(
+                rqueue=context,
+                raw_inputs={"request_id": 1},
+                prompt_tokens=1,
+                args=Args(max_tokens=2, temperature=0),
+                session=session,
+            )
+        )
+        peer = _enqueue(gen, 2, max_tokens=2, temperature=0)
+        original_step = gen._step
+
+        def suspend(engine, uid):
+            return uid, engine.active.pop(uid)
+
+        def resume(engine, checkpoint):
+            uid, step = checkpoint
+            engine.active[uid] = step
+
+        monkeypatch.setattr(_Batch, "suspend", suspend, raising=False)
+        monkeypatch.setattr(_Batch, "resume", resume, raising=False)
+        monkeypatch.setattr(generation.BatchGenerator, "discard", Mock(), raising=False)
+
+        def step(engine, active):
+            if engine is batches[0]:
+                if not session.paused:
+                    original_step(engine, active)
+                    session.pause(session.lease)
+                    return
+                engine.remove = Mock(side_effect=RuntimeError("removal failed"))
+                raise RuntimeError("prefill failed")
+            original_step(engine, active)
+
+        gen._step = step
+        with _running(gen):
+            uid = context.get(timeout=2).uid
+            _, peer_outputs = _drain(peer)
+            assert str(peer_outputs[-1]) == "prefill failed"
+            lease = session.claim()
+            tokens = list(session.reader(lease=lease, timeout=2))
+        assert [token.token for token in tokens] == [uid * 10, uid * 10 + 1]
+        assert tokens[-1].finish_reason == "length"
+        assert len(batches) == 2
+        assert batches[1].kwargs["greedy_sampling"] is True
+        assert not batches[1].inserted
+
+    def test_worker_exit_answers_queued_requests(self):
+        gen = _generator()
+        gen._run_impl = MagicMock(side_effect=RuntimeError("worker failed"))
+        queue = _enqueue(gen, max_tokens=1)
+        # _run clears the calling thread's MLX streams, so keep it off this one.
+        worker = Thread(target=lambda: pytest.raises(RuntimeError, gen._run))
+        worker.start()
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+        gen._run_impl.assert_called_once_with()
+        error = queue.get(timeout=1)
+        assert isinstance(error, RuntimeError)
+        assert "generation worker stopped" in str(error)
+        assert queue.get(timeout=1) is None
+
     def test_new_sampler_recreates_idle_batch(self, monkeypatch):
         gen, batches = _worker_setup(monkeypatch, idle=True)
         gen._make_sampler = lambda args: f"sampler-{args.temperature}"
@@ -9220,8 +9398,7 @@ def test_invalid_apc_values_are_rejected_without_reload(settings_client, name, v
 def test_generation_worker_closes_disk_after_final_store(tmp_path, fail):
     disk = apc.DiskBlockStore(tmp_path)
     manager = apc.APCManager(num_blocks=1, disk=disk)
-    generator = server.ResponseGenerator.__new__(server.ResponseGenerator)
-    generator.apc_manager = manager
+    generator = _generator(apc_manager=manager)
 
     def finish_request():
         cache = KVCache()
