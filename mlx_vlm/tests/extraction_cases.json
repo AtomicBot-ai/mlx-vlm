@@ -625,6 +625,43 @@
         "slat_steps": 2
       },
       "checks": ["registry_and_config"]
+    },
+    {
+      "id": "smolvla",
+      "module": "smolvla",
+      "config": {
+        "text_config": {
+          "model_type": "llama",
+          "hidden_size": 64,
+          "intermediate_size": 128,
+          "num_attention_heads": 4,
+          "num_key_value_heads": 2,
+          "head_dim": 16,
+          "num_hidden_layers": 4,
+          "vocab_size": 128,
+          "rms_norm_eps": 1e-05
+        },
+        "vision_config": {
+          "model_type": "smolvlm_vision",
+          "hidden_size": 32,
+          "num_attention_heads": 2,
+          "num_hidden_layers": 2,
+          "intermediate_size": 64,
+          "image_size": 64,
+          "patch_size": 8
+        },
+        "scale_factor": 4,
+        "resize_imgs_with_padding": [64, 64],
+        "num_vlm_layers": 4,
+        "chunk_size": 8,
+        "n_action_steps": 4,
+        "tokenizer_max_length": 8,
+        "num_steps": 4,
+        "image_features": ["observation.images.top", "observation.images.wrist"],
+        "state_dim": 5,
+        "action_dim": 4
+      },
+      "checks": ["registry_and_config", "checkpoint"]
     }
   ],
   "shared_configs": {

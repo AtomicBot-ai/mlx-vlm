@@ -116,6 +116,7 @@ Some models have detailed documentation with prompt formats, examples, and best 
 | Idol (image to 3D Gaussian splats) | [Docs](mlx_vlm/models/idol/README.md) |
 | Depth Pro 2 (image and video depth) | [Docs](mlx_vlm/models/depth_pro_2/README.md) · [S](https://huggingface.co/nativ-community/DepthPro2-S) · [B](https://huggingface.co/nativ-community/DepthPro2-B) · [L](https://huggingface.co/nativ-community/DepthPro2-L) · [H+](https://huggingface.co/nativ-community/DepthPro2-H) |
 | Omoikane (text) | [Docs](mlx_vlm/models/omoikane/README.md) |
+| SmolVLA (robot actions) | [Docs](mlx_vlm/models/smolvla/README.md) |
 
 ## Installation
 
