@@ -20,6 +20,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+import weakref
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict
 from fnmatch import fnmatchcase
@@ -5522,6 +5523,43 @@ class TestUnindexedCheckpointWeights:
         loaded = dict(tree_flatten(load_model(path).parameters()))
         for name, expected in weights.items():
             assert mx.array_equal(loaded[name], expected).item(), name
+
+    @pytest.mark.parametrize("indexed", [False, True])
+    def test_releases_fp8_source_before_installing_weights(self, checkpoint, indexed):
+        path, weights, key = checkpoint
+        config_path = path / "config.json"
+        config = json.loads(config_path.read_text())
+        config["quantization_config"] = {
+            "quant_method": "compressed-tensors",
+            "format": "float-quantized",
+        }
+        config_path.write_text(json.dumps(config))
+        weights[key] = mx.zeros(weights[key].shape, dtype=mx.uint8)
+        weights[key + "_scale"] = mx.ones((weights[key].shape[0], 1), dtype=mx.bfloat16)
+        filename = "model.safetensors"
+        mx.save_safetensors(str(path / filename), weights)
+        if indexed:
+            (path / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": dict.fromkeys(weights, filename)})
+            )
+
+        source = None
+
+        def track_source(filename):
+            nonlocal source
+            shard = _load_safetensors(filename)
+            source = weakref.ref(shard[key])
+            return shard
+
+        released_at_install = []
+
+        def record_lifetime(event):
+            if event["stage"] == "installing_weights":
+                released_at_install.append(source() is None)
+
+        with patch("mlx_vlm.utils._load_safetensors", new=track_source):
+            load_model(path, progress_callback=record_lifetime)
+        assert released_at_install == [True]
 
 
 class _CheckpointConfig:

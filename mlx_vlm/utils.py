@@ -514,6 +514,8 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
                     )
                 weight_sources[key] = wf
         weights.update(shard_weights)
+        # Let conversion release source tensors as it replaces them in weights.
+        del shard_weights
         report(
             "loading_checkpoint",
             completed_files=index + 1,
