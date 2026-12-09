@@ -1354,10 +1354,16 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             self.ngram_embedding = QuantizedMMapNGramEmbedding(
                 manifest, cache_rows=config.ple_storage.get("cache_rows")
             )
-            if self.ngram_embedding.row_count != padded_vocab_size:
+            # Per-head tables end at the last prime-sized vocabulary. Native
+            # equal-sized shards include padding after that final head.
+            if self.ngram_embedding.row_count not in (
+                total_vocab_size,
+                padded_vocab_size,
+            ):
                 raise ValueError(
                     "external PLE row count does not match model configuration: "
-                    f"{self.ngram_embedding.row_count} != {padded_vocab_size}"
+                    f"got {self.ngram_embedding.row_count}, expected {total_vocab_size} "
+                    f"or {padded_vocab_size} padded rows"
                 )
             row_width = embedding_dim // self.ngram_heads
             if self.ngram_embedding.row_width != row_width:

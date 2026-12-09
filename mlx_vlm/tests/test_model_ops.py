@@ -1834,6 +1834,38 @@ def _write_ple_checkpoint(path, shard_rows, quantization, width=160):
     return mx.concatenate(resident)
 
 
+@pytest.mark.parametrize(
+    "shard_rows",
+    [(5, 7), (8, 8), (5, 6), (7, 7)],
+    ids=["per-head", "padded", "truncated", "partial-padding"],
+)
+def test_qwen4_external_ple_vocab_size(tmp_path, shard_rows):
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpNGramEmbedding
+
+    source, view = tmp_path / "source", tmp_path / "view"
+    quantization = {"bits": 4, "group_size": 32, "mode": "affine"}
+    resident = _write_ple_checkpoint(source, shard_rows, quantization, width=32)
+    prepare_external_ple_model(source, view)
+    config = SimpleNamespace(
+        ngram_size=2,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=5,
+        make_ngram_vocab_size_divisible_by=8,
+        vocab_size=32,
+        seed=1234,
+        eos_token_id=2,
+        ple_storage={"manifest": view / "ple-store.json"},
+    )
+    # The two prime head sizes are 5 and 7. Native shards pad the total to 16.
+    if sum(shard_rows) not in (12, 16):
+        with pytest.raises(ValueError, match="external PLE row count"):
+            Qwen4ExpNGramEmbedding(config, 64, layer_idx=1, ple_layer_index=0)
+        return
+    embedding = Qwen4ExpNGramEmbedding(config, 64, layer_idx=1, ple_layer_index=0)
+    ids = mx.array([0, 4, 5, 11])
+    assert mx.array_equal(embedding.ngram_embedding(ids), resident[ids])
+
+
 @pytest.mark.parametrize("layout", ["safetensors_ranges", "interleaved_q4"])
 @pytest.mark.parametrize("bits", [1, 2, 3, 4, 5, 6, 8])
 def test_qwen4_exp_external_ple_matches_resident_dequantization(tmp_path, bits, layout):
