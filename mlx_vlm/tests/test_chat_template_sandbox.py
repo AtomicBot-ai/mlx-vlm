@@ -83,10 +83,31 @@ def test_chat_template_env_is_sandboxed():
     assert isinstance(_get_chat_template_env(), ImmutableSandboxedEnvironment)
 
 
-def test_tojson_raise_exception_and_strftime_now_keep_working():
-    assert (
-        render_chat_template("{{ data|tojson }}", data={"a": "<b>"}) == '{"a": "<b>"}'
+# Block tags on their own lines and ``tojson`` are where a different
+# environment configuration would change the rendered prompt.
+MULTILINE_CHAT_TEMPLATE = (
+    "{% for message in messages %}\n"
+    "{% if message['role'] == 'user' %}\n"
+    "  User: {{ message['content'] }}\n"
+    "{% endif %}\n"
+    "{% endfor %}\n"
+    "{{ tools|tojson }}"
+)
+
+MULTILINE_CONTEXT = {
+    "messages": NORMAL_MESSAGES,
+    "tools": {"name": "<lookup>", "note": "a & 'b'"},
+}
+
+
+def test_whitespace_and_tojson_render_identically():
+    expected = Template(MULTILINE_CHAT_TEMPLATE).render(**MULTILINE_CONTEXT)
+    assert render_chat_template(MULTILINE_CHAT_TEMPLATE, **MULTILINE_CONTEXT) == (
+        expected
     )
+
+
+def test_raise_exception_and_strftime_now_are_available():
     with pytest.raises(TemplateError, match="boom"):
         render_chat_template('{{ raise_exception("boom") }}')
     assert render_chat_template(

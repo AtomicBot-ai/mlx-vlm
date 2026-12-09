@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from datetime import datetime
 from typing import Any
 
@@ -12,9 +11,11 @@ _CHAT_TEMPLATE_ENV = None
 def _get_chat_template_env():
     """Return a shared sandboxed Jinja environment for chat templates.
 
-    Matches Hugging Face transformers: ``ImmutableSandboxedEnvironment`` with
-    ``trim_blocks`` / ``lstrip_blocks``, ``loopcontrols``, and the ``tojson``,
-    ``raise_exception``, and ``strftime_now`` helpers.
+    ``ImmutableSandboxedEnvironment`` with the ``loopcontrols`` extension and
+    the ``raise_exception`` and ``strftime_now`` helpers that Hugging Face
+    transformers also provides. Whitespace handling and the ``tojson`` filter
+    are left at Jinja's defaults, so a template that rendered before renders
+    to the same string now.
     """
     global _CHAT_TEMPLATE_ENV
     if _CHAT_TEMPLATE_ENV is not None:
@@ -29,25 +30,10 @@ def _get_chat_template_env():
     def raise_exception(message):
         raise jinja2.exceptions.TemplateError(message)
 
-    def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
-        # Override Jinja's HTML-escaping tojson, matching Hugging Face transformers.
-        return json.dumps(
-            x,
-            ensure_ascii=ensure_ascii,
-            indent=indent,
-            separators=separators,
-            sort_keys=sort_keys,
-        )
-
     def strftime_now(format):
         return datetime.now().strftime(format)
 
-    env = ImmutableSandboxedEnvironment(
-        trim_blocks=True,
-        lstrip_blocks=True,
-        extensions=["jinja2.ext.loopcontrols"],
-    )
-    env.filters["tojson"] = tojson
+    env = ImmutableSandboxedEnvironment(extensions=["jinja2.ext.loopcontrols"])
     env.globals["raise_exception"] = raise_exception
     env.globals["strftime_now"] = strftime_now
     _CHAT_TEMPLATE_ENV = env
