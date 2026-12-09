@@ -2019,6 +2019,43 @@ def test_prompt_processing_requests_only_required_trailing_logits(
     assert gen_batch._next_tokens.tolist() == [row[-1] for row in input_ids]
 
 
+def test_failed_prefill_close_returns_block_leases(mock_model, mock_processor):
+    manager = apc_module.APCManager(num_blocks=2, block_size=4)
+    manager._memory_headroom = lambda: 1 << 40
+    prefix = list(range(8))
+    kv = [mx.ones((1, 1, len(prefix), 2)) for _ in mock_model.make_cache()]
+    blocks = manager.store_kv_blocks(prefix, kv, kv, extra_hash=42)
+    manager.release(blocks)
+    engine = BatchGenerator(
+        mock_model, mock_processor, apc_manager=manager, manage_wired_limit=False
+    )
+    (uid,) = engine.insert(
+        [list(range(12))],
+        prompt_kwargs=[
+            {"_apc_semantic_hash": 42, "inputs_embeds": mx.ones((1, 12, 4))}
+        ],
+    )
+    with (
+        patch.object(
+            ar_module.PromptProcessingBatch,
+            "prompt_step",
+            side_effect=RuntimeError("prefill failed"),
+        ),
+        pytest.raises(RuntimeError, match="prefill failed"),
+    ):
+        engine.prefill_step()
+    assert [block.ref_cnt for block in blocks] == [1, 1]
+    with patch.object(mx, "eval", side_effect=RuntimeError("removal failed")):
+        with pytest.raises(RuntimeError, match="removal failed"):
+            engine.remove(uid)
+        engine.close()
+        engine.close()
+    assert [block.ref_cnt for block in blocks] == [0, 0]
+    replacement = manager.store_kv_blocks(list(range(8, 16)), kv, kv)
+    assert {id(block) for block in replacement} == {id(block) for block in blocks}
+    manager.release(replacement)
+
+
 def test_precomputed_semantic_hash_reuses_actual_growing_apc_prefix():
     manager = apc_module.APCManager(num_blocks=4, block_size=4)
     manager.exact_cache_guard_tokens = 1
