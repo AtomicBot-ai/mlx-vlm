@@ -102,6 +102,13 @@ def kv_quant_fingerprint(
     return descriptor
 
 
+def kv_bits_for_model(model, kv_bits):
+    language_model = getattr(model, "language_model", model)
+    return (
+        kv_bits if getattr(language_model, "supports_kv_quantization", True) else None
+    )
+
+
 def from_legacy(
     kv_bits: Optional[float],
     kv_quant_scheme: Optional[str] = None,

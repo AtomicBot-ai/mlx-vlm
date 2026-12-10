@@ -64,6 +64,57 @@ def _assert_fields(actual, **expected):
     assert {key: actual[key] for key in expected} == expected
 
 
+@pytest.mark.parametrize("trust_remote_code", [False, True])
+def test_chat_cli_forwards_checkpoint_trust(monkeypatch, trust_remote_code):
+    argv = ["mlx_vlm.chat", "--model", "chat"]
+    if trust_remote_code:
+        argv.append("--trust-remote-code")
+    monkeypatch.setattr(sys, "argv", argv)
+    with (
+        patch.object(chat, "load", return_value=(object(), object())) as load,
+        patch.object(chat.MLXVisionChat, "chat_loop", autospec=True) as chat_loop,
+    ):
+        chat.main()
+    load.assert_called_once_with("chat", trust_remote_code=trust_remote_code)
+    session = chat_loop.call_args.args[0]
+    assert "trust_remote_code" not in session.stream_kwargs
+
+
+@pytest.mark.parametrize("trust_remote_code", [False, True])
+def test_chat_ui_forwards_checkpoint_trust_on_model_switch(
+    monkeypatch, trust_remote_code
+):
+    import runpy
+
+    argv = ["mlx_vlm.chat_ui", "--model", "initial"]
+    if trust_remote_code:
+        argv.append("--trust-remote-code")
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setitem(sys.modules, "gradio", MagicMock())
+    with (
+        patch("mlx_vlm.load", return_value=(object(), object())) as load,
+        patch("mlx_vlm.utils.load_config", return_value={}),
+        patch("mlx_vlm.utils.load_image_processor", return_value=None) as image,
+        patch("huggingface_hub.scan_cache_dir"),
+    ):
+        ui = runpy.run_module("mlx_vlm.chat_ui")
+        load.side_effect = [ValueError("model load refused"), (object(), object())]
+        status, _ = ui["load_model_by_name"]("unavailable")
+        assert "model load refused" in status
+        assert ui["state"].current_model_name is None
+        ui["load_model_by_name"]("selected")
+        assert ui["state"].current_model_name == "selected"
+    assert load.call_args_list == [
+        call(name, trust_remote_code=trust_remote_code)
+        for name in ("initial", "unavailable", "selected")
+    ]
+    expected = [
+        call(name, trust_remote_code=trust_remote_code)
+        for name in ("initial", "selected")
+    ]
+    assert image.call_args_list == expected
+
+
 def test_package_clears_main_thread_mlx_streams_at_exit(tmp_path):
     marker = tmp_path / "streams-cleared"
     script = """
@@ -94,14 +145,84 @@ import mlx_vlm
 def test_cli_boolean_and_thinking_flags(entrypoint, default):
     parser = _capture_parser(entrypoint)
     assert parser.parse_args([]).verbose is default
+    assert parser.parse_args([]).enable_thinking is None
     assert parser.parse_args([]).thinking_mode is None
     for flag, expected in [("--verbose", True), ("--no-verbose", False)]:
         assert parser.parse_args([flag]).verbose is expected
+    for flag, expected in [
+        ("--enable-thinking", True),
+        ("--no-enable-thinking", False),
+    ]:
+        assert parser.parse_args([flag]).enable_thinking is expected
     for mode in ("enabled", "disabled", "adaptive"):
         assert parser.parse_args(["--thinking-mode", mode]).thinking_mode == mode
     with pytest.raises(SystemExit) as error:
         parser.parse_args(["--thinking-mode", "invalid"])
     assert error.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [(None, None), ("--enable-thinking", True), ("--no-enable-thinking", False)],
+)
+def test_text_cli_preserves_thinking_default(flag, value):
+    args = _args(*([flag] if flag else []))
+    with _text_cli(args) as mocks:
+        dispatch.main()
+    for called in (mocks.apply_chat_template, mocks.generate):
+        kwargs = called.call_args.kwargs
+        if value is None:
+            assert "enable_thinking" not in kwargs
+        else:
+            assert kwargs["enable_thinking"] is value
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [(None, None), ("--enable-thinking", True), ("--no-enable-thinking", False)],
+)
+def test_chat_cli_preserves_thinking_default(flag, value):
+    with (
+        patch.object(sys, "argv", ["mlx_vlm.chat", *([flag] if flag else [])]),
+        patch.object(chat, "MLXVisionChat") as session,
+    ):
+        chat.main()
+    kwargs = session.call_args.kwargs
+    if value is None:
+        assert "enable_thinking" not in kwargs
+    else:
+        assert kwargs["enable_thinking"] is value
+
+
+@pytest.mark.parametrize("value", [None, True, False])
+def test_vision_chat_preserves_thinking_default(value):
+    kwargs = {} if value is None else {"enable_thinking": value}
+    with (
+        patch.object(
+            chat, "load", return_value=(NS(config=NS(model_type="demo")), NS())
+        ),
+        patch.object(chat, "Console"),
+        patch.object(chat, "rprint"),
+        patch.object(chat.MLXVisionChat, "print_help"),
+        patch.object(chat, "apply_chat_template", return_value="prompt") as template,
+        patch.object(chat, "stream_generate", return_value=[]) as generate,
+    ):
+        session = chat.MLXVisionChat(**kwargs)
+        session.generate_response()
+    for called in (template, generate):
+        if value is None:
+            assert "enable_thinking" not in called.call_args.kwargs
+        else:
+            assert called.call_args.kwargs["enable_thinking"] is value
+
+
+def test_server_prefill_budget_respects_worker_environment(monkeypatch):
+    from mlx_vlm.server.cli import main
+
+    monkeypatch.setenv("PREFILL_STEP_SIZE", "128")
+    parser = _capture_parser(main)
+    assert parser.parse_args([]).prefill_step_size == 128
+    assert parser.parse_args(["--prefill-step-size", "256"]).prefill_step_size == 256
 
 
 def test_cli_reasoning_effort_parsing():
@@ -543,8 +664,9 @@ def test_video_generation_cli(tmp_path, capsys, mode, image, last, workflow):
 
 @pytest.mark.parametrize("state_file", [False, True])
 @pytest.mark.parametrize("questions_file", [False, True])
+@pytest.mark.parametrize("trust_remote_code", [False, True])
 def test_decision_cli_routes_inputs_and_returns_json(
-    tmp_path, capsys, monkeypatch, state_file, questions_file
+    tmp_path, capsys, monkeypatch, state_file, questions_file, trust_remote_code
 ):
     from mlx_vlm import decide
 
@@ -552,6 +674,8 @@ def test_decision_cli_routes_inputs_and_returns_json(
     questions = {"route": {"type": "choice", "criteria": ["billing", "support"]}}
     result = {"answers": {"route": {"type": "choice", "value": "billing"}}}
     args = ["--model", "model/path"]
+    if trust_remote_code:
+        args.append("--trust-remote-code")
     for name, value, use_file in (
         ("state", state, state_file),
         ("questions", json.dumps(questions), questions_file),
@@ -568,7 +692,7 @@ def test_decision_cli_routes_inputs_and_returns_json(
     monkeypatch.setattr(decide, "load", load)
     monkeypatch.setattr(decide, "predict", predict)
     decide.main(args)
-    load.assert_called_once_with("model/path")
+    load.assert_called_once_with("model/path", trust_remote_code=trust_remote_code)
     predict.assert_called_once_with(model, processor, state, questions)
     assert json.loads(capsys.readouterr().out) == result
 
@@ -599,7 +723,7 @@ def test_decision_cli_reports_unsupported_question(capsys, monkeypatch):
     from mlx_vlm import decide
 
     monkeypatch.setattr(
-        decide, "load", lambda path: (NS(decision_types=("choice",)), None)
+        decide, "load", Mock(return_value=(NS(decision_types=("choice",)), None))
     )
     with pytest.raises(SystemExit) as error:
         decide.main(

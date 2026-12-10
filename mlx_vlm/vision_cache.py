@@ -20,8 +20,13 @@ def processed_image_key(pixel_values, image_grid_thw=None, **kwargs) -> str:
     """Hash pixels and image metadata, excluding text and generation options."""
     # Identical flattened patches can have different layouts. Include Gemma's
     # positions and DeepSeek's grids/permutations as well as Qwen's patch grid.
+    # Granite for Docling encodes the same pixels on two paths (tile_fine_mask),
+    # or on the path its router chooses (auto_fine_route).
     image_inputs = {
-        key: value for key, value in kwargs.items() if key.startswith("image_")
+        key: value
+        for key, value in kwargs.items()
+        if key.startswith("image_")
+        or key in ("pixel_attention_mask", "tile_fine_mask", "auto_fine_route")
     }
     image_inputs.update(pixel_values=pixel_values, image_grid_thw=image_grid_thw)
     return f"processed:{semantic_extra_hash(media=image_inputs)}"

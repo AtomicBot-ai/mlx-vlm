@@ -14,6 +14,7 @@ class QFormerConfig:
     intermediate_size: int = 3072
     encoder_hidden_size: int = 1152
     num_hidden_layers: int = 1
+    layer_norm_eps: float = 1e-5
 
 
 class Blip2QFormerSelfAttention(nn.Module):
@@ -77,11 +78,11 @@ class Blip2QFormerSelfAttention(nn.Module):
 class Blip2QFormerSelfOutput(nn.Module):
     """Output projection + residual + LayerNorm for attention."""
 
-    def __init__(self, hidden_size: int):
+    def __init__(self, hidden_size: int, layer_norm_eps: float = 1e-5):
         super().__init__()
         self.dense = nn.Linear(hidden_size, hidden_size)
         # Capital 'L' and 'N' to match HuggingFace weight keys
-        self.LayerNorm = nn.LayerNorm(hidden_size)
+        self.LayerNorm = nn.LayerNorm(hidden_size, eps=layer_norm_eps)
 
     def __call__(self, hidden_states: mx.array, residual: mx.array) -> mx.array:
         hidden_states = self.dense(hidden_states)
@@ -98,12 +99,13 @@ class Blip2QFormerAttention(nn.Module):
         hidden_size: int,
         num_attention_heads: int,
         encoder_hidden_size: int | None = None,
+        layer_norm_eps: float = 1e-5,
     ):
         super().__init__()
         self.attention = Blip2QFormerSelfAttention(
             hidden_size, num_attention_heads, encoder_hidden_size
         )
-        self.output = Blip2QFormerSelfOutput(hidden_size)
+        self.output = Blip2QFormerSelfOutput(hidden_size, layer_norm_eps)
 
     def __call__(
         self,
@@ -131,11 +133,13 @@ class Blip2QFormerIntermediate(nn.Module):
 class Blip2QFormerOutput(nn.Module):
     """FFN down-projection + residual + LayerNorm."""
 
-    def __init__(self, intermediate_size: int, hidden_size: int):
+    def __init__(
+        self, intermediate_size: int, hidden_size: int, layer_norm_eps: float = 1e-5
+    ):
         super().__init__()
         self.dense = nn.Linear(intermediate_size, hidden_size)
         # Capital 'L' and 'N' to match HuggingFace weight keys
-        self.LayerNorm = nn.LayerNorm(hidden_size)
+        self.LayerNorm = nn.LayerNorm(hidden_size, eps=layer_norm_eps)
 
     def __call__(self, hidden_states: mx.array, residual: mx.array) -> mx.array:
         hidden_states = self.dense(hidden_states)
@@ -151,20 +155,23 @@ class Blip2QFormerLayer(nn.Module):
         super().__init__()
         # Self-attention
         self.attention = Blip2QFormerAttention(
-            config.hidden_size, config.num_attention_heads
+            config.hidden_size,
+            config.num_attention_heads,
+            layer_norm_eps=config.layer_norm_eps,
         )
         # Cross-attention (key/value from encoder)
         self.crossattention = Blip2QFormerAttention(
             config.hidden_size,
             config.num_attention_heads,
             encoder_hidden_size=config.encoder_hidden_size,
+            layer_norm_eps=config.layer_norm_eps,
         )
         # FFN
         self.intermediate_query = Blip2QFormerIntermediate(
             config.hidden_size, config.intermediate_size
         )
         self.output_query = Blip2QFormerOutput(
-            config.intermediate_size, config.hidden_size
+            config.intermediate_size, config.hidden_size, config.layer_norm_eps
         )
 
     def __call__(
@@ -209,7 +216,7 @@ class Blip2QFormerModel(nn.Module):
 
     def __init__(self, config: QFormerConfig):
         super().__init__()
-        self.layernorm = nn.LayerNorm(config.hidden_size)
+        self.layernorm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
         self.encoder = Blip2QFormerEncoder(config)
 
     def __call__(

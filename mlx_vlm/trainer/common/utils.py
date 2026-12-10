@@ -15,58 +15,21 @@ from typing import Any, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
+import mlx.optimizers as optim
 import numpy as np
 from mlx.nn.utils import average_gradients
 from mlx.utils import tree_flatten, tree_map
 from tqdm import tqdm
 
+from mlx_vlm.batching import pad_arrays  # noqa: F401
 from mlx_vlm.trainer.common.metrics import normalize_loss_output
 
 
-def pad_arrays(
-    arrays: Sequence[np.ndarray],
-    *,
-    padding_value: int | float = 0,
-    pad_to_multiple: int = 1,
-    min_length: int = 1,
-    max_length: int | None = None,
-) -> np.ndarray:
-    """Stack arrays, right-padding only the last axis without truncation.
-
-    Leading dimensions and dtypes must match. A maximum length caps alignment
-    padding, never input data. Suitable for token vectors and feature matrices.
-    """
-    if not arrays:
-        raise ValueError("Cannot pad an empty collection.")
-    if pad_to_multiple < 1 or min_length < 1:
-        raise ValueError("Padding multiple and minimum length must be positive.")
-    if max_length is not None and max_length < min_length:
-        raise ValueError("max_length must be at least min_length.")
-    first = arrays[0]
-    if first.ndim < 1:
-        raise ValueError("Arrays must have at least one dimension.")
-    for array in arrays:
-        if array.shape[:-1] != first.shape[:-1] or array.ndim != first.ndim:
-            raise ValueError("Arrays must have matching non-time dimensions.")
-        if array.dtype != first.dtype:
-            raise ValueError("Arrays must have matching dtypes.")
-    longest = max(array.shape[-1] for array in arrays)
-    if max_length is not None and longest > max_length:
-        raise ValueError(
-            f"Input length {longest} exceeds max_length={max_length}; truncation is disabled."
-        )
-    length = max(
-        min_length,
-        ((longest + pad_to_multiple - 1) // pad_to_multiple) * pad_to_multiple,
-    )
-    if max_length is not None:
-        length = min(length, max_length)
-    result = np.full(
-        (len(arrays), *first.shape[:-1], length), padding_value, dtype=first.dtype
-    )
-    for row, array in enumerate(arrays):
-        result[row, ..., : array.shape[-1]] = array
-    return result
+def batch_shuffle_rng(seed: int | None, world_size: int):
+    """Use the same batch order on every rank, preserving unseeded single-rank runs."""
+    if seed is None and world_size > 1:
+        seed = 0
+    return np.random if seed is None else np.random.default_rng(seed)
 
 
 def iterate_batch_indices(
@@ -115,9 +78,7 @@ def iterate_batch_indices(
     del groups, indices
     local_size = batch_size // world_size
     local_start = rank * local_size
-    if seed is None and world_size > 1:
-        seed = 0
-    rng = np.random if seed is None else np.random.default_rng(seed)
+    rng = batch_shuffle_rng(seed, world_size)
     while True:
         order = rng.permutation(len(batches)) if train else range(len(batches))
         for position in order:
@@ -254,16 +215,46 @@ def accumulate_gradients(gradients, previous=None):
     )
 
 
+def average_worker_gradients(gradients, group):
+    """Average gradients across ranks for an optimizer update or checkpoint."""
+    if group.size() == 1:
+        return gradients
+    if not mx.metal.is_available():
+        return average_gradients(gradients, group=group)
+    # Finish the ring collective before a GPU command buffer consumes it
+    # (Metal watchdog, #2179). MLX drops the explicit stream when its
+    # grouped reduction falls back recursively for mixed dtypes.
+    dtypes = {g.dtype for _, g in tree_flatten(gradients)}
+    options = {"all_reduce_size": 0} if len(dtypes) > 1 else {}
+    with mx.stream(mx.cpu):
+        gradients = average_gradients(
+            gradients, group=group, communication_stream=mx.cpu, **options
+        )
+    mx.eval(gradients)
+    return gradients
+
+
 def apply_accumulated_gradients(
-    model: nn.Module, optimizer, gradients, steps: int
+    model: nn.Module,
+    optimizer,
+    gradients,
+    steps: int,
+    grad_clip: float | None = None,
+    *,
+    optimizer_update: Callable | None = None,
 ) -> None:
     """Average across workers and actual microsteps, then update the model."""
     if steps < 1:
         raise ValueError("Accumulation steps must be at least 1.")
-    gradients = average_gradients(gradients)
+    gradients = average_worker_gradients(gradients, mx.distributed.init())
     if steps > 1:
         gradients = tree_map(lambda value: value / steps, gradients)
-    apply_optimizer_update(model, optimizer, gradients)
+    if grad_clip is not None:
+        gradients, _ = optim.clip_grad_norm(gradients, grad_clip)
+    if optimizer_update is None:
+        apply_optimizer_update(model, optimizer, gradients)
+    else:
+        optimizer_update(model, gradients)
 
 
 def apply_gradient_step(
@@ -276,6 +267,8 @@ def apply_gradient_step(
     update: bool,
     accumulation_steps: int,
     loss_args: Sequence[Any] = (),
+    grad_clip: float | None = None,
+    optimizer_update: Callable | None = None,
 ) -> tuple[Any, Any, Any]:
     """Evaluate one batch, accumulate its gradient, and optionally update.
 
@@ -287,7 +280,14 @@ def apply_gradient_step(
     loss_value, metrics = normalize_loss_output(output)
     gradients = accumulate_gradients(gradients, previous_gradients)
     if update:
-        apply_accumulated_gradients(model, optimizer, gradients, accumulation_steps)
+        apply_accumulated_gradients(
+            model,
+            optimizer,
+            gradients,
+            accumulation_steps,
+            grad_clip,
+            optimizer_update=optimizer_update,
+        )
         gradients = None
     return loss_value, metrics, gradients
 
@@ -298,6 +298,9 @@ def apply_final_accumulated_gradients(
     gradients: Any,
     total_steps: int,
     accumulation_steps: int,
+    grad_clip: float | None = None,
+    *,
+    optimizer_update: Callable | None = None,
 ) -> int:
     """Apply a final incomplete accumulation and return its microstep count."""
     if total_steps < 0:
@@ -309,7 +312,14 @@ def apply_final_accumulated_gradients(
     if gradients is None or partial_steps == 0:
         return 0
 
-    apply_accumulated_gradients(model, optimizer, gradients, partial_steps)
+    apply_accumulated_gradients(
+        model,
+        optimizer,
+        gradients,
+        partial_steps,
+        grad_clip,
+        optimizer_update=optimizer_update,
+    )
     mx.eval(model.state, optimizer.state)
     return partial_steps
 
@@ -334,11 +344,25 @@ def save_trainable_weights(
     """Save trainable parameters and optionally a numbered training checkpoint.
 
     Call on rank zero. This is a training checkpoint, not a fused model export.
+    An attached MTP head is written to a sibling ``mtp`` drafter directory so the
+    main weights load strictly into the unmodified model.
     """
     destination = Path(adapter_file)
     destination.parent.mkdir(parents=True, exist_ok=True)
     weights = dict(tree_flatten(model.trainable_parameters()))
-    mx.save_safetensors(str(destination), weights)
+    head = getattr(model, "mtp_head", None) if isinstance(model, nn.Module) else None
+    head_weights = {}
+    if head is not None:
+        from mlx_vlm.trainer.common.mtp import (
+            mtp_head_dir,
+            save_mtp_head,
+            split_mtp_weights,
+        )
+
+        weights, head_weights = split_mtp_weights(weights)
+        save_mtp_head(head, head_weights, mtp_head_dir(destination))
+    metadata = {"training_iteration": str(iteration)} if iteration is not None else None
+    mx.save_safetensors(str(destination), weights, metadata=metadata)
     config = getattr(model, "config", None)
     adapter_config = getattr(model, "_vlm_adapter_config", None)
     if adapter_config is None:
@@ -355,7 +379,9 @@ def save_trainable_weights(
         return
 
     checkpoint = destination.with_name(f"{iteration:07d}_{destination.name}")
-    mx.save_safetensors(str(checkpoint), weights)
+    mx.save_safetensors(str(checkpoint), weights, metadata=metadata)
+    if head is not None:
+        save_mtp_head(head, head_weights, mtp_head_dir(checkpoint))
     tqdm.write(
         f"Iter {iteration}: saved trainable weights to {destination} and {checkpoint}."
     )

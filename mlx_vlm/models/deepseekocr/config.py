@@ -57,7 +57,7 @@ class VisionConfig(BaseModelConfig):
     image_size: int = 224
     patch_size: int = 14
     num_channels: int = 3
-    layer_norm_eps: float = 1e-6
+    layer_norm_eps: float = 1e-5
     mlp_ratio: float = 3.7362
     cls: str = None
     params: dict = None
@@ -111,6 +111,7 @@ class ModelConfig(BaseModelConfig):
     global_view_pos: str = "head"
     eos_token_id: Optional[List[int]] = None
     quantization: Optional[Dict] = None
+    architectures: Optional[List[str]] = None
 
     @classmethod
     def from_dict(cls, params):
