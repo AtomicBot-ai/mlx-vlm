@@ -79,6 +79,7 @@ class Gemma3nProcessor(ProcessorMixin):
             ]
         ] = None,
         audio=None,
+        add_special_tokens: bool = True,
         **kwargs,
     ) -> BatchFeature:
         if text is None and images is None and audio is None:
@@ -147,7 +148,9 @@ class Gemma3nProcessor(ProcessorMixin):
             ]
 
         kwargs.pop("return_tensors", None)
-        text_inputs = self.tokenizer(text=text, **kwargs)
+        text_inputs = self.tokenizer(
+            text=text, add_special_tokens=add_special_tokens, **kwargs
+        )
 
         # Add token type ids manually
         array_ids = np.array(text_inputs["input_ids"])

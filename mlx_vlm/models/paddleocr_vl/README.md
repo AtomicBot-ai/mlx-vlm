@@ -1,6 +1,6 @@
 # PaddleOCR-VL
 
-PaddleOCR-VL is a vision-language OCR model from PaddlePaddle focused on document understanding tasks such as plain OCR, table recognition, formula recognition, and chart understanding.
+PaddleOCR-VL is a vision-language OCR model from PaddlePaddle focused on document understanding tasks such as plain OCR, table recognition, formula recognition, chart understanding, text spotting, and seal recognition.
 
 This MLX-VLM integration includes:
 - custom processor registration for `paddleocr_vl`
@@ -9,8 +9,9 @@ This MLX-VLM integration includes:
 
 ## Model
 
-- Hugging Face ID: `PaddlePaddle/PaddleOCR-VL`
-- Best for: OCR, tables, formulas, charts, and structured document extraction
+- Hugging Face IDs: `PaddlePaddle/PaddleOCR-VL`, `PaddlePaddle/PaddleOCR-VL-1.5`, `PaddlePaddle/PaddleOCR-VL-1.6`, `PaddlePaddle/PaddleOCR-VL-1.8` (same architecture; newer releases change only the weights)
+- Pre-converted MLX weights: [`mlx-community/PaddleOCR-VL-1.8-bf16`](https://huggingface.co/mlx-community/PaddleOCR-VL-1.8-bf16) (also `-8bit`, `-6bit`, `-5bit`, `-4bit`)
+- Best for: OCR, tables, formulas, charts, text spotting, seals, and structured document extraction
 
 ## Install
 
@@ -24,7 +25,7 @@ pip install -U mlx-vlm
 
 ```sh
 uv run mlx_vlm.generate \
-  --model PaddlePaddle/PaddleOCR-VL \
+  --model PaddlePaddle/PaddleOCR-VL-1.8 \
   --image /path/to/document.png \
   --prompt "OCR:" \
   --max-tokens 512 \
@@ -35,7 +36,7 @@ uv run mlx_vlm.generate \
 
 ```sh
 uv run mlx_vlm.generate \
-  --model PaddlePaddle/PaddleOCR-VL \
+  --model PaddlePaddle/PaddleOCR-VL-1.8 \
   --image /path/to/table.png \
   --prompt "Table Recognition:" \
   --max-tokens 1024 \
@@ -46,7 +47,7 @@ uv run mlx_vlm.generate \
 
 ```sh
 uv run mlx_vlm.generate \
-  --model PaddlePaddle/PaddleOCR-VL \
+  --model PaddlePaddle/PaddleOCR-VL-1.8 \
   --image /path/to/formula.png \
   --prompt "Formula Recognition:" \
   --max-tokens 512 \
@@ -57,10 +58,39 @@ uv run mlx_vlm.generate \
 
 ```sh
 uv run mlx_vlm.generate \
-  --model PaddlePaddle/PaddleOCR-VL \
+  --model PaddlePaddle/PaddleOCR-VL-1.8 \
   --image /path/to/chart.png \
   --prompt "Chart Recognition:" \
   --max-tokens 1024 \
+  --temperature 0
+```
+
+### Text spotting
+
+Spotting returns each text line followed by eight `<|LOC_n|>` tokens, the
+`x, y` pairs of its four corners. Coordinates are normalized to 0-1000, so
+multiply by `width / 1000` and `height / 1000` to get pixels. The PaddleOCR-VL-1.8 recipe uses a larger pixel budget for
+this task (`2048 * 28 * 28`). It also upscales images 2x first when both sides
+are under 1500 px:
+
+```sh
+uv run mlx_vlm.generate \
+  --model PaddlePaddle/PaddleOCR-VL-1.8 \
+  --image /path/to/photo_2x.png \
+  --prompt "Spotting:" \
+  --processor-kwargs '{"max_pixels": 1605632}' \
+  --max-tokens 1024 \
+  --temperature 0
+```
+
+### Seal recognition
+
+```sh
+uv run mlx_vlm.generate \
+  --model PaddlePaddle/PaddleOCR-VL-1.8 \
+  --image /path/to/seal.png \
+  --prompt "Seal Recognition:" \
+  --max-tokens 512 \
   --temperature 0
 ```
 
@@ -70,7 +100,7 @@ uv run mlx_vlm.generate \
 from mlx_vlm import load, generate
 from mlx_vlm.prompt_utils import apply_chat_template
 
-model, processor = load("PaddlePaddle/PaddleOCR-VL")
+model, processor = load("PaddlePaddle/PaddleOCR-VL-1.8")
 
 image = ["/path/to/document.png"]
 prompt = "OCR:"
@@ -96,7 +126,8 @@ print(result.text)
 ## Prompt Notes
 
 - `OCR:` is the default prompt for plain text extraction.
-- Other common task prompts are `Table Recognition:`, `Formula Recognition:`, and `Chart Recognition:`.
+- The other task prompts are `Table Recognition:`, `Formula Recognition:`, `Chart Recognition:`, `Spotting:`, and `Seal Recognition:`.
+- The image pixel budget defaults to `max_pixels` in `preprocessor_config.json` (`1280 * 28 * 28`). Override it per request with `min_pixels` / `max_pixels` (CLI: `--processor-kwargs`; Python: pass them to `generate`).
 - For structured extraction, you can provide a task-specific instruction or schema in the prompt.
 
 ## Notes

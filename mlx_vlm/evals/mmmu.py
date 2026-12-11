@@ -290,6 +290,11 @@ def parse_arguments():
         epilog="Use --subset to evaluate a specific subject, or omit to evaluate all 30 subjects.",
     )
     parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Allow the selected model to run custom checkpoint code.",
+    )
+    parser.add_argument(
         "--model",
         type=str,
         default="mlx-community/Qwen2-VL-2B-Instruct-bf16",
@@ -456,7 +461,9 @@ def main():
     logging.info(f"\033[32mLoading model from {args.model}\033[0m")
 
     model, processor = load(
-        args.model, adapter_path=args.adapter_path, trust_remote_code=True
+        args.model,
+        adapter_path=args.adapter_path,
+        trust_remote_code=args.trust_remote_code,
     )
     config = model.config
     logging.info(f"\033[32mConfig: {config}\033[0m")

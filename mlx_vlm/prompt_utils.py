@@ -1,4 +1,3 @@
-import inspect
 import json
 import warnings
 from enum import Enum
@@ -19,7 +18,9 @@ class MessageFormat(Enum):
     IMAGE_TOKEN_PIPE = "image_token_pipe"
     IMAGE_PATCH_TOKEN = "image_patch_token"
     START_IMAGE_TOKEN = "start_image_token"
+    IMAGE_TOKEN_SPACE = "image_token_space"
     IMAGE_TOKEN_NEWLINE = "image_token_newline"
+    IMAGE_TOKEN_NEWLINE_INLINE = "image_token_newline_inline"
     SINGLE_IMAGE_TOKEN = "single_image_token"
     IMAGE_TOKEN_WRAPPED = "image_token_wrapped"
     NUMBERED_IMAGE_TOKENS = "numbered_image_tokens"
@@ -37,6 +38,7 @@ MODEL_CONFIG = {
     "jvlm": MessageFormat.IMAGE_TOKEN_PIPE,
     "idefics2": MessageFormat.LIST_WITH_IMAGE,
     "idefics3": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "granite_docling": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "lfm2-vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "lfm2_vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "lfm3_vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
@@ -56,9 +58,12 @@ MODEL_CONFIG = {
     "mage_vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "llava_onevision2": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "qwen3_5": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "sensenova_loop": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "prism_hadamard_qwen35": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "qwen3_5_moe": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "qwen4_exp": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "qwen4": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "qwen4_moe": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "qwen3_omni_moe": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "minicpmo": MessageFormat.IMAGE_TOKEN,
     "minicpmv4_6": MessageFormat.IMAGE_TOKEN_WRAPPED,
@@ -98,6 +103,7 @@ MODEL_CONFIG = {
     "mllama": MessageFormat.LIST_WITH_IMAGE,
     "pixtral": MessageFormat.LIST_WITH_IMAGE_TYPE_TEXT,
     "molmo2": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "molmo3": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "molmo_point": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "step3p7": MessageFormat.IMAGE_PATCH_TOKEN,
     "minimax_m3_vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
@@ -113,13 +119,16 @@ MODEL_CONFIG = {
     "multi_modality": MessageFormat.IMAGE_TOKEN,
     "deepseek_vl_v2": MessageFormat.IMAGE_TOKEN_NEWLINE,
     "deepseekocr_2": MessageFormat.IMAGE_TOKEN_NEWLINE,
-    "deepseekocr": MessageFormat.IMAGE_TOKEN_NEWLINE,
+    "deepseekocr": MessageFormat.IMAGE_TOKEN_NEWLINE_INLINE,
+    "unlimited_svg": MessageFormat.IMAGE_TOKEN_SPACE,
     "unlimited-ocr": MessageFormat.SINGLE_IMAGE_TOKEN,
     "phi4-siglip": MessageFormat.IMAGE_TOKEN_NEWLINE,
     "hunyuan_vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "youtu_vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "inkling": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "inkling_mm_model": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "inkling2": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "inkling2_loop": MessageFormat.LIST_WITH_IMAGE_FIRST,
     # Prompt-only models
     "florence2": MessageFormat.PROMPT_ONLY,
     "plamo2vl": MessageFormat.PROMPT_ONLY,
@@ -132,9 +141,12 @@ MODEL_CONFIG = {
     "nemotron_labs_diffusion": MessageFormat.TEXT_ONLY,
     "deepseek_v4": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "deepseek_v41": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "ernie5_5_moe": MessageFormat.TEXT_ONLY,
     "hrm_text": MessageFormat.TEXT_ONLY,
     "minimax_m3": MessageFormat.TEXT_ONLY,
     "qwen3_5_text": MessageFormat.TEXT_ONLY,
+    "qwen4_text": MessageFormat.TEXT_ONLY,
+    "qwen4_moe_text": MessageFormat.TEXT_ONLY,
     "limite": MessageFormat.TEXT_ONLY,
 }
 
@@ -343,6 +355,7 @@ class MessageFormatter:
 
         # Handle video format for specific models
         if self.model_name in [
+            "molmo3",
             "qwen2_vl",
             "qwen2_5_vl",
             "mimo_v2",
@@ -354,6 +367,8 @@ class MessageFormatter:
             "prism_hadamard_qwen35",
             "qwen3_5_moe",
             "qwen4_exp",
+            "qwen4",
+            "qwen4_moe",
             "qwen3_omni_moe",
             "gemma4",
             "gemma4_unified",
@@ -411,8 +426,14 @@ class MessageFormatter:
             MessageFormat.START_IMAGE_TOKEN: partial(
                 self._format_with_token, token="<start_of_image>", image_first=False
             ),
+            MessageFormat.IMAGE_TOKEN_SPACE: partial(
+                self._format_with_token, token="<image> ", preserve_inline_images=True
+            ),
             MessageFormat.IMAGE_TOKEN_NEWLINE: partial(
                 self._format_with_token, token="<image>\n"
+            ),
+            MessageFormat.IMAGE_TOKEN_NEWLINE_INLINE: partial(
+                self._format_with_token, token="<image>\n", preserve_inline_images=True
             ),
             MessageFormat.SINGLE_IMAGE_TOKEN: partial(
                 self._format_with_token, token="<image>", repeat_image_token=False
@@ -581,16 +602,26 @@ class MessageFormatter:
         token: str,
         image_first: bool = True,
         repeat_image_token: bool = True,
+        preserve_inline_images: bool = False,
         **kwargs,
     ) -> Dict[str, Any]:
         """Format with image tokens in the text."""
+        # A literal placeholder can accompany the corresponding image part.
+        inline_images = (
+            extract_text_from_content(prompt).count(token.rstrip())
+            if preserve_inline_images
+            else 0
+        )
         parts, explicit_images = self._content_parts(
             prompt,
             str,
-            lambda i: token if repeat_image_token or i == 0 else "",
+            lambda i: (
+                token if i >= inline_images and (repeat_image_token or i == 0) else ""
+            ),
             role == "user" and not skip_image_token,
         )
         content = "".join(parts)
+        explicit_images = max(explicit_images, inline_images)
 
         if role == "user" and not skip_image_token and num_images > 0:
             missing = num_images - explicit_images
@@ -900,17 +931,6 @@ def get_chat_template(
 
     chat_template_override = kwargs.get("chat_template", None)
 
-    def _supports_template_kw(template_processor: Any, name: str) -> bool:
-        try:
-            signature = inspect.signature(template_processor.apply_chat_template)
-        except (TypeError, ValueError):
-            return False
-
-        return name in signature.parameters or any(
-            parameter.kind == inspect.Parameter.VAR_KEYWORD
-            for parameter in signature.parameters.values()
-        )
-
     def _template_references_kw(template_processor: Any, name: str) -> bool:
         templates = [
             chat_template_override,
@@ -967,16 +987,17 @@ def get_chat_template(
         if "tools" in template_kwargs:
             # Equivalent schemas must render the same token prefix for APC.
             template_kwargs["tools"] = _sort_tool_schema_keys(template_kwargs["tools"])
-        if "enable_thinking" not in template_kwargs and _supports_template_kw(
-            template_processor, "enable_thinking"
-        ):
-            template_kwargs["enable_thinking"] = False
+        # Omission (or None) preserves both Python and Jinja template defaults.
+        if template_kwargs.get("enable_thinking") is None:
+            template_kwargs.pop("enable_thinking", None)
         if (
             "thinking_mode" not in template_kwargs
-            and template_kwargs.get("enable_thinking") is True
+            and isinstance(template_kwargs.get("enable_thinking"), bool)
             and _template_references_kw(template_processor, "thinking_mode")
         ):
-            template_kwargs["thinking_mode"] = "enabled"
+            template_kwargs["thinking_mode"] = (
+                "enabled" if template_kwargs["enable_thinking"] else "disabled"
+            )
 
         try:
             return template_processor.apply_chat_template(
@@ -1034,6 +1055,12 @@ def apply_chat_template(
 
     config = config if isinstance(config, dict) else config.__dict__
     model_type = config["model_type"]
+    if "UnlimitedSVGForCausalLM" in (config.get("architectures") or ()):
+        model_type = "unlimited_svg"
+    elif model_type.lower() == "deepseek_vl_v2":
+        from .utils import get_model_type
+
+        model_type = get_model_type(config)
 
     # Use standard formatting for text-only models.
     if model_type.lower() not in MODEL_CONFIG:
@@ -1177,8 +1204,5 @@ def apply_chat_template(
     # Some models only need the last message
     if model_type in ["paligemma", "florence2", "falcon_ocr"]:
         return messages[-1]
-
-    if model_type == "qwen3_omni_moe" and "enable_thinking" not in kwargs:
-        kwargs["enable_thinking"] = True
 
     return get_chat_template(processor, messages, add_generation_prompt, **kwargs)

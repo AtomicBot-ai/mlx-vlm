@@ -18,6 +18,7 @@ logger = logging.getLogger("mlx_vlm.server")
 
 RESPONSE_STORE_LIMIT = int(os.environ.get("MLX_VLM_RESPONSE_STORE_LIMIT", "1024"))
 _CONTENT_MARKERS = ("<|START_TEXT|>", "<|END_TEXT|>")
+_REASONING_FIELDS = ("reasoning_content", "reasoning", "thinking")
 
 
 def _strip_content_markers(text: str) -> str:
@@ -47,6 +48,7 @@ class ThinkingStreamState:
     _DEFAULT_OPEN_CLOSE_MARKERS = (
         ("<|channel>thought", "<channel|>"),
         ("<think>", "</think>"),
+        ("<mm:think>", "</mm:think>"),
         ("<|START_THINKING|>", "<|END_THINKING|>"),
     )
 
@@ -79,7 +81,7 @@ class ThinkingStreamState:
                 idx, marker = self._find_first(self.buffer, self.close_markers)
                 if idx < 0:
                     emit, self.buffer = self._split_partial(
-                        self.buffer, self.close_markers
+                        self.buffer, self.close_markers + self.open_markers
                     )
                     emit = self._strip_open_marker(emit)
                     if emit:
@@ -202,17 +204,14 @@ class ResponseTemplateStreamState:
         for event in events:
             event_type = event.get("type")
             field = event.get("field")
-            if event_type == "region_close" and field in (
-                "reasoning",
-                "reasoning_content",
-            ):
+            if event_type == "region_close" and field in _REASONING_FIELDS:
                 thinking_closed = True
             if event_type != "region_chunk":
                 continue
             chunk = event.get("text")
             if not chunk:
                 continue
-            if field in ("reasoning", "reasoning_content"):
+            if field in _REASONING_FIELDS:
                 reasoning.append(chunk)
             elif field == "content":
                 content.append(chunk)
@@ -240,6 +239,24 @@ def _response_template_prefix(tokenizer, prompt: str) -> str:
     return prompt if template.start_anchor_re.search(prompt) else ""
 
 
+_SPLIT_FIELDS = ("content", *_REASONING_FIELDS)
+_REGION_KEYS = ("open", "open_pattern", "close", "close_pattern", "repeats")
+
+
+def _reasoning_content_template(template: Any) -> Any:
+    """Keep malformed tool fields from breaking reasoning and content parsing."""
+    if not isinstance(template, dict):
+        return template
+    fields = {}
+    for name, field in template.get("fields", {}).items():
+        if name not in _SPLIT_FIELDS:
+            field = {key: field[key] for key in _REGION_KEYS if key in field}
+            # Named capture groups require a transform.
+            field["transform"] = "{content}"
+        fields[name] = field
+    return {**template, "fields": fields}
+
+
 def make_response_stream_state(
     processor,
     enable_thinking: bool = False,
@@ -253,7 +270,8 @@ def make_response_stream_state(
         try:
             return ResponseTemplateStreamState(
                 tokenizer.get_response_parser(
-                    prefix=_response_template_prefix(tokenizer, prompt)
+                    _reasoning_content_template(tokenizer.response_template),
+                    prefix=_response_template_prefix(tokenizer, prompt),
                 )
             )
         except (AttributeError, TypeError, ValueError):
@@ -478,6 +496,48 @@ def _clean_reasoning(reasoning: str, start_marker: str) -> str:
     return reasoning.strip()
 
 
+def _parse_response_template(
+    text: str,
+    processor,
+    *,
+    prompt: str = "",
+) -> Optional[Tuple[Optional[str], str]]:
+    """Return decoded reasoning/content, or None when template parsing falls back."""
+    if not text:
+        return None
+
+    tokenizer = _response_template_tokenizer(processor)
+    if tokenizer is not None and hasattr(tokenizer, "parse_response"):
+        try:
+            parsed = tokenizer.parse_response(
+                text,
+                _reasoning_content_template(tokenizer.response_template),
+                prefix=_response_template_prefix(tokenizer, prompt),
+            )
+            # A turn of tool calls alone is a decoded turn with no content.
+            if isinstance(parsed, dict) and (
+                any(field in parsed for field in _SPLIT_FIELDS)
+                or parsed.get("tool_calls")
+            ):
+                reasoning = (
+                    parsed.get("reasoning_content")
+                    or parsed.get("reasoning")
+                    or parsed.get("thinking")
+                )
+                content = parsed.get("content")
+                if reasoning is None or isinstance(reasoning, str):
+                    if content is None or isinstance(content, str):
+                        return (
+                            reasoning.strip() if reasoning else None,
+                            content.strip() if content else "",
+                        )
+        except (AttributeError, TypeError, ValueError):
+            logger.debug(
+                "Falling back from tokenizer response-template parser", exc_info=True
+            )
+    return None
+
+
 def _split_thinking(
     text: str,
     thinking_start_token: Optional[str] = None,
@@ -490,29 +550,9 @@ def _split_thinking(
     if not text:
         return None, text
 
-    tokenizer = _response_template_tokenizer(processor)
-    if tokenizer is not None and hasattr(tokenizer, "parse_response"):
-        try:
-            parsed = tokenizer.parse_response(
-                text, prefix=_response_template_prefix(tokenizer, prompt)
-            )
-            if isinstance(parsed, dict) and (
-                "content" in parsed
-                or "reasoning" in parsed
-                or "reasoning_content" in parsed
-            ):
-                reasoning = parsed.get("reasoning_content") or parsed.get("reasoning")
-                content = parsed.get("content")
-                if reasoning is None or isinstance(reasoning, str):
-                    if content is None or isinstance(content, str):
-                        return (
-                            reasoning.strip() if reasoning else None,
-                            content.strip() if content else "",
-                        )
-        except (AttributeError, TypeError, ValueError):
-            logger.debug(
-                "Falling back from tokenizer response-template parser", exc_info=True
-            )
+    parsed = _parse_response_template(text, processor, prompt=prompt)
+    if parsed is not None:
+        return parsed
 
     for start_marker, end_marker in ThinkingStreamState._build_open_close_markers(
         thinking_start_token, thinking_end_token
@@ -550,6 +590,7 @@ def parse_assistant_tool_calls(
     starts_in_thinking=False,
     thinking_start_token=None,
     thinking_end_token=None,
+    finish_reason=None,
 ):
     """Parse executable calls from the same content seen by the streaming parser.
 
@@ -563,7 +604,9 @@ def parse_assistant_tool_calls(
         .feed(text, last=True)
         .content
     )
-    return process_tool_calls(content or "", tool_module, tools)
+    result = process_tool_calls(content or "", tool_module, tools)
+    result.raise_if_failed(finish_reason)
+    return result
 
 
 def _response_output_items_from_text(
@@ -580,6 +623,8 @@ def _response_output_items_from_text(
     tool_delta_state=None,
     *,
     prompt: str = "",
+    use_template_content: bool = False,
+    finish_reason: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], str, Optional[str], str]:
     reasoning, content = _split_thinking(
         full_text,
@@ -598,9 +643,10 @@ def _response_output_items_from_text(
             starts_in_thinking=starts_in_thinking,
             thinking_start_token=thinking_start_token,
             thinking_end_token=thinking_end_token,
+            finish_reason=finish_reason,
         )
         if tool_delta_state is not None:
-            tool_delta_state.finish(tc.calls)
+            tool_delta_state.finish(tc.calls, incomplete=finish_reason == "length")
         if tc.calls:
             items = [
                 _tool_call_to_response_item(call, tool_registry) for call in tc.calls
@@ -611,6 +657,9 @@ def _response_output_items_from_text(
                 thinking_start_token,
                 thinking_end_token,
             )
+            # Inkling's extractor consumes whole messages, including spoken text.
+            if use_template_content and not remaining:
+                remaining = content
             return reasoning_items + items, remaining, reasoning, "tool_calls"
     if not content:
         return reasoning_items, content, reasoning, "stop"
@@ -813,6 +862,8 @@ def _append_response_item_to_prompt(
         return
 
     if item_type in ("function_call", "shell_call", "apply_patch_call"):
+        if item.get("status") == "incomplete":
+            return
         chat_messages.append(
             _normalize_tool_message(
                 {
