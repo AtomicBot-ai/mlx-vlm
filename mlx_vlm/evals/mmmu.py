@@ -1,4 +1,5 @@
 import argparse
+import ast
 import csv
 import logging
 import os
@@ -99,18 +100,19 @@ def MMMU_eval(data: list, eval_file: str):
 
         is_correct = False
 
-        # Check if this is a multiple choice question (answer is A-F or I)
-        if answer in ["A", "B", "C", "D", "E", "F", "I"]:
+        # Check if this is a multiple choice question (MMMU has up to 9 options, A-I)
+        if answer in ["A", "B", "C", "D", "E", "F", "G", "H", "I"]:
             # Multiple choice extraction with prioritized patterns
             patterns = [
-                (r"option\s+([a-f])\b", 10),  # High priority
-                (r"answer\s+is:?\s+([a-f])\b", 10),
-                (r"choice\s+is:?\s+([a-f])\b", 10),
-                (r"correct\s+answer\s+is:?\s+([a-f])\b", 10),
-                (r"correct\s+option\s+is:?\s+\(?([a-f])\)?", 10),
-                (r"\(([a-f])\)", 8),  # Medium priority
-                (r"^([a-f])[.:\)]\s", 8),
-                (r"\b([a-f])\b", 5),  # Low priority - isolated letters
+                (r"option\s+([a-i])\b", 10),  # High priority
+                (r"answer\s+is:?\s+([a-i])\b", 10),
+                (r"choice\s+is:?\s+([a-i])\b", 10),
+                (r"correct\s+answer\s+is:?\s+([a-i])\b", 10),
+                (r"correct\s+option\s+is:?\s+\(?([a-i])\)?", 10),
+                (r"\(([a-i])\)", 8),  # Medium priority
+                (r"^([a-i])[.:\)]\s", 8),
+                # Low priority - isolated letters, except the pronoun "i"
+                (r"\b([a-h])\b", 5),
             ]
 
             best_match = None
@@ -133,7 +135,7 @@ def MMMU_eval(data: list, eval_file: str):
             elif (
                 not best_match
                 and len(predict_lower) > 0
-                and predict_lower[0] in "abcdef"
+                and predict_lower[0] in "abcdefghi"
             ):
                 if predict_lower[0] == answer_lower:
                     is_correct = True
@@ -228,7 +230,10 @@ def process_question(example):
 
     # Add options if they exist
     options = example.get("options", None)
-    options = re.sub(r'[\[\]"\']', "", options).split(", ") if options else None
+    # MMMU stores options as the repr of a Python list. Parse it rather than
+    # splitting on ", ", which breaks options that contain a comma.
+    if isinstance(options, str):
+        options = ast.literal_eval(options) if options.strip() else None
 
     if options and isinstance(options, list):
         question += "\n\nOptions:"
