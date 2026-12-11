@@ -48,3 +48,51 @@ def test_math_vista_explicit_integer_answer_takes_precedence_over_last_number():
     response = "The answer is 1,024 after doubling 512."
 
     assert normalize_answer(response, INTEGER_PROBLEM) == "1024"
+
+
+def test_ocrbench_hme100k_ignores_latex_token_spacing():
+    from mlx_vlm.evals.ocrbench import evaluate_answer
+
+    references = ["y _ { 2 } = - 1\n", "y_2 = - 1\n"]
+
+    assert evaluate_answer("y_{2}=-1", references, "HME100k")
+    assert not evaluate_answer("Y_{2}=-1", references, "HME100k")
+
+
+def test_ocrbench_newlines_in_prediction_count_as_spaces():
+    from mlx_vlm.evals.ocrbench import evaluate_answer
+
+    assert evaluate_answer("Total\nAmount", ["total amount"], "SROIE")
+
+
+def test_ocrbench_reports_scores_per_question_type(tmp_path, monkeypatch):
+    import json
+
+    from PIL import Image
+
+    from mlx_vlm.evals import ocrbench
+
+    sample = {
+        "dataset": "HME100k",
+        "question": "Please write out the expression of the formula in the image using LaTeX format.",
+        "question_type": "Handwritten Mathematical Expression Recognition",
+        "answer": ["x ^ { 2 }\n"],
+        "image": Image.new("RGB", (8, 8)),
+    }
+    monkeypatch.setattr(ocrbench, "load_dataset", lambda *a, **k: [sample])
+    monkeypatch.setattr(ocrbench, "load", lambda *a, **k: (None, None))
+    monkeypatch.setattr(ocrbench, "inference", lambda *a, **k: "x^{2}")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["ocrbench", "--model", "m", "--output-dir", str(tmp_path)],
+    )
+
+    ocrbench.main()
+
+    (summary_file,) = tmp_path.glob("*.json")
+    summary = json.loads(summary_file.read_text())
+    assert summary["correct"] == 1
+    assert summary["category_scores"] == {
+        "Handwritten Mathematical Expression Recognition": {"correct": 1, "total": 1}
+    }

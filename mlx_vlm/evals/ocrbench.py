@@ -35,12 +35,23 @@ def normalize_answer(response: str, problem: dict) -> Optional[str]:
     return response.strip()
 
 
-def evaluate_answer(prediction: Optional[str], ground_truth: list) -> bool:
-    """Check if any ground truth answer is contained in the prediction."""
+def evaluate_answer(
+    prediction: Optional[str], ground_truth: list, dataset: str = ""
+) -> bool:
+    """Check if any ground truth answer is contained in the prediction.
+
+    Follows the official OCRBench scorer: newlines count as spaces, and the
+    matching is case-insensitive, except for HME100k formulas, which are
+    compared case-sensitively with all whitespace removed because the
+    references are tokenized LaTeX ("y _ { 2 } = - 1").
+    """
     if prediction is None:
         return False
-    pred = prediction.strip().lower()
-    return any(str(a).strip().lower() in pred for a in ground_truth)
+    if dataset == "HME100k":
+        pred = "".join(prediction.split())
+        return any("".join(str(a).split()) in pred for a in ground_truth)
+    pred = prediction.lower().strip().replace("\n", " ")
+    return any(str(a).lower().strip().replace("\n", " ") in pred for a in ground_truth)
 
 
 def OCRBench_val(results_list, args, model_name, dataset="OCRBench"):
@@ -50,11 +61,10 @@ def OCRBench_val(results_list, args, model_name, dataset="OCRBench"):
     for row in results_list:
         ground_truth = row["ground_truth"]
         if isinstance(ground_truth, str):
-
             ground_truth = [a.strip() for a in ground_truth.split(";")]
         prediction = row["prediction"]
 
-        is_correct = evaluate_answer(prediction, ground_truth)
+        is_correct = evaluate_answer(prediction, ground_truth, row.get("dataset", ""))
         row["correct"] = is_correct
         if is_correct:
             correct += 1
@@ -267,7 +277,7 @@ def process_batch(
                 "id": pid,
                 "question": sample["question"],
                 "dataset": sample.get("dataset", ""),
-                "type": sample.get("type", ""),
+                "type": sample.get("question_type", sample.get("type", "")),
                 "ground_truth": (
                     sample.get("answers", [])
                     if hasattr(sample, "answers")
@@ -433,7 +443,7 @@ def main():
                     "id": pid,
                     "question": sample["question"],
                     "dataset": sample.get("dataset", ""),
-                    "type": sample.get("type", ""),
+                    "type": sample.get("question_type", sample.get("type", "")),
                     "ground_truth": (
                         sample.get("answers", [])
                         if hasattr(sample, "answers")
