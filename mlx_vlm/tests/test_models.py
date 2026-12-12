@@ -3183,9 +3183,10 @@ def test_qwen3_vl_sanitize_drops_lm_head_only_when_tied(tied):
     assert model.sanitize(dict(once)).keys() == once.keys()
 
 
-def test_qwen3_vl_patch_embed_is_a_matmul_over_the_patch(monkeypatch):
-    module = importlib.import_module("mlx_vlm.models.qwen3_vl")
-    fields = model_case("TestGetInputEmbeddings.qwen3_vl_input_embeddings")["config"]
+@pytest.mark.parametrize("name", ["qwen3_vl", "qwen3_vl_moe"])
+def test_qwen3_vl_patch_embed_is_a_matmul_over_the_patch(monkeypatch, name):
+    module = importlib.import_module("mlx_vlm.models." + name)
+    fields = model_case(f"TestGetInputEmbeddings.{name}_input_embeddings")["config"]
     config = build_config(module, fields).vision_config
     mx.random.seed(31)
     embed = module.VisionModel(config).patch_embed
@@ -3204,8 +3205,9 @@ def test_qwen3_vl_patch_embed_is_a_matmul_over_the_patch(monkeypatch):
 
 
 @pytest.mark.skipif("MLX_DISABLE_COMPILE" in os.environ, reason="compile disabled")
-def test_qwen3_vl_rotary_is_compiled(monkeypatch):
-    vision = importlib.import_module("mlx_vlm.models.qwen3_vl.vision")
+@pytest.mark.parametrize("name", ["qwen3_vl", "qwen3_vl_moe"])
+def test_qwen3_vl_rotary_is_compiled(monkeypatch, name):
+    vision = importlib.import_module(f"mlx_vlm.models.{name}.vision")
     calls = []
     rotate_half = vision.rotate_half
     monkeypatch.setattr(
