@@ -229,6 +229,40 @@ def test_spm_leading_space_matches_native_decoder(trim_space):
         assert "".join(streamed) + streamer.finalize() == expected, pieces
 
 
+@pytest.mark.parametrize("trim_space", [True, False], ids=["trim-space", "keep-space"])
+@pytest.mark.parametrize(
+    "pieces",
+    [
+        ["▁hello", "▁world", "<0xF0>"],
+        ["▁hello", "<0xFF>"],
+        ["<0xF0>"],
+    ],
+    ids=["incomplete-utf8-at-end", "invalid-utf8-at-end", "only-byte-token"],
+)
+def test_spm_last_segment_keeps_final_replacement(trim_space, pieces):
+    vocab = {piece: i for i, piece in enumerate(dict.fromkeys(pieces))}
+    backend = Tokenizer(WordLevel(vocab))
+    steps = [decoders.Replace("▁", " "), decoders.ByteFallback(), decoders.Fuse()]
+    if trim_space:
+        steps.append(decoders.Strip(" ", 1, 0))
+    backend.decoder = decoders.Sequence(steps)
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, clean_up_tokenization_spaces=False
+    )
+    detokenizer = SPMStreamingDetokenizer(tokenizer, trim_space=trim_space)
+    tokens = tokenizer.convert_tokens_to_ids(pieces)
+
+    segments = []
+    for token in tokens:
+        detokenizer.add_token(token)
+        segments.append(detokenizer.last_segment)
+    detokenizer.finalize()
+    segments.append(detokenizer.last_segment)
+
+    assert "".join(segments) == detokenizer.text
+    assert "".join(segments) == tokenizer.decode(tokens)
+
+
 def test_last_segment_basic():
     vocab = {"▁hello": 0, "▁world": 1}
     tokenizer = MockTokenizer(vocab)
