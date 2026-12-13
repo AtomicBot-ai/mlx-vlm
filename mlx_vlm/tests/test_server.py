@@ -3486,6 +3486,80 @@ def test_responses_native_tool_calls(client, kind, stream):
         assert json.loads(done["arguments"]) == args
 
 
+_NAMESPACE_TOOL = dict(
+    type="namespace",
+    name="my_server",
+    description="Tools from an MCP server",
+    tools=[
+        dict(
+            type="function",
+            name="get_status",
+            description="Report status",
+            parameters=dict(type="object", properties={}),
+        ),
+        dict(type="custom", name="freeform"),
+    ],
+)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_responses_namespace_tools_are_unpacked(client, stream):
+    server.response_store.clear()
+    server.response_store_order.clear()
+    call = '<tool_call>{"name":"my_server__get_status","arguments":{}}</tool_call>'
+    result = _result(call, finish_reason="stop")
+    with _endpoint(result=result, chunks=[result], parser=_JSON_TOOLS) as fake:
+        response = _post(
+            client,
+            "responses",
+            input="status?",
+            tools=[_NAMESPACE_TOOL, _tool("get_weather")],
+            stream=stream,
+        )
+    assert response.status_code == 200, response.text
+    tools = fake.template.call_args.kwargs["tools"]
+    assert [t["function"]["name"] for t in tools] == [
+        "my_server__get_status",
+        "get_weather",
+    ]
+    assert tools[0]["function"]["description"] == "Report status"
+    if stream:
+        events = list(_sse_events(response.text))
+        added = next(
+            data["item"]
+            for event, data in events
+            if event == "response.output_item.added"
+            and data["item"]["type"] == "function_call"
+        )
+        assert (added["name"], added["namespace"]) == ("get_status", "my_server")
+        item = next(
+            data["item"]
+            for event, data in events
+            if event == "response.output_item.done"
+            and data["item"]["type"] == "function_call"
+        )
+    else:
+        item = response.json()["output"][0]
+    assert item["type"] == "function_call"
+    assert (item["name"], item["namespace"]) == ("get_status", "my_server")
+
+
+def test_responses_namespaced_function_call_input_uses_chat_tool_name():
+    items = [
+        dict(
+            type="function_call",
+            name="get_status",
+            namespace="my_server",
+            arguments="{}",
+            call_id="c1",
+        ),
+        dict(type="function_call_output", call_id="c1", output="ok"),
+    ]
+    messages, _ = _response_items_to_chat(items)
+    assert messages[0]["tool_calls"][0]["function"]["name"] == "my_server__get_status"
+    assert messages[1] == dict(role="tool", tool_call_id="c1", content="ok")
+
+
 def _completed_response(response):
     events = _data(response)
     final = next(

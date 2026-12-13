@@ -717,6 +717,8 @@ def _normalize_response_input(input_value: Any) -> List[Dict[str, Any]]:
 def _response_call_to_chat_tool_call(item: Dict[str, Any]) -> Dict[str, Any]:
     call_id = item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex}"
     name = item.get("name")
+    if name and item.get("namespace"):
+        name = _namespaced_tool_name(item["namespace"], name)
     arguments = item.get("arguments")
     if item.get("type") == "shell_call":
         name = name or "shell"
@@ -1008,13 +1010,58 @@ def _response_tool_to_chat_tool(tool: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
+class ResponseToolRegistry(dict):
+    """Maps chat tool names to Responses tool types.
+
+    ``namespaces`` maps the chat name of a tool unpacked from a ``namespace``
+    tool back to its ``(namespace, name)`` pair.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.namespaces: Dict[str, Tuple[str, str]] = {}
+
+
+def _namespaced_tool_name(namespace: str, name: str) -> str:
+    return f"{namespace}__{name}"
+
+
+def _response_function_call_name(name: str, registry: Dict[str, str]) -> Dict[str, str]:
+    namespaced = getattr(registry, "namespaces", {}).get(name)
+    if namespaced is None:
+        return {"name": name}
+    namespace, inner_name = namespaced
+    return {"name": inner_name, "namespace": namespace}
+
+
 def _response_tool_registry(
     tools: Optional[List[Any]],
 ) -> Tuple[List[Any], Dict[str, str]]:
     chat_tools = []
-    registry: Dict[str, str] = {}
+    registry = ResponseToolRegistry()
     for tool in tools or []:
         plain = _as_plain_dict(tool)
+        if isinstance(plain, dict) and plain.get("type") == "namespace":
+            namespace = plain.get("name")
+            for inner in plain.get("tools") or []:
+                inner = _as_plain_dict(inner)
+                if (
+                    not namespace
+                    or not isinstance(inner, dict)
+                    or inner.get("type") != "function"
+                ):
+                    continue
+                chat_tool = _response_tool_to_chat_tool(inner)
+                function = dict(chat_tool.get("function") or {})
+                inner_name = function.get("name")
+                if not inner_name:
+                    continue
+                name = _namespaced_tool_name(namespace, inner_name)
+                function["name"] = name
+                chat_tools.append({**chat_tool, "function": function})
+                registry[name] = "function"
+                registry.namespaces[name] = (namespace, inner_name)
+            continue
         chat_tool = _response_tool_to_chat_tool(plain)
         if chat_tool is None:
             continue
@@ -1065,7 +1112,7 @@ def _tool_call_to_response_item(
         "id": f"fc_{uuid.uuid4().hex}",
         "type": "function_call",
         "call_id": call_id,
-        "name": name,
+        **_response_function_call_name(name, registry),
         "arguments": arguments,
         "status": "completed",
     }
