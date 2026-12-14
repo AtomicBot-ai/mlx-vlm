@@ -22,8 +22,15 @@ import numpy as np
 PLE_MARKER = ".ple.ple_embedding.ngram_embedding.shards."
 _DTYPES = {"U32": np.dtype("<u4"), "BF16": np.dtype("<u2"), "U8": np.dtype("u1")}
 _AFFINE_TENSORS = (("weight", "U32"), ("scales", "BF16"), ("biases", "BF16"))
+# MLX produces affine groups of 32, 64, or 128. `convert` writes PLE shards
+# at group 64 when the row width allows it and falls back to 32 for widths
+# like 160. The reader takes the group size from the manifest.
 _QUANTIZATION_LAYOUTS = {
-    **{(bits, 32, "affine"): _AFFINE_TENSORS for bits in (1, 2, 3, 4, 5, 6, 8)},
+    **{
+        (bits, group, "affine"): _AFFINE_TENSORS
+        for bits in (1, 2, 3, 4, 5, 6, 8)
+        for group in (32, 64, 128)
+    },
     (4, 16, "nvfp4"): (("weight", "U32"), ("scales", "U8")),
 }
 

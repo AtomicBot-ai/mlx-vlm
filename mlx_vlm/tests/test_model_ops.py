@@ -1868,9 +1868,18 @@ def test_qwen4_external_ple_vocab_size(tmp_path, shard_rows):
 
 @pytest.mark.parametrize("layout", ["safetensors_ranges", "interleaved_q4"])
 @pytest.mark.parametrize("bits", [1, 2, 3, 4, 5, 6, 8])
-def test_qwen4_exp_external_ple_matches_resident_dequantization(tmp_path, bits, layout):
-    quantization = {"bits": bits, "group_size": 32, "mode": "affine"}
-    resident = _write_ple_checkpoint(tmp_path / "source", (5, 11), quantization)
+@pytest.mark.parametrize(
+    ("group_size", "width"),
+    [(32, 160), (64, 128), (64, 2048), (128, 256), (128, 128)],
+    ids=["group-32", "group-64", "group-64-wide", "group-128", "single-group"],
+)
+def test_qwen4_exp_external_ple_matches_resident_dequantization(
+    tmp_path, bits, layout, group_size, width
+):
+    quantization = {"bits": bits, "group_size": group_size, "mode": "affine"}
+    resident = _write_ple_checkpoint(
+        tmp_path / "source", (5, 11), quantization, width=width
+    )
     if layout == "safetensors_ranges":
         prepare_external_ple_model(tmp_path / "source", tmp_path / "view")
         manifest_path = tmp_path / "view" / "ple-store.json"
@@ -1880,10 +1889,10 @@ def test_qwen4_exp_external_ple_matches_resident_dequantization(tmp_path, bits, 
         manifest_path = tmp_path / "store" / "ple-store.json"
         materialize_interleaved_ple_store(tmp_path / "source", manifest_path)
     manifest = json.loads(manifest_path.read_text())
-    row_bytes = 160 * bits // 8 + 2 * 5 * 2
+    row_bytes = width * bits // 8 + 2 * (width // group_size) * 2
     assert manifest["layout"] == layout
     assert manifest["quantization"] == quantization
-    assert manifest["row_width"] == 160
+    assert manifest["row_width"] == width
     assert manifest.get("row_stride", row_bytes) == row_bytes
 
     store = QuantizedMMapNGramEmbedding(manifest_path, cache_rows=8)
@@ -1914,8 +1923,26 @@ def test_qwen4_exp_external_ple_rejects_48_wide_nvfp4_rows(tmp_path, prepare):
 
 
 def test_qwen4_exp_external_ple_rejects_unsupported_quantization(tmp_path):
-    quantization = {"bits": 4, "group_size": 64, "mode": "affine"}
-    _write_ple_checkpoint(tmp_path / "source", (4,), quantization, width=128)
+    # Every affine group MLX produces is readable; the store has no mxfp4 layout.
+    quantization = {"bits": 4, "group_size": 32, "mode": "mxfp4"}
+    _write_ple_checkpoint(tmp_path / "source", (4,), quantization, width=160)
+    manifest_path = tmp_path / "output" / "ple-store.json"
+
+    with pytest.raises(ValueError, match="unsupported PLE quantization"):
+        build_quantized_ple_manifest(tmp_path / "source", manifest_path)
+
+    assert not manifest_path.exists()
+
+
+@pytest.mark.parametrize("claimed_group", [16, 256])
+def test_qwen4_exp_external_ple_rejects_unsupported_group_size(tmp_path, claimed_group):
+    # Groups outside 32, 64, and 128 stay rejected after the allow-list widened.
+    quantization = {"bits": 4, "group_size": 32, "mode": "affine"}
+    _write_ple_checkpoint(tmp_path / "source", (4,), quantization, width=160)
+    config_path = tmp_path / "source" / "config.json"
+    config = json.loads(config_path.read_text())
+    config["quantization"][f"{_PLE_PREFIX}.0"]["group_size"] = claimed_group
+    config_path.write_text(json.dumps(config))
     manifest_path = tmp_path / "output" / "ple-store.json"
 
     with pytest.raises(ValueError, match="unsupported PLE quantization"):
@@ -1945,12 +1972,49 @@ def test_qwen4_exp_external_ple_rejects_mislabeled_bits(
     assert not manifest_path.exists()
 
 
+@pytest.mark.parametrize(
+    ("actual_group", "claimed_group", "width"),
+    [(32, 64, 160), (32, 64, 128), (64, 128, 256), (64, 32, 128)],
+    ids=["indivisible-width", "scales-shape", "scales-shape-256", "reverse-shape"],
+)
+def test_qwen4_exp_external_ple_rejects_mislabeled_group_size(
+    tmp_path, actual_group, claimed_group, width
+):
+    quantization = {"bits": 4, "group_size": actual_group, "mode": "affine"}
+    _write_ple_checkpoint(tmp_path / "source", (4,), quantization, width=width)
+    config_path = tmp_path / "source" / "config.json"
+    config = json.loads(config_path.read_text())
+    config["quantization"][f"{_PLE_PREFIX}.0"]["group_size"] = claimed_group
+    config_path.write_text(json.dumps(config))
+    manifest_path = tmp_path / "output" / "ple-store.json"
+
+    with pytest.raises(ValueError, match="invalid shape layout"):
+        build_quantized_ple_manifest(tmp_path / "source", manifest_path)
+
+    assert not manifest_path.exists()
+
+
 def test_qwen4_exp_external_ple_rejects_mixed_shard_quantization(tmp_path):
     quantization = {"bits": 5, "group_size": 32, "mode": "affine"}
     _write_ple_checkpoint(tmp_path / "source", (4, 4), quantization)
     config_path = tmp_path / "source" / "config.json"
     config = json.loads(config_path.read_text())
     config["quantization"][f"{_PLE_PREFIX}.1"]["bits"] = 4
+    config_path.write_text(json.dumps(config))
+    manifest_path = tmp_path / "output" / "ple-store.json"
+
+    with pytest.raises(ValueError, match="same quantization"):
+        build_quantized_ple_manifest(tmp_path / "source", manifest_path)
+
+    assert not manifest_path.exists()
+
+
+def test_qwen4_exp_external_ple_rejects_mixed_shard_group_size(tmp_path):
+    quantization = {"bits": 4, "group_size": 32, "mode": "affine"}
+    _write_ple_checkpoint(tmp_path / "source", (4, 4), quantization, width=128)
+    config_path = tmp_path / "source" / "config.json"
+    config = json.loads(config_path.read_text())
+    config["quantization"][f"{_PLE_PREFIX}.1"]["group_size"] = 64
     config_path.write_text(json.dumps(config))
     manifest_path = tmp_path / "output" / "ple-store.json"
 
@@ -1974,6 +2038,23 @@ def test_qwen4_exp_external_ple_reader_rejects_mismatched_bits(tmp_path, layout)
     manifest_path.write_text(json.dumps(manifest))
 
     with pytest.raises(ValueError, match="does not match row"):
+        QuantizedMMapNGramEmbedding(manifest_path)
+
+
+@pytest.mark.parametrize("layout", ["safetensors_ranges", "interleaved_q4"])
+def test_qwen4_exp_external_ple_reader_rejects_mismatched_group_size(tmp_path, layout):
+    quantization = {"bits": 4, "group_size": 64, "mode": "affine"}
+    _write_ple_checkpoint(tmp_path / "source", (4,), quantization, width=128)
+    manifest_path = tmp_path / "store" / "ple-store.json"
+    if layout == "safetensors_ranges":
+        build_quantized_ple_manifest(tmp_path / "source", manifest_path)
+    else:
+        materialize_interleaved_ple_store(tmp_path / "source", manifest_path)
+    manifest = json.loads(manifest_path.read_text())
+    manifest["quantization"]["group_size"] = 32
+    manifest_path.write_text(json.dumps(manifest))
+
+    with pytest.raises(ValueError, match="does not match"):
         QuantizedMMapNGramEmbedding(manifest_path)
 
 
