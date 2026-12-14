@@ -3,7 +3,11 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from ..base import InputEmbeddingsFeatures, install_auto_processor_patch
+from ..base import (
+    InputEmbeddingsFeatures,
+    cache_position_offset,
+    install_auto_processor_patch,
+)
 from .config import ModelConfig
 from .language import LanguageModel
 from .processing_paddleocr_vl import PaddleOCRVLProcessor
@@ -31,10 +35,13 @@ class Model(nn.Module):
         grid_thw = image_grid_thw if image_grid_thw is not None else video_grid_thw
 
         if pixel_values is None:
-            self.language_model._position_ids = None
-            self.language_model._rope_deltas = None
+            position_ids, rope_deltas = self.language_model.get_rope_index(
+                input_ids, attention_mask=mask
+            )
             return InputEmbeddingsFeatures(
-                inputs_embeds=self.language_model.model.embed_tokens(input_ids)
+                inputs_embeds=self.language_model.model.embed_tokens(input_ids),
+                position_ids=position_ids,
+                rope_deltas=rope_deltas,
             )
 
         dtype = self.visual.embeddings.patch_embedding.weight.dtype
@@ -60,14 +67,16 @@ class Model(nn.Module):
             input_ids,
         )
 
-        if image_grid_thw is not None or video_grid_thw is not None:
-            position_ids, rope_deltas = self.language_model.get_rope_index(
-                input_ids, image_grid_thw, video_grid_thw, mask
-            )
-            self.language_model._position_ids = position_ids
-            self.language_model._rope_deltas = rope_deltas
-
-        return InputEmbeddingsFeatures(inputs_embeds=final_inputs_embeds)
+        # Keep mRoPE metadata with its prompt when the generator splits and
+        # re-batches rows, including rows with different amounts of padding.
+        position_ids, rope_deltas = self.language_model.get_rope_index(
+            input_ids, image_grid_thw, video_grid_thw, mask
+        )
+        return InputEmbeddingsFeatures(
+            inputs_embeds=final_inputs_embeds,
+            position_ids=position_ids,
+            rope_deltas=rope_deltas,
+        )
 
     @staticmethod
     def merge_input_ids_with_image_features(
@@ -146,21 +155,29 @@ class Model(nn.Module):
         **kwargs,
     ):
 
-        input_embeddings_features = self.get_input_embeddings(
-            input_ids, pixel_values, **kwargs
-        )
-        kwargs = {
-            "pixel_values": pixel_values,
-            **kwargs,
-        }
-        logits = self.language_model(
+        # A text continuation uses the image prompt's cached RoPE delta.
+        if (
+            pixel_values is not None
+            or not cache
+            or cache_position_offset(cache[0]) == 0
+        ):
+            features = self.get_input_embeddings(
+                input_ids,
+                pixel_values,
+                mask=mask if mask is not None and mask.ndim == 2 else None,
+                **kwargs,
+            )
+            kwargs["inputs_embeds"] = features.inputs_embeds
+            kwargs.setdefault("position_ids", features.position_ids)
+            kwargs.setdefault("rope_deltas", features.rope_deltas)
+
+        return self.language_model(
             input_ids,
-            input_embeddings_features.inputs_embeds,
+            pixel_values=pixel_values,
             mask=mask,
             cache=cache,
             **kwargs,
         )
-        return logits
 
     def sanitize(self, weights):
         if any(k.startswith("language_model.") for k in weights):

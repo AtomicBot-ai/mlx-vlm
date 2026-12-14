@@ -4794,8 +4794,8 @@ def test_prepare_inputs_image_limits_are_per_request(name):
     assert processor.image_processor.max_pixels == 1048576
 
 
-def test_paddleocr_vl_batch_generate_same_size_one_prompt_per_image():
-    from mlx_vlm.generate import batch_generate
+@pytest.fixture
+def tiny_paddleocr_vl():
     from mlx_vlm.models.paddleocr_vl.processing_paddleocr_vl import ImageProcessor
     from mlx_vlm.tests.test_models import model_case
 
@@ -4827,18 +4827,79 @@ def test_paddleocr_vl_batch_generate_same_size_one_prompt_per_image():
     )
     processor.detokenizer = NaiveStreamingDetokenizer(tokenizer)
     tokenizer.stopping_criteria = StoppingCriteria([])
+    return model, processor
 
-    images = [Image.new("RGB", (56, 28), color) for color in ("red", "blue")]
-    result = batch_generate(
-        model, processor, images=images, prompts=["OCR:", "OCR:"], max_tokens=2
+
+@pytest.mark.parametrize("size", [(56, 28), (112, 112)])
+def test_paddleocr_vl_batch_generate_same_size_one_prompt_per_image(
+    tiny_paddleocr_vl, size
+):
+    from mlx_vlm.generate import batch_generate
+
+    model, processor = tiny_paddleocr_vl
+
+    def transcribe(images):
+        return batch_generate(
+            model,
+            processor,
+            images=images,
+            prompts=["OCR:"] * len(images),
+            max_tokens=2,
+            manage_wired_limit=False,
+        ).texts
+
+    images = [Image.new("RGB", size, color) for color in ("red", "blue")]
+    assert transcribe(images) == [transcribe([image])[0] for image in images]
+
+
+def test_paddleocr_vl_batch_carries_per_row_image_positions(tiny_paddleocr_vl):
+    model, processor = tiny_paddleocr_vl
+    inputs = prepare_inputs(
+        processor,
+        images=[Image.new("RGB", size) for size in [(56, 28), (56, 56)]],
+        prompts=["[START]<|IMAGE_PLACEHOLDER|>OCR:"] * 2,
     )
-    expected = [
-        batch_generate(
-            model, processor, images=[image], prompts=["OCR:"], max_tokens=2
-        ).texts[0]
-        for image in images
-    ]
-    assert result.texts == expected
+    features = model.get_input_embeddings(
+        inputs["input_ids"],
+        inputs["pixel_values"],
+        mask=inputs["attention_mask"],
+        image_grid_thw=inputs["image_grid_thw"],
+    )
+    # The two grids merge to 1x2 and 2x2. Only the latter compresses positions.
+    assert features.rope_deltas.tolist() == [[0], [-2]]
+    for i, expected in enumerate(
+        [
+            [[1, 1], [1, 1], [1, 2]],
+            [[1, 1, 1, 1], [1, 1, 2, 2], [1, 2, 1, 2]],
+        ]
+    ):
+        image_tokens = inputs["input_ids"][i] == model.config.image_token_id
+        positions = np.asarray(features.position_ids[:, i])
+        np.testing.assert_array_equal(positions[:, np.asarray(image_tokens)], expected)
+
+
+def test_paddleocr_vl_image_positions_only_follow_cached_continuations(
+    tiny_paddleocr_vl,
+):
+    from mlx_vlm.models.cache import KVCache
+
+    model, processor = tiny_paddleocr_vl
+    inputs = prepare_inputs(
+        processor,
+        images=[Image.new("RGB", (112, 112), "blue")],
+        prompts=["[START]<|IMAGE_PLACEHOLDER|>OCR:"],
+    )
+    ids = inputs["input_ids"]
+    media = {key: inputs[key] for key in ("pixel_values", "image_grid_thw")}
+    text = mx.array([[4, 5, 4, 5, 4, 5]])
+    fresh = model(text).logits
+    full = model(ids, **media).logits
+    np.testing.assert_allclose(model(text).logits, fresh, atol=1e-5)
+
+    cache = [KVCache() for _ in model.layers]
+    model(ids[:, :-2], cache=cache, **media)
+    continuation = model(ids[:, -2:], cache=cache).logits
+    np.testing.assert_allclose(continuation, full[:, -2:], atol=1e-5)
 
 
 @pytest.mark.parametrize("sizes", [[(56, 28)], [(56, 28)] * 2, [(56, 28), (28, 84)]])

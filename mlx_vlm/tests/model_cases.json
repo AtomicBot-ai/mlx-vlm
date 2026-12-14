@@ -5316,7 +5316,7 @@
           "mrope_section": [1, 1, 2]
         }
       },
-      "checks": ["chunk_parity"]
+      "checks": ["chunk_parity", "prompt_metadata"]
     },
     {
       "module": "falcon_ocr",

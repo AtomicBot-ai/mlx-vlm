@@ -369,7 +369,7 @@ class VisionModel(nn.Module):
             return False
         if grid_thw.shape[0] <= 1:
             return False
-        if hidden_states.shape[0] != grid_thw.shape[0]:
+        if hidden_states.shape[0] not in (1, grid_thw.shape[0]):
             return False
 
         grids = [[int(dim) for dim in row] for row in grid_thw.tolist()]
@@ -380,7 +380,7 @@ class VisionModel(nn.Module):
             return False
 
         _, h, w = first_grid
-        return hidden_states.shape[1] == h * w
+        return hidden_states.shape[0] * hidden_states.shape[1] == len(grids) * h * w
 
     def _build_cu_seqlens(self, grid_thw: mx.array) -> mx.array:
         cu_seqlens = []
@@ -420,6 +420,11 @@ class VisionModel(nn.Module):
     def _forward_same_grid_batch(
         self, hidden_states: mx.array, grid_thw: mx.array
     ) -> mx.array:
+        # The processor packs images into one sequence. Restore the image
+        # axis so attention runs independently without a dense block mask.
+        hidden_states = hidden_states.reshape(
+            grid_thw.shape[0], -1, *hidden_states.shape[2:]
+        )
         hidden_states = self.embeddings.same_grid_batch(hidden_states, grid_thw)
         rotary_pos_emb = self.rot_pos_emb(grid_thw[:1])
 
