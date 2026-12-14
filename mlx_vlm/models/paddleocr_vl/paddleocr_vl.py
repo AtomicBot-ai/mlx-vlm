@@ -3,7 +3,11 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from ..base import InputEmbeddingsFeatures, install_auto_processor_patch
+from ..base import (
+    InputEmbeddingsFeatures,
+    cache_position_offset,
+    install_auto_processor_patch,
+)
 from .config import ModelConfig
 from .language import LanguageModel
 from .processing_paddleocr_vl import PaddleOCRVLProcessor
@@ -13,6 +17,8 @@ install_auto_processor_patch("paddleocr_vl", PaddleOCRVLProcessor)
 
 
 class Model(nn.Module):
+    uses_prompt_cache_for_embeddings = True
+
     def __init__(self, config: ModelConfig):
         super().__init__()
         self.config = config
@@ -23,6 +29,7 @@ class Model(nn.Module):
         self,
         input_ids: Optional[mx.array] = None,
         pixel_values: Optional[mx.array] = None,
+        prompt_cache=None,
         **kwargs,
     ):
         image_grid_thw = kwargs.pop("image_grid_thw", None)
@@ -31,10 +38,18 @@ class Model(nn.Module):
         grid_thw = image_grid_thw if image_grid_thw is not None else video_grid_thw
 
         if pixel_values is None:
-            self.language_model._position_ids = None
-            self.language_model._rope_deltas = None
+            inputs_embeds = self.language_model.model.embed_tokens(input_ids)
+            if prompt_cache and cache_position_offset(prompt_cache[0]) > 0:
+                # The suffix alone cannot reconstruct image positions. Let
+                # the language model advance from the cached prompt instead.
+                return InputEmbeddingsFeatures(inputs_embeds=inputs_embeds)
+            position_ids, rope_deltas = self.language_model.get_rope_index(
+                input_ids, attention_mask=mask
+            )
             return InputEmbeddingsFeatures(
-                inputs_embeds=self.language_model.model.embed_tokens(input_ids)
+                inputs_embeds=inputs_embeds,
+                position_ids=position_ids,
+                rope_deltas=rope_deltas,
             )
 
         dtype = self.visual.embeddings.patch_embedding.weight.dtype
@@ -60,14 +75,16 @@ class Model(nn.Module):
             input_ids,
         )
 
-        if image_grid_thw is not None or video_grid_thw is not None:
-            position_ids, rope_deltas = self.language_model.get_rope_index(
-                input_ids, image_grid_thw, video_grid_thw, mask
-            )
-            self.language_model._position_ids = position_ids
-            self.language_model._rope_deltas = rope_deltas
-
-        return InputEmbeddingsFeatures(inputs_embeds=final_inputs_embeds)
+        # Keep mRoPE metadata with its prompt when the generator splits and
+        # re-batches rows, including rows with different amounts of padding.
+        position_ids, rope_deltas = self.language_model.get_rope_index(
+            input_ids, image_grid_thw, video_grid_thw, mask
+        )
+        return InputEmbeddingsFeatures(
+            inputs_embeds=final_inputs_embeds,
+            position_ids=position_ids,
+            rope_deltas=rope_deltas,
+        )
 
     @staticmethod
     def merge_input_ids_with_image_features(
@@ -90,30 +107,25 @@ class Model(nn.Module):
         # Positions of <image> tokens in input_ids
         image_positions = input_ids == image_token_id
 
-        # Get dimensions
-        batch_size, seq_len = input_ids.shape
+        positions_per_sample = image_positions.sum(axis=1).tolist()
+        num_tokens = sum(positions_per_sample)
+        if num_tokens != image_features.shape[0]:
+            raise ValueError(
+                f"Found {num_tokens} image tokens for {image_features.shape[0]} image features."
+            )
 
         # Process each batch item
         batch_outputs = []
         feature_start_idx = 0
 
-        for batch_idx in range(batch_size):
-            # Get mask for this batch
+        for batch_idx, num_positions in enumerate(positions_per_sample):
             image_mask = image_positions[batch_idx]
-            num_positions = mx.sum(image_mask).item()
 
             if num_positions > 0:
                 # Extract features for this batch
                 batch_features = image_features[
                     feature_start_idx : feature_start_idx + num_positions
                 ]
-
-                # Validate we have the right number of features
-                if batch_features.shape[0] != num_positions:
-                    raise ValueError(
-                        f"Number of image token positions ({num_positions}) does not match "
-                        f"number of image features ({batch_features.shape[0]}) for batch {batch_idx}"
-                    )
 
                 # Create indices for gathering
                 cumsum = mx.cumsum(image_mask.astype(mx.int32))
@@ -151,21 +163,29 @@ class Model(nn.Module):
         **kwargs,
     ):
 
-        input_embeddings_features = self.get_input_embeddings(
-            input_ids, pixel_values, **kwargs
-        )
-        kwargs = {
-            "pixel_values": pixel_values,
-            **kwargs,
-        }
-        logits = self.language_model(
+        # A text continuation uses the image prompt's cached RoPE delta.
+        if (
+            pixel_values is not None
+            or not cache
+            or cache_position_offset(cache[0]) == 0
+        ):
+            features = self.get_input_embeddings(
+                input_ids,
+                pixel_values,
+                mask=mask if mask is not None and mask.ndim == 2 else None,
+                **kwargs,
+            )
+            kwargs["inputs_embeds"] = features.inputs_embeds
+            kwargs.setdefault("position_ids", features.position_ids)
+            kwargs.setdefault("rope_deltas", features.rope_deltas)
+
+        return self.language_model(
             input_ids,
-            input_embeddings_features.inputs_embeds,
+            pixel_values=pixel_values,
             mask=mask,
             cache=cache,
             **kwargs,
         )
-        return logits
 
     def sanitize(self, weights):
         if any(k.startswith("language_model.") for k in weights):

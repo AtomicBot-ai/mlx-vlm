@@ -4828,6 +4828,212 @@ def test_prepare_inputs_image_limits_are_per_request(name):
     assert processor.image_processor.max_pixels == 1048576
 
 
+@pytest.fixture
+def tiny_paddleocr_vl():
+    from mlx_vlm.models.paddleocr_vl.processing_paddleocr_vl import ImageProcessor
+    from mlx_vlm.tests.test_models import model_case
+
+    marker = "<|IMAGE_PLACEHOLDER|>"
+    tokens = ["[UNK]", "[PAD]", "[START]", marker, "OCR", ":"]
+    tokenizer = fast_tokenizer(tokens)
+    tokenizer.add_tokens(["[START]", marker], special_tokens=True)
+    tokenizer.chat_template = (
+        "{% for part in messages[0].content %}"
+        "{% if part.type == 'image' %}[START]<|IMAGE_PLACEHOLDER|>"
+        "{% else %}{{ part.text }}{% endif %}{% endfor %}"
+    )
+    module, config = regression_config(
+        model_case("TestGetInputEmbeddings.paddleocr_vl_input_embeddings"),
+        {
+            "vision_start_token_id": tokens.index("[START]"),
+            "image_token_id": tokens.index(marker),
+            "text_config": {
+                "hidden_size": 1024,  # PaddleOCR vision projector output width
+                "vocab_size": len(tokens),
+                "rope_scaling": {"type": "default", "mrope_section": [1, 1, 2]},
+            },
+        },
+    )
+    mx.random.seed(17)
+    model = module.Model(config)
+    processor = module.PaddleOCRVLProcessor(
+        image_processor=ImageProcessor(min_pixels=28 * 28), tokenizer=tokenizer
+    )
+    processor.detokenizer = NaiveStreamingDetokenizer(tokenizer)
+    tokenizer.stopping_criteria = StoppingCriteria([])
+    return model, processor
+
+
+@pytest.mark.parametrize("size", [(56, 28), (112, 112)])
+def test_paddleocr_vl_batch_generate_same_size_one_prompt_per_image(
+    tiny_paddleocr_vl, size
+):
+    from mlx_vlm.generate import batch_generate
+
+    model, processor = tiny_paddleocr_vl
+
+    def transcribe(images):
+        return batch_generate(
+            model,
+            processor,
+            images=images,
+            prompts=["OCR:"] * len(images),
+            max_tokens=2,
+            manage_wired_limit=False,
+        ).texts
+
+    images = [Image.new("RGB", size, color) for color in ("red", "blue")]
+    assert transcribe(images) == [transcribe([image])[0] for image in images]
+
+
+def test_paddleocr_vl_batch_carries_per_row_image_positions(tiny_paddleocr_vl):
+    model, processor = tiny_paddleocr_vl
+    inputs = prepare_inputs(
+        processor,
+        images=[Image.new("RGB", size) for size in [(56, 28), (56, 56)]],
+        prompts=["[START]<|IMAGE_PLACEHOLDER|>OCR:"] * 2,
+    )
+    features = model.get_input_embeddings(
+        inputs["input_ids"],
+        inputs["pixel_values"],
+        mask=inputs["attention_mask"],
+        image_grid_thw=inputs["image_grid_thw"],
+    )
+    # The two grids merge to 1x2 and 2x2. Only the latter compresses positions.
+    assert features.rope_deltas.tolist() == [[0], [-2]]
+    for i, expected in enumerate(
+        [
+            [[1, 1], [1, 1], [1, 2]],
+            [[1, 1, 1, 1], [1, 1, 2, 2], [1, 2, 1, 2]],
+        ]
+    ):
+        image_tokens = inputs["input_ids"][i] == model.config.image_token_id
+        positions = np.asarray(features.position_ids[:, i])
+        np.testing.assert_array_equal(positions[:, np.asarray(image_tokens)], expected)
+
+
+def test_paddleocr_vl_image_positions_only_follow_cached_continuations(
+    tiny_paddleocr_vl,
+):
+    from mlx_vlm.models.cache import KVCache
+
+    model, processor = tiny_paddleocr_vl
+    inputs = prepare_inputs(
+        processor,
+        images=[Image.new("RGB", (112, 112), "blue")],
+        prompts=["[START]<|IMAGE_PLACEHOLDER|>OCR:"],
+    )
+    ids = inputs["input_ids"]
+    media = {key: inputs[key] for key in ("pixel_values", "image_grid_thw")}
+    text = mx.array([[4, 5, 4, 5, 4, 5]])
+    fresh = model(text).logits
+    full = model(ids, **media).logits
+    np.testing.assert_allclose(model(text).logits, fresh, atol=1e-5)
+
+    cache = [KVCache() for _ in model.layers]
+    model(ids[:, :-2], cache=cache, **media)
+    continuation = model(ids[:, -2:], cache=cache).logits
+    np.testing.assert_allclose(continuation, full[:, -2:], atol=1e-5)
+
+
+@pytest.mark.parametrize("suffix_length, step", [(1, 1), (2, 1), (2, None)])
+def test_paddleocr_vl_generate_step_resumes_image_cache(
+    tiny_paddleocr_vl, suffix_length, step
+):
+    from mlx_vlm.generate import generate_step
+    from mlx_vlm.models.cache import make_prompt_cache
+
+    model, processor = tiny_paddleocr_vl
+    inputs = prepare_inputs(
+        processor,
+        images=[Image.new("RGB", (112, 112), "blue")],
+        prompts=["[START]<|IMAGE_PLACEHOLDER|>OCR:"],
+    )
+    ids = inputs["input_ids"]
+    media = {key: inputs[key] for key in ("pixel_values", "image_grid_thw")}
+    positions, deltas = model.language_model.get_rope_index(
+        ids, media["image_grid_thw"]
+    )
+
+    def resume(**metadata):
+        cache = make_prompt_cache(model.language_model)
+        model(ids[:, :-suffix_length], cache=cache, **media)
+        # A separate prompt must not replace the image cache's RoPE delta.
+        model(mx.array([[4, 5]]))
+        output = list(
+            generate_step(
+                ids[:, -suffix_length:],
+                model,
+                None,
+                None,
+                prompt_cache=cache,
+                prefill_step_size=step,
+                max_tokens=2,
+                **metadata,
+            )
+        )
+        return mx.stack([logprobs for _, logprobs in output])
+
+    expected = resume(position_ids=positions, rope_deltas=deltas)
+    np.testing.assert_allclose(resume(), expected, atol=1e-5)
+
+
+@pytest.mark.parametrize("sizes", [[(56, 28)], [(56, 28)] * 2, [(56, 28), (28, 84)]])
+def test_paddleocr_vl_still_image_patches_and_tokens(sizes):
+    from mlx_vlm.models.paddleocr_vl.processing_paddleocr_vl import (
+        ImageProcessor,
+        PaddleOCRVLProcessor,
+    )
+
+    tok = ProcessorTokenizer(tokens={"<image>": 100, "|": 9})
+    image_processor = ImageProcessor(
+        min_pixels=28 * 28, do_rescale=False, do_normalize=False
+    )
+    with _ignore_types(PaddleOCRVLProcessor):
+        processor = PaddleOCRVLProcessor(image_processor=image_processor, tokenizer=tok)
+
+    rng = np.random.default_rng(42)
+    images, grids, patches, expected_ids = [], [], [], []
+    for width, height in sizes:
+        pixels = rng.integers(256, size=(height, width, 3), dtype=np.uint8)
+        images.append(Image.fromarray(pixels))
+        grid_h, grid_w = height // 14, width // 14
+        grids.append((1, grid_h, grid_w))
+        for y in range(0, height, 14):
+            for x in range(0, width, 14):
+                patches.append(pixels[y : y + 14, x : x + 14].transpose(2, 0, 1))
+        if expected_ids:
+            expected_ids.append(9)
+        expected_ids.extend([100] * (grid_h * grid_w // 4))
+
+    inputs = processor(images=images, text="|".join([tok.image_token] * len(images)))
+    np.testing.assert_array_equal(inputs["image_grid_thw"], grids)
+    np.testing.assert_array_equal(inputs["pixel_values"], np.stack(patches)[None])
+    np.testing.assert_array_equal(inputs["input_ids"], [expected_ids])
+
+
+@pytest.mark.parametrize(
+    ("text", "count"), [("<image>", 1), (["<image>", "<image><image>"], 3), ("OCR:", 0)]
+)
+def test_paddleocr_vl_rejects_image_placeholder_mismatch(text, count):
+    from mlx_vlm.models.paddleocr_vl.processing_paddleocr_vl import (
+        ImageProcessor,
+        PaddleOCRVLProcessor,
+    )
+
+    tok = ProcessorTokenizer(tokens={"<image>": 100})
+    with _ignore_types(PaddleOCRVLProcessor):
+        processor = PaddleOCRVLProcessor(
+            image_processor=ImageProcessor(min_pixels=28 * 28), tokenizer=tok
+        )
+
+    image = Image.new("RGB", (28, 28))
+    with pytest.raises(
+        ValueError, match=f"Found {count} image placeholders for 2 images"
+    ):
+        processor(images=[image, image], text=text)
+
+
 def test_paddleocr_vl_image_limits_reach_image_processor():
     # PaddleOCR-VL-1.8's "Spotting:" task needs a larger max_pixels; the
     # processor used to drop these kwargs (and ignored `size`) silently.

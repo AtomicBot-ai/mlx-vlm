@@ -123,6 +123,28 @@ result = generate(
 print(result.text)
 ```
 
+### Transcribe several crops in input order
+
+For a separate transcription of each crop, pass one raw `OCR:` prompt per
+image to `batch_generate`. It applies the chat template internally and
+returns one text per input, in order.
+
+```python
+from mlx_vlm.generate import batch_generate
+
+# Reuse the model and processor loaded above.
+paths = ["/path/to/title.png", "/path/to/paragraph.png"]
+result = batch_generate(
+    model, processor, images=paths, prompts=["OCR:"] * len(paths), max_tokens=512
+)
+for path, text in zip(paths, result.texts):
+    print(path, text)
+```
+
+Passing both images to a single `generate` prompt produces one shared answer.
+With PaddleOCR-VL-1.8, that answer can omit text from a crop even when both
+crops are readable individually.
+
 ## Prompt Notes
 
 - `OCR:` is the default prompt for plain text extraction.

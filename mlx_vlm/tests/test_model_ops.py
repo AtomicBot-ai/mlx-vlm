@@ -665,6 +665,33 @@ def _assert_allclose(actual, expected, atol=1e-5, rtol=1e-5):
     )
 
 
+@pytest.mark.parametrize("num_features", [2, 4])
+def test_paddleocr_vl_rejects_feature_count_mismatch(num_features):
+    from mlx_vlm.models.paddleocr_vl import Model
+
+    ids = mx.array([[1, 9, 9], [9, 1, 1]])
+    features = mx.zeros((num_features, 2))
+    embeds = mx.zeros((*ids.shape, 2))
+    with pytest.raises(
+        ValueError, match=f"3 image tokens for {num_features} image features"
+    ):
+        Model.merge_input_ids_with_image_features(9, features, embeds, ids)
+
+
+def test_paddleocr_vl_merges_image_features_in_batch_order():
+    from mlx_vlm.models.paddleocr_vl import Model
+
+    ids = mx.array([[1, 9, 9], [1, 1, 1], [9, 1, 1]])
+    features = mx.array([[10, 11], [20, 21], [30, 31]])
+    embeds = mx.zeros((*ids.shape, 2))
+    merged = Model.merge_input_ids_with_image_features(9, features, embeds, ids)
+    assert merged.tolist() == [
+        [[0, 0], [10, 11], [20, 21]],
+        [[0, 0], [0, 0], [0, 0]],
+        [[30, 31], [0, 0], [0, 0]],
+    ]
+
+
 def _tiny_vision_model():
     return VisionModel(
         VisionConfig(
@@ -731,13 +758,23 @@ def test_paddle_attention_uses_no_mask_for_single_segment():
     [([1, 2, 2], True), ([1, 1, 4], False)],
     ids=["same-grid", "mixed-grid"],
 )
-def test_paddle_batch_matches_packed_fallback(second_grid, fast_path):
+@pytest.mark.parametrize("packed", [False, True])
+def test_paddle_batch_matches_packed_fallback(second_grid, fast_path, packed):
     model = _tiny_vision_model()
     pixels = mx.random.uniform(shape=(2, 4, 3, 2, 2))
     grid = mx.array([[1, 2, 2], second_grid], dtype=mx.int32)
-    assert model._use_same_grid_batch_path(pixels, grid, False) == fast_path
-    output = model(pixels, grid, output_hidden_states=False)
-    expected = model(pixels.reshape(1, 8, 3, 2, 2), grid, output_hidden_states=False)
+    if packed:
+        pixels = pixels.reshape(1, 8, 3, 2, 2)
+    with patch.object(
+        mx.fast,
+        "scaled_dot_product_attention",
+        wraps=mx.fast.scaled_dot_product_attention,
+    ) as sdpa:
+        output = model(pixels, grid, output_hidden_states=False)
+    assert sdpa.call_args.args[0].shape[0] == (2 if fast_path else 1)
+    assert (sdpa.call_args.kwargs["mask"] is None) == fast_path
+    # Requesting hidden states forces the masked reference path for both layouts.
+    expected = model(pixels.reshape(1, 8, 3, 2, 2), grid, output_hidden_states=True)
     assert output.shape == (8, 1024)
     _assert_allclose(output, expected)
 
