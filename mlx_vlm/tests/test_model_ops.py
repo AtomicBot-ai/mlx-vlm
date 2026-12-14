@@ -9,6 +9,7 @@ import shutil
 import stat
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import asdict
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -1755,6 +1756,14 @@ def test_one_bit_matmul_matches_dense(group, input_dims, output_dims, shape, see
     assert mx.allclose(out, reference, rtol=1e-5, atol=1e-4).item()
 
 
+@contextmanager
+def _cpu_without_metal_kernel(kernel):
+    # A Metal kernel can still run inside a CPU stream on a Mac.
+    error = AssertionError(f"{kernel} called on CPU")
+    with mx.stream(mx.cpu), patch(kernel, side_effect=error):
+        yield
+
+
 @pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
 @pytest.mark.parametrize("words", [0, 2, 3, 4])
 @pytest.mark.parametrize("single", [False, True])
@@ -1774,7 +1783,7 @@ def test_llguidance_mask_on_cpu(dtype, words, single):
     if single:
         values, mask, expected = values[0], mask[0], expected[:1]
 
-    with mx.stream(mx.cpu):
+    with _cpu_without_metal_kernel("mlx_vlm.structured._LLGUIDANCE_MASK_KERNEL"):
         logits = mx.array(values, dtype)
         packed = mx.array(mask.view(np.int32))
         output = _apply_llguidance_mask(logits, packed)
@@ -1782,8 +1791,9 @@ def test_llguidance_mask_on_cpu(dtype, words, single):
         np.testing.assert_array_equal(np.array(output.astype(mx.float32)), expected)
 
     if words and mx.metal.is_available():
-        metal = _apply_llguidance_mask(logits, packed)
-        assert mx.array_equal(output, metal).item()
+        with mx.stream(mx.gpu):
+            metal = _apply_llguidance_mask(logits, packed)
+            assert mx.array_equal(output, metal).item()
 
 
 @pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
@@ -1800,7 +1810,7 @@ def test_bitlinear_on_cpu(dtype, shape, invert):
     values = rng.integers(-4, 5, shape).astype(np.float32)
     expected = (values @ weights.T) * (0.5 if invert else 2) + np.arange(8)
 
-    with mx.stream(mx.cpu):
+    with _cpu_without_metal_kernel("mlx_vlm.models.bitnet.bitlinear._bitlinear_kernel"):
         layer = BitLinear(64, 8, bias=True, invert_weight_scales=invert)
         layer.weight = mx.array(packed)
         layer.weight_scale = mx.array([2.0], dtype)
@@ -1811,14 +1821,15 @@ def test_bitlinear_on_cpu(dtype, shape, invert):
         np.testing.assert_array_equal(np.array(output.astype(mx.float32)), expected)
 
     if mx.metal.is_available():
-        assert mx.array_equal(output, layer(x)).item()
+        with mx.stream(mx.gpu):
+            assert mx.array_equal(output, layer(x)).item()
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
 def test_bitlinear_inverted_scale_rounds_before_multiply(dtype):
     from mlx_vlm.models.bitnet.bitlinear import BitLinear
 
-    with mx.stream(mx.cpu):
+    with _cpu_without_metal_kernel("mlx_vlm.models.bitnet.bitlinear._bitlinear_kernel"):
         layer = BitLinear(4, 4, bias=False, invert_weight_scales=True)
         layer.weight = mx.full((1, 4), 0xAA, dtype=mx.uint8)  # Four rows of +1.
         layer.weight_scale = mx.array([3.0], dtype)
