@@ -1849,14 +1849,28 @@ def test_nanbeige_loop_cache_and_chunked_prefill(skip_norm, loops, loss_weights)
     model = module.Model(config)
     resolved, kind = get_model_and_args(asdict(config))
     assert resolved.Model is type(model) and kind == "nanbeige"
-    count = (len(loss_weights) + 1 if loss_weights else loops) * 2
+    passes = len(loss_weights) + 1 if loss_weights else loops
+    language = model.language_model
+    decoder = language.model
+    count = passes * len(decoder.layers)
     assert len(model.layers) == count
     assert all(
-        layer is model.language_model.model.layers[i % 2]
+        layer is decoder.layers[i % len(decoder.layers)]
         for i, layer in enumerate(model.layers)
     )
     ids = mx.array([[1, 2, 3, 4, 5, 6]])
-    expected = model(ids).logits
+    # Unroll the physical blocks independently of the looped forward. Normalize
+    # the final output once, and optionally the input to each subsequent pass.
+    h = decoder.embed_tokens(ids)
+    for visit in range(passes):
+        if visit and not skip_norm:
+            h = decoder.norm(h)
+        for layer in decoder.layers:
+            h = layer(h, mask="causal")
+    expected = language.lm_head(decoder.norm(h))
+    np.testing.assert_allclose(
+        np.array(model(ids).logits), np.array(expected), atol=2e-5
+    )
     for chunks in ((1, 1, 1, 1, 1, 1), (2, 3, 1)):
         cache = make_prompt_cache(model)
         assert len(cache) == len({id(c) for c in cache}) == count
@@ -1871,10 +1885,77 @@ def test_nanbeige_loop_cache_and_chunked_prefill(skip_norm, loops, loss_weights)
             rtol=2e-5,
         )
         assert all(c.offset == ids.shape[1] for c in cache)
-        if count > 2:
-            assert not mx.allclose(cache[0].keys, cache[2].keys).item()
+        if passes > 1:
+            assert not mx.allclose(
+                cache[0].keys, cache[len(decoder.layers)].keys
+            ).item()
     with pytest.raises(ValueError, match="cache entries"):
         model(ids, cache=[KVCache()])
+
+
+def test_nanbeige_explicit_padding_mask():
+    model = regression_model(model_case("nanbeige"))
+    ids = mx.array([[0, 0, 1, 2], [3, 4, 5, 6]])
+    mask = (ids != 0).astype(mx.int32)
+    expected = model(ids[:1, 2:]).logits
+    cache = model.make_cache()
+    for prompt_cache in (None, cache):
+        actual = model(ids, mask=mask, cache=prompt_cache).logits
+        assert mx.allclose(actual[:1, 2:], expected, atol=2e-5).item()
+        assert mx.allclose(actual[1:], model(ids[1:]).logits, atol=2e-5).item()
+    # Decode no longer receives the prompt mask.
+    decoded = model(mx.array([[7], [8]]), cache=cache).logits
+    solo = model(mx.array([[1, 2, 7]])).logits
+    assert mx.allclose(decoded[:1], solo[:, -1:], atol=2e-5).item()
+
+
+@pytest.mark.parametrize("step,bits", [(None, None), (1, None), (3, None), (3, 8)])
+def test_nanbeige_padded_generation(step, bits):
+    from mlx_vlm.generate.ar import generate_step
+
+    model = regression_model(model_case("nanbeige"))
+
+    def tokens(ids):
+        return [
+            token
+            for token, _ in generate_step(
+                ids,
+                model,
+                None,
+                ids != 0,
+                temperature=0,
+                max_tokens=3,
+                prefill_step_size=step,
+                kv_bits=bits,
+                kv_group_size=32,
+                kv_quant_scheme="uniform",
+                quantized_kv_start=0,
+            )
+        ]
+
+    assert tokens(mx.array([[0, 0, 1, 2]])) == tokens(mx.array([[1, 2]]))
+
+
+@pytest.mark.parametrize("limit,pad", [(8, 0), (8, 2), (4, 0)])
+def test_nanbeige_bounded_prompt_cache(limit, pad):
+    model = regression_model(model_case("nanbeige"))
+    ids = mx.arange(1, 22)[None]
+    valid = mx.arange(21)[None] >= pad
+    outputs = []
+    for owner, schedule in ((model, [1] * 21), (model.language_model, [12, 7, 1, 1])):
+        cache = make_prompt_cache(owner, max_kv_size=limit)
+        assert len(cache) == len({id(c) for c in cache}) == 4
+        chunks = []
+        start = 0
+        for length in schedule:
+            mask = valid[:, start : start + length] if start < pad else None
+            chunks.append(
+                owner(ids[:, start : start + length], mask=mask, cache=cache).logits
+            )
+            start += length
+        assert all(c.size() == c.state[0].shape[2] == limit for c in cache)
+        outputs.append(mx.concatenate(chunks, axis=1))
+    assert mx.allclose(outputs[0][:, pad:], outputs[1][:, pad:], atol=2e-5).item()
 
 
 def test_nanbeige_checkpoint_roundtrip_and_speculative_cache(tmp_path):
