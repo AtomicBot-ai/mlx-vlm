@@ -59,6 +59,18 @@ def test_ocrbench_hme100k_ignores_latex_token_spacing():
     assert not evaluate_answer("Y_{2}=-1", references, "HME100k")
 
 
+@pytest.mark.parametrize(
+    "separator, expected",
+    [(" ", True), ("\n", True), ("\t", False), ("\u00a0", False), ("\r\n", False)],
+)
+def test_ocrbench_hme100k_internal_whitespace(separator, expected):
+    from mlx_vlm.evals.ocrbench import evaluate_answer
+
+    formula = f"x{separator}+1"
+    assert evaluate_answer(formula, ["x+1"], "HME100k") is expected
+    assert evaluate_answer("x+1", [formula], "HME100k") is expected
+
+
 def test_ocrbench_newlines_in_prediction_count_as_spaces():
     from mlx_vlm.evals.ocrbench import evaluate_answer
 

@@ -35,6 +35,10 @@ def normalize_answer(response: str, problem: dict) -> Optional[str]:
     return response.strip()
 
 
+def _normalize_hme100k(text: str) -> str:
+    return text.strip().replace("\n", " ").replace(" ", "")
+
+
 def evaluate_answer(
     prediction: Optional[str], ground_truth: list, dataset: str = ""
 ) -> bool:
@@ -42,14 +46,14 @@ def evaluate_answer(
 
     Follows the official OCRBench scorer: newlines count as spaces, and the
     matching is case-insensitive, except for HME100k formulas, which are
-    compared case-sensitively with all whitespace removed because the
-    references are tokenized LaTeX ("y _ { 2 } = - 1").
+    compared case-sensitively after trimming and removing only internal
+    ASCII spaces and line feeds.
     """
     if prediction is None:
         return False
     if dataset == "HME100k":
-        pred = "".join(prediction.split())
-        return any("".join(str(a).split()) in pred for a in ground_truth)
+        pred = _normalize_hme100k(prediction)
+        return any(_normalize_hme100k(str(a)) in pred for a in ground_truth)
     pred = prediction.lower().strip().replace("\n", " ")
     return any(str(a).lower().strip().replace("\n", " ") in pred for a in ground_truth)
 
