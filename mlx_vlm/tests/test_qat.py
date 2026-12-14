@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 import mlx.core as mx
 import mlx.nn as nn
 
@@ -32,6 +34,28 @@ def test_off_grid_is_left_alone():
     mx.random.seed(0)
     assert q4_0_grid(mx.random.normal((64, 256)).astype(mx.bfloat16)) is None
     assert q4_0_grid(on_grid((64, 256), low=-7, high=8)) is None
+
+
+def test_grid_chunking_preserves_expert_layout_and_checks_tail(monkeypatch):
+    from mlx_vlm.quant import qat
+
+    mx.random.seed(0)
+    w = on_grid((3, 5, 96))
+    expected = q4_0_grid(w)
+    # Split across both row and expert boundaries, with a short final chunk.
+    monkeypatch.setattr(qat, "_GROUPS_PER_CHUNK", 7)
+    with patch.object(qat, "_pack_groups", wraps=qat._pack_groups) as pack:
+        actual = q4_0_grid(w)
+    assert pack.call_count > 1
+    for call in pack.call_args_list:
+        groups = call.args[0]
+        assert groups.dtype == w.dtype
+        assert groups.shape[0] <= 7
+    for result, reference in zip(actual, expected):
+        assert mx.array_equal(result, reference)
+
+    w[-1, -1, -32:] = mx.arange(32).astype(w.dtype)
+    assert q4_0_grid(w) is None
 
 
 class TwoLayers(nn.Module):
@@ -69,3 +93,49 @@ def test_quantize_qat_with_other_settings():
         "mode": "affine",
     }
     assert "other" not in config["quantization"]
+
+
+def test_qat_uses_group_32_when_default_group_does_not_fit():
+    mx.random.seed(0)
+    model = nn.Module()
+    model.proj = nn.Linear(96, 16, bias=False)
+    w = on_grid((16, 96))
+    model.proj.weight = w
+    model.other = nn.Linear(96, 16, bias=False)
+    other = model.other
+
+    model, config = quantize_qat(model, {}, group_size=None, bits=None)
+    proj = model.proj
+    assert isinstance(proj, nn.QuantizedLinear)
+    assert (proj.group_size, proj.bits, proj.mode) == (32, 4, "affine")
+    assert mx.allclose(
+        dequantize(proj.weight, proj.scales, proj.biases), w, rtol=2**-7, atol=0
+    )
+    assert config["quantization"]["proj"] == {
+        "group_size": 32,
+        "bits": 4,
+        "mode": "affine",
+    }
+    assert model.other is other
+    assert "other" not in config["quantization"]
+
+
+def test_qat_leaves_packed_weights_to_the_model_predicate():
+    mx.random.seed(0)
+    model = TwoLayers()
+    params = {"group_size": 32, "bits": 8, "mode": "mxfp8"}
+    packed = model.other.to_quantized(**params)
+    # Packed zero words would also pass the floating-point grid search.
+    packed.weight = mx.zeros_like(packed.weight)
+    model.other = packed
+
+    def predicate(path, module, *, quantization):
+        assert quantization == params
+        return True
+
+    model, config = quantize_qat(
+        model, {"quantization": params}, **params, quant_predicate=predicate
+    )
+    assert model.other is packed
+    assert config["quantization"]["other"] == params
+    assert (model.qat.group_size, model.qat.bits, model.qat.mode) == (32, 4, "affine")

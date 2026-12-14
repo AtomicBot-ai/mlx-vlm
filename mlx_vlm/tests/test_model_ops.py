@@ -3299,18 +3299,22 @@ def _fp8_conversion_case(family):
 
 
 @pytest.mark.parametrize(
-    "family,q_bits,q_mode",
+    "family,q_bits,q_mode,quant_method",
     [
-        ("qwen3_5", None, "affine"),
-        ("ernie5_5_moe", None, "affine"),
-        ("ernie5_5_moe", 4, "affine"),
-        ("ernie5_5_moe", 8, "affine"),
-        ("ernie5_5_moe", 8, "mxfp8"),
-        ("ernie5_5_moe", 4, "mxfp4"),
-        ("ernie5_5_moe", 4, "nvfp4"),
+        ("qwen3_5", None, "affine", "rtn"),
+        ("ernie5_5_moe", None, "affine", "rtn"),
+        ("ernie5_5_moe", 4, "affine", "rtn"),
+        ("ernie5_5_moe", 8, "affine", "rtn"),
+        ("ernie5_5_moe", 8, "mxfp8", "rtn"),
+        ("ernie5_5_moe", 4, "mxfp4", "rtn"),
+        ("ernie5_5_moe", 4, "nvfp4", "rtn"),
+        ("ernie5_5_moe", 4, "affine", "qat"),
+        ("ernie5_5_moe", 8, "affine", "qat"),
     ],
 )
-def test_convert_fp8_preserves_loaded_layout(tmp_path, family, q_bits, q_mode):
+def test_convert_fp8_preserves_loaded_layout(
+    tmp_path, family, q_bits, q_mode, quant_method
+):
     from mlx_vlm.convert import convert
 
     mx.random.seed(55)
@@ -3358,6 +3362,7 @@ def test_convert_fp8_preserves_loaded_layout(tmp_path, family, q_bits, q_mode):
             str(source),
             str(destination),
             quantize=q_bits is not None,
+            quant_method=quant_method,
             q_bits=q_bits,
             q_mode=q_mode,
             q_group_size=None,
