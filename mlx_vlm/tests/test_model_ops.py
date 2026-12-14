@@ -9,6 +9,7 @@ import shutil
 import stat
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import asdict
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -1753,6 +1754,94 @@ def test_one_bit_matmul_matches_dense(group, input_dims, output_dims, shape, see
     mx.eval(out, reference)
     assert out.shape == (*shape[:-1], output_dims)
     assert mx.allclose(out, reference, rtol=1e-5, atol=1e-4).item()
+
+
+@contextmanager
+def _cpu_without_metal_kernel(kernel):
+    # A Metal kernel can still run inside a CPU stream on a Mac.
+    error = AssertionError(f"{kernel} called on CPU")
+    with mx.stream(mx.cpu), patch(kernel, side_effect=error):
+        yield
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+@pytest.mark.parametrize("words", [0, 2, 3, 4])
+@pytest.mark.parametrize("single", [False, True])
+def test_llguidance_mask_on_cpu(dtype, words, single):
+    from mlx_vlm.structured import _apply_llguidance_mask
+
+    rng = np.random.default_rng(0)
+    mask = rng.integers(0, 2**32, (2, words), dtype=np.uint32)
+    if words:
+        mask[:, 0] |= np.uint32(1 << 31)
+    values = np.arange(140, dtype=np.float32).reshape(2, 70)
+    expected = np.full_like(values, -np.inf)
+    for b in range(2):
+        for t in range(70):
+            if t // 32 < words and (int(mask[b, t // 32]) >> (t % 32)) & 1:
+                expected[b, t] = values[b, t]
+    if single:
+        values, mask, expected = values[0], mask[0], expected[:1]
+
+    with _cpu_without_metal_kernel("mlx_vlm.structured._LLGUIDANCE_MASK_KERNEL"):
+        logits = mx.array(values, dtype)
+        packed = mx.array(mask.view(np.int32))
+        output = _apply_llguidance_mask(logits, packed)
+        assert output.dtype == dtype
+        np.testing.assert_array_equal(np.array(output.astype(mx.float32)), expected)
+
+    if words and mx.metal.is_available():
+        with mx.stream(mx.gpu):
+            metal = _apply_llguidance_mask(logits, packed)
+            assert mx.array_equal(output, metal).item()
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("shape", [(2, 64), (2, 3, 64)])
+@pytest.mark.parametrize("invert", [False, True])
+def test_bitlinear_on_cpu(dtype, shape, invert):
+    from mlx_vlm.models.bitnet.bitlinear import BitLinear
+
+    rng = np.random.default_rng(1)
+    packed = rng.integers(0, 256, (2, 64), dtype=np.uint8)
+    weights = np.concatenate(
+        [((packed >> (2 * i)) & 3).astype(np.float32) - 1 for i in range(4)]
+    )
+    values = rng.integers(-4, 5, shape).astype(np.float32)
+    expected = (values @ weights.T) * (0.5 if invert else 2) + np.arange(8)
+
+    with _cpu_without_metal_kernel("mlx_vlm.models.bitnet.bitlinear._bitlinear_kernel"):
+        layer = BitLinear(64, 8, bias=True, invert_weight_scales=invert)
+        layer.weight = mx.array(packed)
+        layer.weight_scale = mx.array([2.0], dtype)
+        layer.bias = mx.arange(8, dtype=dtype)
+        x = mx.array(values, dtype)
+        output = layer(x)
+        assert output.dtype == dtype
+        np.testing.assert_array_equal(np.array(output.astype(mx.float32)), expected)
+
+    if mx.metal.is_available():
+        with mx.stream(mx.gpu):
+            assert mx.array_equal(output, layer(x)).item()
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_bitlinear_inverted_scale_rounds_before_multiply(dtype):
+    from mlx_vlm.models.bitnet.bitlinear import BitLinear
+
+    with _cpu_without_metal_kernel("mlx_vlm.models.bitnet.bitlinear._bitlinear_kernel"):
+        layer = BitLinear(4, 4, bias=False, invert_weight_scales=True)
+        layer.weight = mx.full((1, 4), 0xAA, dtype=mx.uint8)  # Four rows of +1.
+        layer.weight_scale = mx.array([3.0], dtype)
+        x = mx.array([[1, 1, 1, 2]], dtype)
+        # Rounding 1/3 before multiplying by 5 differs from rounding 5/3.
+        reciprocal = mx.array(1 / 3, dtype).item()
+        expected = mx.full((1, 4), 5 * reciprocal, dtype=dtype)
+        assert mx.array_equal(layer(x), expected).item()
+
+    if mx.metal.is_available():
+        with mx.stream(mx.gpu):
+            assert mx.array_equal(layer(x), expected).item()
 
 
 def test_one_bit_linear_applies_output_bias():

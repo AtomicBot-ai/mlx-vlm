@@ -80,19 +80,31 @@ class BitLinear(nn.Module):
             raise ValueError(
                 f"BitLinear input dtype {x.dtype} does not match scale dtype {dtype}"
             )
-        output = _bitlinear_kernel(
-            inputs=[x, packed_weights, self.weight_scale],
-            template=[
-                ("T", dtype),
-                ("invert_weight_scales", self.invert_weight_scales),
-                ("in_features", in_features),
-                ("out_features", self.out_features),
-            ],
-            grid=(32, total_batch_elements * self.out_features // 4, 1),
-            threadgroup=(32, 1, 1),
-            output_shapes=[(total_batch_elements, self.out_features)],
-            output_dtypes=[dtype],
-        )[0]
+        if mx.default_device() != mx.gpu or not mx.metal.is_available():
+            shifts = mx.arange(0, 8, 2, dtype=mx.uint8)[:, None, None]
+            # Each bit pair maps to a separate block of output rows.
+            weights = ((packed_weights[None, :, :] >> shifts) & 3).astype(mx.float32)
+            weights = (weights - 1).reshape(self.out_features, in_features)
+            # Metal rounds the reciprocal in the scale dtype before widening.
+            scale = self.weight_scale.reshape(-1)[0]
+            if self.invert_weight_scales:
+                scale = 1 / scale
+            scale = scale.astype(mx.float32)
+            output = ((x.astype(mx.float32) @ weights.T) * scale).astype(dtype)
+        else:
+            output = _bitlinear_kernel(
+                inputs=[x, packed_weights, self.weight_scale],
+                template=[
+                    ("T", dtype),
+                    ("invert_weight_scales", self.invert_weight_scales),
+                    ("in_features", in_features),
+                    ("out_features", self.out_features),
+                ],
+                grid=(32, total_batch_elements * self.out_features // 4, 1),
+                threadgroup=(32, 1, 1),
+                output_shapes=[(total_batch_elements, self.out_features)],
+                output_dtypes=[dtype],
+            )[0]
         if len(original_shape) > 2:
             output = output.reshape(*original_shape[:-1], self.out_features)
         return output
