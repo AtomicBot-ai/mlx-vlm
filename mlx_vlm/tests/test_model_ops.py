@@ -1814,6 +1814,25 @@ def test_bitlinear_on_cpu(dtype, shape, invert):
         assert mx.array_equal(output, layer(x)).item()
 
 
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_bitlinear_inverted_scale_rounds_before_multiply(dtype):
+    from mlx_vlm.models.bitnet.bitlinear import BitLinear
+
+    with mx.stream(mx.cpu):
+        layer = BitLinear(4, 4, bias=False, invert_weight_scales=True)
+        layer.weight = mx.full((1, 4), 0xAA, dtype=mx.uint8)  # Four rows of +1.
+        layer.weight_scale = mx.array([3.0], dtype)
+        x = mx.array([[1, 1, 1, 2]], dtype)
+        # Rounding 1/3 before multiplying by 5 differs from rounding 5/3.
+        reciprocal = mx.array(1 / 3, dtype).item()
+        expected = mx.full((1, 4), 5 * reciprocal, dtype=dtype)
+        assert mx.array_equal(layer(x), expected).item()
+
+    if mx.metal.is_available():
+        with mx.stream(mx.gpu):
+            assert mx.array_equal(layer(x), expected).item()
+
+
 def test_one_bit_linear_applies_output_bias():
     layer = OneBitLinear(64, 3, bias=True, group_size=64)
     layer.weight = _pack_bits(np.ones((3, 64), dtype=np.uint32))

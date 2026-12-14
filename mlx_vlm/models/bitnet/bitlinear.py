@@ -85,10 +85,11 @@ class BitLinear(nn.Module):
             # Each bit pair maps to a separate block of output rows.
             weights = ((packed_weights[None, :, :] >> shifts) & 3).astype(mx.float32)
             weights = (weights - 1).reshape(self.out_features, in_features)
-            # Match the kernel's float32 accumulation and scaling before casting.
-            scale = self.weight_scale.reshape(-1)[0].astype(mx.float32)
+            # Metal rounds the reciprocal in the scale dtype before widening.
+            scale = self.weight_scale.reshape(-1)[0]
             if self.invert_weight_scales:
                 scale = 1 / scale
+            scale = scale.astype(mx.float32)
             output = ((x.astype(mx.float32) @ weights.T) * scale).astype(dtype)
         else:
             output = _bitlinear_kernel(
