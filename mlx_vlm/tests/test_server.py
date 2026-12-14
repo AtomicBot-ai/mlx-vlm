@@ -4064,10 +4064,14 @@ def test_inkling_malformed_call_reports_error(client, api, prefix, tail, emits_a
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_inkling_tool_call_after_custom_thinking_markers(client, stream):
+@pytest.mark.parametrize(
+    "name_chunks", [[], ["get_", "weather"]], ids=["unnamed", "named"]
+)
+def test_inkling_tool_call_after_custom_thinking_markers(client, stream, name_chunks):
     config = NS(model_type="inkling2")
     chunks = [
         "<|message_model|>",
+        *name_chunks,
         "<|content_thinking|>Check the weather.",
         "<|end_message|>",
         "<|message_model|>get_weather<|content_invoke_tool_json|>",
@@ -4092,6 +4096,7 @@ def test_inkling_tool_call_after_custom_thinking_markers(client, stream):
 
     assert response.status_code == 200, response.text
     if stream:
+        assert _thinking_text(response, "chat") == ("Check the weather.", "")
         choices = [event["choices"][0] for event in _data(response)]
         assert choices[-1]["finish_reason"] == "tool_calls"
         calls = [
@@ -4104,6 +4109,8 @@ def test_inkling_tool_call_after_custom_thinking_markers(client, stream):
     else:
         choice = response.json()["choices"][0]
         assert choice["finish_reason"] == "tool_calls"
+        assert choice["message"]["reasoning_content"] == "Check the weather."
+        assert not choice["message"]["content"]
         (call,) = choice["message"]["tool_calls"]
         assert call["function"]["name"] == "get_weather"
         assert json.loads(call["function"]["arguments"]) == {"city": "Warsaw"}
@@ -7888,6 +7895,38 @@ def test_incomplete_thinking_markers(chunks, field, expected):
 def test_thinking_stream_strips_newlines_after_close(chunks, enabled, expected):
     state = server.ThinkingStreamState(enable_thinking=enabled)
     assert _thoughts(_feed_thinking(state, chunks, last=True)) == expected
+
+
+@pytest.mark.parametrize(
+    "started,prefix,reasoning",
+    [
+        (
+            False,
+            "<|message_model|>get_weather<|content_thinking|>Plan.<|end_message|>",
+            "Plan.",
+        ),
+        (
+            True,
+            "<|message_model|>get_weather<|content_thinking|>Plan.<|end_message|>",
+            "Plan.",
+        ),
+        (False, "<|content_thinking|>Plan.<|end_message|>", "Plan."),
+        (False, "", ""),
+    ],
+    ids=["named", "preopened", "bare", "no-thinking"],
+)
+def test_inkling_thinking_at_every_chunk_boundary(started, prefix, reasoning):
+    call = (
+        "<|message_model|>get_weather<|content_invoke_tool_json|>"
+        '{"name":"get_weather","args":{}}<|end_message|>'
+    )
+    text = prefix + call
+    for split in range(len(text) + 1):
+        state = server.ThinkingStreamState(
+            started, "<|content_thinking|>", "<|end_message|>"
+        )
+        deltas = _feed_thinking(state, [text[:split], text[split:]], last=True)
+        assert _thoughts(deltas) == (reasoning, call), split
 
 
 @pytest.mark.parametrize(
