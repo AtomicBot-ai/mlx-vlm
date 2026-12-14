@@ -21,6 +21,7 @@ def check_array_shape(arr):
         return False
 
 
+@mx.compile
 def apply_rotary_pos_emb_vision(tensor, freqs) -> mx.array:
     orig_dtype = tensor.dtype
 
