@@ -1,4 +1,5 @@
 import argparse
+import ast
 import csv
 import logging
 import os
@@ -66,10 +67,28 @@ def normalize_number(s):
         return str(s).strip()
 
 
+def _extract_choice(prediction: str) -> str | None:
+    """Extract a choice from a lowercased, stripped MMMU or MMMU-Pro response."""
+    # Prefer explicit answers over option references and variables in the reasoning.
+    for pattern in (
+        # Require a delimiter after "Answer: I" to exclude "Answer: I don't know".
+        r"\b(?:answer|choice|option)\s*:\s*\(?([a-hj]|i(?=\s*(?:[).,:;!?-]|$)))\b",
+        r"\b(?:answer|choice|option)\s+is\b:?\s*\(?([a-j])\b",
+        r"\boption\s+([a-j])\b",
+        r"\(([a-j])\)",
+        r"^([a-j])(?:[.:)](?:\s|$)|$)",
+        # Allow a bare I above, but ignore the pronoun in prose.
+        r"\b([a-hj])\b",
+    ):
+        if match := re.search(pattern, prediction):
+            return match.group(1)
+    return None
+
+
 def MMMU_eval(data: list, eval_file: str):
     """
     Evaluate MMMU results by subject.
-    Handles both multiple choice (A-F) and open-ended questions.
+    Handles both multiple choice (A-J for MMMU-Pro) and open-ended questions.
     """
 
     # Track by subject
@@ -99,45 +118,8 @@ def MMMU_eval(data: list, eval_file: str):
 
         is_correct = False
 
-        # Check if this is a multiple choice question (answer is A-F or I)
-        if answer in ["A", "B", "C", "D", "E", "F", "I"]:
-            # Multiple choice extraction with prioritized patterns
-            patterns = [
-                (r"option\s+([a-f])\b", 10),  # High priority
-                (r"answer\s+is:?\s+([a-f])\b", 10),
-                (r"choice\s+is:?\s+([a-f])\b", 10),
-                (r"correct\s+answer\s+is:?\s+([a-f])\b", 10),
-                (r"correct\s+option\s+is:?\s+\(?([a-f])\)?", 10),
-                (r"\(([a-f])\)", 8),  # Medium priority
-                (r"^([a-f])[.:\)]\s", 8),
-                (r"\b([a-f])\b", 5),  # Low priority - isolated letters
-            ]
-
-            best_match = None
-            best_priority = -1
-
-            # Try each pattern, keeping the highest priority match
-            for pattern, priority in patterns:
-                matches = re.findall(pattern, predict_lower, re.IGNORECASE)
-                if matches and priority > best_priority:
-                    best_match = matches[0].lower()
-                    best_priority = priority
-                    # Stop early if we found a high-confidence pattern
-                    if priority >= 10:
-                        break
-
-            # Check if match is correct
-            if best_match and best_match == answer_lower:
-                is_correct = True
-            # Fallback: check first character
-            elif (
-                not best_match
-                and len(predict_lower) > 0
-                and predict_lower[0] in "abcdef"
-            ):
-                if predict_lower[0] == answer_lower:
-                    is_correct = True
-
+        if re.fullmatch(r"[A-J]", answer):
+            is_correct = _extract_choice(predict_lower) == answer_lower
         else:
             # Open-ended question - check if answer appears in prediction
             # Exact substring match (case-insensitive)
@@ -228,7 +210,10 @@ def process_question(example):
 
     # Add options if they exist
     options = example.get("options", None)
-    options = re.sub(r'[\[\]"\']', "", options).split(", ") if options else None
+    # MMMU stores options as the repr of a Python list. Parse it rather than
+    # splitting on ", ", which breaks options that contain a comma.
+    if isinstance(options, str):
+        options = ast.literal_eval(options) if options.strip() else None
 
     if options and isinstance(options, list):
         question += "\n\nOptions:"

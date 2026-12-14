@@ -197,6 +197,14 @@ class SPMStreamingDetokenizer(StreamingDetokenizer):
         self._flush_bytes()
         self._flush_text()
 
+    @property
+    def last_segment(self):
+        # Byte tokens are buffered until they are flushed, so a replacement
+        # character in the text is final and must not be suppressed.
+        segment = self.text[self.offset :]
+        self.offset = len(self.text)
+        return segment
+
 
 class BPEStreamingDetokenizer(StreamingDetokenizer):
     """A streaming detokenizer for OpenAI style BPE models.

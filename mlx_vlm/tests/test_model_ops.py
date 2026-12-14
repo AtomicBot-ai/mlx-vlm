@@ -9,6 +9,7 @@ import shutil
 import stat
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import asdict
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -105,6 +106,33 @@ def test_short_conv_block_matches_stateful_decode(
         actual, actual_state = short_conv_block(inputs, actual_state, conv.conv.weight)
         assert mx.array_equal(actual, mx.concatenate(expected, axis=1)).item()
         assert mx.array_equal(actual_state, expected_state).item()
+
+
+@pytest.mark.parametrize("state_size", [8, 48, 64])
+def test_ssm_decode_step_matches_reference_for_any_state_size(state_size):
+    from mlx_vlm.models.ssm import ssm_attn, ssm_update
+
+    mx.random.seed(7)
+    batch, heads, head_dim, groups = 2, 4, 16, 2
+    hidden_states = mx.random.normal((batch, 1, heads, head_dim))
+    A_log = mx.random.normal((heads,))
+    B = mx.random.normal((batch, 1, groups, state_size))
+    C = mx.random.normal((batch, 1, groups, state_size))
+    D = mx.random.normal((heads,))
+    dt = mx.random.normal((batch, 1, heads))
+    dt_bias = mx.random.normal((heads,))
+    state = mx.random.normal((batch, heads, head_dim, state_size))
+    args = (hidden_states, A_log, B, C, D, dt, dt_bias, state, (0.0, float("inf")))
+
+    # A single decode step with a cached state may take the Metal kernel.
+    output, new_state = ssm_update(*args)
+    expected_output, expected_state = ssm_attn(*args)
+    np.testing.assert_allclose(
+        np.array(output), np.array(expected_output), atol=1e-4, rtol=1e-4
+    )
+    np.testing.assert_allclose(
+        np.array(new_state), np.array(expected_state), atol=1e-4, rtol=1e-4
+    )
 
 
 def test_mimo_v2_unfuses_tensor_parallel_qkv_shards():
@@ -1755,6 +1783,94 @@ def test_one_bit_matmul_matches_dense(group, input_dims, output_dims, shape, see
     assert mx.allclose(out, reference, rtol=1e-5, atol=1e-4).item()
 
 
+@contextmanager
+def _cpu_without_metal_kernel(kernel):
+    # A Metal kernel can still run inside a CPU stream on a Mac.
+    error = AssertionError(f"{kernel} called on CPU")
+    with mx.stream(mx.cpu), patch(kernel, side_effect=error):
+        yield
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+@pytest.mark.parametrize("words", [0, 2, 3, 4])
+@pytest.mark.parametrize("single", [False, True])
+def test_llguidance_mask_on_cpu(dtype, words, single):
+    from mlx_vlm.structured import _apply_llguidance_mask
+
+    rng = np.random.default_rng(0)
+    mask = rng.integers(0, 2**32, (2, words), dtype=np.uint32)
+    if words:
+        mask[:, 0] |= np.uint32(1 << 31)
+    values = np.arange(140, dtype=np.float32).reshape(2, 70)
+    expected = np.full_like(values, -np.inf)
+    for b in range(2):
+        for t in range(70):
+            if t // 32 < words and (int(mask[b, t // 32]) >> (t % 32)) & 1:
+                expected[b, t] = values[b, t]
+    if single:
+        values, mask, expected = values[0], mask[0], expected[:1]
+
+    with _cpu_without_metal_kernel("mlx_vlm.structured._LLGUIDANCE_MASK_KERNEL"):
+        logits = mx.array(values, dtype)
+        packed = mx.array(mask.view(np.int32))
+        output = _apply_llguidance_mask(logits, packed)
+        assert output.dtype == dtype
+        np.testing.assert_array_equal(np.array(output.astype(mx.float32)), expected)
+
+    if words and mx.metal.is_available():
+        with mx.stream(mx.gpu):
+            metal = _apply_llguidance_mask(logits, packed)
+            assert mx.array_equal(output, metal).item()
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("shape", [(2, 64), (2, 3, 64)])
+@pytest.mark.parametrize("invert", [False, True])
+def test_bitlinear_on_cpu(dtype, shape, invert):
+    from mlx_vlm.models.bitnet.bitlinear import BitLinear
+
+    rng = np.random.default_rng(1)
+    packed = rng.integers(0, 256, (2, 64), dtype=np.uint8)
+    weights = np.concatenate(
+        [((packed >> (2 * i)) & 3).astype(np.float32) - 1 for i in range(4)]
+    )
+    values = rng.integers(-4, 5, shape).astype(np.float32)
+    expected = (values @ weights.T) * (0.5 if invert else 2) + np.arange(8)
+
+    with _cpu_without_metal_kernel("mlx_vlm.models.bitnet.bitlinear._bitlinear_kernel"):
+        layer = BitLinear(64, 8, bias=True, invert_weight_scales=invert)
+        layer.weight = mx.array(packed)
+        layer.weight_scale = mx.array([2.0], dtype)
+        layer.bias = mx.arange(8, dtype=dtype)
+        x = mx.array(values, dtype)
+        output = layer(x)
+        assert output.dtype == dtype
+        np.testing.assert_array_equal(np.array(output.astype(mx.float32)), expected)
+
+    if mx.metal.is_available():
+        with mx.stream(mx.gpu):
+            assert mx.array_equal(output, layer(x)).item()
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_bitlinear_inverted_scale_rounds_before_multiply(dtype):
+    from mlx_vlm.models.bitnet.bitlinear import BitLinear
+
+    with _cpu_without_metal_kernel("mlx_vlm.models.bitnet.bitlinear._bitlinear_kernel"):
+        layer = BitLinear(4, 4, bias=False, invert_weight_scales=True)
+        layer.weight = mx.full((1, 4), 0xAA, dtype=mx.uint8)  # Four rows of +1.
+        layer.weight_scale = mx.array([3.0], dtype)
+        x = mx.array([[1, 1, 1, 2]], dtype)
+        # Rounding 1/3 before multiplying by 5 differs from rounding 5/3.
+        reciprocal = mx.array(1 / 3, dtype).item()
+        expected = mx.full((1, 4), 5 * reciprocal, dtype=dtype)
+        assert mx.array_equal(layer(x), expected).item()
+
+    if mx.metal.is_available():
+        with mx.stream(mx.gpu):
+            assert mx.array_equal(layer(x), expected).item()
+
+
 def test_one_bit_linear_applies_output_bias():
     layer = OneBitLinear(64, 3, bias=True, group_size=64)
     layer.weight = _pack_bits(np.ones((3, 64), dtype=np.uint32))
@@ -1868,9 +1984,18 @@ def test_qwen4_external_ple_vocab_size(tmp_path, shard_rows):
 
 @pytest.mark.parametrize("layout", ["safetensors_ranges", "interleaved_q4"])
 @pytest.mark.parametrize("bits", [1, 2, 3, 4, 5, 6, 8])
-def test_qwen4_exp_external_ple_matches_resident_dequantization(tmp_path, bits, layout):
-    quantization = {"bits": bits, "group_size": 32, "mode": "affine"}
-    resident = _write_ple_checkpoint(tmp_path / "source", (5, 11), quantization)
+@pytest.mark.parametrize(
+    ("group_size", "width"),
+    [(32, 160), (64, 128), (64, 2048), (128, 256), (128, 128)],
+    ids=["group-32", "group-64", "group-64-wide", "group-128", "single-group"],
+)
+def test_qwen4_exp_external_ple_matches_resident_dequantization(
+    tmp_path, bits, layout, group_size, width
+):
+    quantization = {"bits": bits, "group_size": group_size, "mode": "affine"}
+    resident = _write_ple_checkpoint(
+        tmp_path / "source", (5, 11), quantization, width=width
+    )
     if layout == "safetensors_ranges":
         prepare_external_ple_model(tmp_path / "source", tmp_path / "view")
         manifest_path = tmp_path / "view" / "ple-store.json"
@@ -1880,10 +2005,10 @@ def test_qwen4_exp_external_ple_matches_resident_dequantization(tmp_path, bits, 
         manifest_path = tmp_path / "store" / "ple-store.json"
         materialize_interleaved_ple_store(tmp_path / "source", manifest_path)
     manifest = json.loads(manifest_path.read_text())
-    row_bytes = 160 * bits // 8 + 2 * 5 * 2
+    row_bytes = width * bits // 8 + 2 * (width // group_size) * 2
     assert manifest["layout"] == layout
     assert manifest["quantization"] == quantization
-    assert manifest["row_width"] == 160
+    assert manifest["row_width"] == width
     assert manifest.get("row_stride", row_bytes) == row_bytes
 
     store = QuantizedMMapNGramEmbedding(manifest_path, cache_rows=8)
@@ -1914,8 +2039,26 @@ def test_qwen4_exp_external_ple_rejects_48_wide_nvfp4_rows(tmp_path, prepare):
 
 
 def test_qwen4_exp_external_ple_rejects_unsupported_quantization(tmp_path):
-    quantization = {"bits": 4, "group_size": 64, "mode": "affine"}
-    _write_ple_checkpoint(tmp_path / "source", (4,), quantization, width=128)
+    # Every affine group MLX produces is readable; the store has no mxfp4 layout.
+    quantization = {"bits": 4, "group_size": 32, "mode": "mxfp4"}
+    _write_ple_checkpoint(tmp_path / "source", (4,), quantization, width=160)
+    manifest_path = tmp_path / "output" / "ple-store.json"
+
+    with pytest.raises(ValueError, match="unsupported PLE quantization"):
+        build_quantized_ple_manifest(tmp_path / "source", manifest_path)
+
+    assert not manifest_path.exists()
+
+
+@pytest.mark.parametrize("claimed_group", [16, 256])
+def test_qwen4_exp_external_ple_rejects_unsupported_group_size(tmp_path, claimed_group):
+    # Groups outside 32, 64, and 128 stay rejected after the allow-list widened.
+    quantization = {"bits": 4, "group_size": 32, "mode": "affine"}
+    _write_ple_checkpoint(tmp_path / "source", (4,), quantization, width=160)
+    config_path = tmp_path / "source" / "config.json"
+    config = json.loads(config_path.read_text())
+    config["quantization"][f"{_PLE_PREFIX}.0"]["group_size"] = claimed_group
+    config_path.write_text(json.dumps(config))
     manifest_path = tmp_path / "output" / "ple-store.json"
 
     with pytest.raises(ValueError, match="unsupported PLE quantization"):
@@ -1945,12 +2088,49 @@ def test_qwen4_exp_external_ple_rejects_mislabeled_bits(
     assert not manifest_path.exists()
 
 
+@pytest.mark.parametrize(
+    ("actual_group", "claimed_group", "width"),
+    [(32, 64, 160), (32, 64, 128), (64, 128, 256), (64, 32, 128)],
+    ids=["indivisible-width", "scales-shape", "scales-shape-256", "reverse-shape"],
+)
+def test_qwen4_exp_external_ple_rejects_mislabeled_group_size(
+    tmp_path, actual_group, claimed_group, width
+):
+    quantization = {"bits": 4, "group_size": actual_group, "mode": "affine"}
+    _write_ple_checkpoint(tmp_path / "source", (4,), quantization, width=width)
+    config_path = tmp_path / "source" / "config.json"
+    config = json.loads(config_path.read_text())
+    config["quantization"][f"{_PLE_PREFIX}.0"]["group_size"] = claimed_group
+    config_path.write_text(json.dumps(config))
+    manifest_path = tmp_path / "output" / "ple-store.json"
+
+    with pytest.raises(ValueError, match="invalid shape layout"):
+        build_quantized_ple_manifest(tmp_path / "source", manifest_path)
+
+    assert not manifest_path.exists()
+
+
 def test_qwen4_exp_external_ple_rejects_mixed_shard_quantization(tmp_path):
     quantization = {"bits": 5, "group_size": 32, "mode": "affine"}
     _write_ple_checkpoint(tmp_path / "source", (4, 4), quantization)
     config_path = tmp_path / "source" / "config.json"
     config = json.loads(config_path.read_text())
     config["quantization"][f"{_PLE_PREFIX}.1"]["bits"] = 4
+    config_path.write_text(json.dumps(config))
+    manifest_path = tmp_path / "output" / "ple-store.json"
+
+    with pytest.raises(ValueError, match="same quantization"):
+        build_quantized_ple_manifest(tmp_path / "source", manifest_path)
+
+    assert not manifest_path.exists()
+
+
+def test_qwen4_exp_external_ple_rejects_mixed_shard_group_size(tmp_path):
+    quantization = {"bits": 4, "group_size": 32, "mode": "affine"}
+    _write_ple_checkpoint(tmp_path / "source", (4, 4), quantization, width=128)
+    config_path = tmp_path / "source" / "config.json"
+    config = json.loads(config_path.read_text())
+    config["quantization"][f"{_PLE_PREFIX}.1"]["group_size"] = 64
     config_path.write_text(json.dumps(config))
     manifest_path = tmp_path / "output" / "ple-store.json"
 
@@ -1974,6 +2154,23 @@ def test_qwen4_exp_external_ple_reader_rejects_mismatched_bits(tmp_path, layout)
     manifest_path.write_text(json.dumps(manifest))
 
     with pytest.raises(ValueError, match="does not match row"):
+        QuantizedMMapNGramEmbedding(manifest_path)
+
+
+@pytest.mark.parametrize("layout", ["safetensors_ranges", "interleaved_q4"])
+def test_qwen4_exp_external_ple_reader_rejects_mismatched_group_size(tmp_path, layout):
+    quantization = {"bits": 4, "group_size": 64, "mode": "affine"}
+    _write_ple_checkpoint(tmp_path / "source", (4,), quantization, width=128)
+    manifest_path = tmp_path / "store" / "ple-store.json"
+    if layout == "safetensors_ranges":
+        build_quantized_ple_manifest(tmp_path / "source", manifest_path)
+    else:
+        materialize_interleaved_ple_store(tmp_path / "source", manifest_path)
+    manifest = json.loads(manifest_path.read_text())
+    manifest["quantization"]["group_size"] = 32
+    manifest_path.write_text(json.dumps(manifest))
+
+    with pytest.raises(ValueError, match="does not match"):
         QuantizedMMapNGramEmbedding(manifest_path)
 
 
