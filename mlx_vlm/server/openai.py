@@ -1671,7 +1671,10 @@ async def responses_endpoint(request: Request):
                                 "type": "function_call",
                                 "call_id": pending["id"],
                                 "status": "incomplete",
-                                **pending["function"],
+                                **_response_function_call_name(
+                                    pending["function"]["name"], tool_registry
+                                ),
+                                "arguments": pending["function"]["arguments"],
                             }
                         )
                     for item in output_items:

@@ -3513,14 +3513,19 @@ def test_responses_namespace_tools_are_unpacked(client, stream):
             client,
             "responses",
             input="status?",
-            tools=[_NAMESPACE_TOOL, _tool("get_weather")],
+            tools=[
+                _NAMESPACE_TOOL,
+                dict(_NAMESPACE_TOOL, name="other"),
+                _tool("get_status"),
+            ],
             stream=stream,
         )
     assert response.status_code == 200, response.text
     tools = fake.template.call_args.kwargs["tools"]
     assert [t["function"]["name"] for t in tools] == [
         "my_server__get_status",
-        "get_weather",
+        "other__get_status",
+        "get_status",
     ]
     assert tools[0]["function"]["description"] == "Report status"
     if stream:
@@ -3542,6 +3547,38 @@ def test_responses_namespace_tools_are_unpacked(client, stream):
         item = response.json()["output"][0]
     assert item["type"] == "function_call"
     assert (item["name"], item["namespace"]) == ("get_status", "my_server")
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        dict(type="function", name="a__b__c"),
+        dict(type="namespace", name="a", tools=[dict(type="function", name="b__c")]),
+    ],
+    ids=["plain", "namespace"],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_responses_reject_ambiguous_namespace_tools(client, other, reverse):
+    tools = [
+        dict(type="namespace", name="a__b", tools=[dict(type="function", name="c")]),
+        other,
+    ]
+    if reverse:
+        tools.reverse()
+    with _endpoint() as fake:
+        error = _response(client, tools=tools, status=400)
+    assert "a__b__c" in error["detail"]
+    fake.template.assert_not_called()
+
+
+@pytest.mark.parametrize("inner", [True, "get_status", {"type": "function"}, None])
+def test_responses_reject_invalid_namespace_tools(client, inner):
+    with _endpoint() as fake:
+        error = _response(
+            client, tools=[dict(_NAMESPACE_TOOL, tools=inner)], status=400
+        )
+    assert "tools" in error["detail"]
+    fake.template.assert_not_called()
 
 
 def test_responses_namespaced_function_call_input_uses_chat_tool_name():
@@ -4014,7 +4051,7 @@ def test_response_template_tool_text(
     assert "<|" not in response.text
 
 
-def _stream_inkling(client, api, chunks, finish_reason, continuous=True):
+def _stream_inkling(client, api, chunks, finish_reason, continuous=True, *, tool=None):
     config = NS(model_type="inkling2")
     result = _token if continuous else _result
     chunks = [
@@ -4028,7 +4065,27 @@ def _stream_inkling(client, api, chunks, finish_reason, continuous=True):
         chunks=chunks,
         generator=_streaming(chunks) if continuous else None,
     ):
-        return _post(client, api, tools=[_tool()], stream=True)
+        return _post(client, api, tools=[tool or _tool()], stream=True)
+
+
+@pytest.mark.parametrize("continuous", [True, False])
+def test_responses_incomplete_inkling_call_preserves_namespace(client, continuous):
+    chunks = [
+        "<|message_model|>my_server__get_status<|content_invoke_tool_json|>",
+        '{"name":"my_server__get_status","args":{"id":"ab',
+    ]
+    wire = _stream_inkling(
+        client, "responses", chunks, "length", continuous, tool=_NAMESPACE_TOOL
+    )
+    response = _completed_response(wire)
+    assert response["status"] == "incomplete"
+    [call] = response["output"]
+    assert call["status"] == "incomplete" and call["arguments"] == '{"id":"ab'
+    added = next(
+        e["item"] for e in _data(wire) if e["type"] == "response.output_item.added"
+    )
+    for item in (added, call):
+        assert (item["name"], item.get("namespace")) == ("get_status", "my_server")
 
 
 @pytest.mark.parametrize("api", ["chat", "responses"])

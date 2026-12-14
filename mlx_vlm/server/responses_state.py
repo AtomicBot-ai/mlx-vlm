@@ -1021,6 +1021,22 @@ class ResponseToolRegistry(dict):
         super().__init__()
         self.namespaces: Dict[str, Tuple[str, str]] = {}
 
+    def register(
+        self, name: str, tool_type: str, namespace: Optional[str] = None
+    ) -> str:
+        chat_name = _namespaced_tool_name(namespace, name) if namespace else name
+        pair = (namespace, name) if namespace else None
+        # A plain name or either part of a namespace can itself contain "__".
+        if chat_name in self and self.namespaces.get(chat_name) != pair:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Ambiguous tool name {chat_name!r} after expanding namespaces.",
+            )
+        self[chat_name] = tool_type
+        if pair is not None:
+            self.namespaces[chat_name] = pair
+        return chat_name
+
 
 def _namespaced_tool_name(namespace: str, name: str) -> str:
     return f"{namespace}__{name}"
@@ -1043,7 +1059,12 @@ def _response_tool_registry(
         plain = _as_plain_dict(tool)
         if isinstance(plain, dict) and plain.get("type") == "namespace":
             namespace = plain.get("name")
-            for inner in plain.get("tools") or []:
+            inner_tools = plain.get("tools")
+            if not isinstance(inner_tools, list):
+                raise HTTPException(
+                    status_code=400, detail="Namespace 'tools' must be an array."
+                )
+            for inner in inner_tools:
                 inner = _as_plain_dict(inner)
                 if (
                     not namespace
@@ -1056,11 +1077,8 @@ def _response_tool_registry(
                 inner_name = function.get("name")
                 if not inner_name:
                     continue
-                name = _namespaced_tool_name(namespace, inner_name)
-                function["name"] = name
+                function["name"] = registry.register(inner_name, "function", namespace)
                 chat_tools.append({**chat_tool, "function": function})
-                registry[name] = "function"
-                registry.namespaces[name] = (namespace, inner_name)
             continue
         chat_tool = _response_tool_to_chat_tool(plain)
         if chat_tool is None:
@@ -1069,7 +1087,7 @@ def _response_tool_registry(
         function = chat_tool.get("function", {})
         name = function.get("name")
         if name:
-            registry[name] = (plain or {}).get("type", "function")
+            registry.register(name, plain.get("type", "function"))
     return chat_tools, registry
 
 
