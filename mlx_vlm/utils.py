@@ -1175,7 +1175,6 @@ def fetch_from_hub(
 ) -> Tuple[nn.Module, dict, ProcessorMixin]:
     model = load_model(model_path, lazy, **kwargs)
     config = load_config(model_path, **kwargs)
-    source = config.get("quantization_config") or {}
     # Native metadata survives --dequantize as on main, unless it came from an FP8 source.
     declared = config.get("quantization_config")
     if declared is None:
@@ -1191,7 +1190,7 @@ def fetch_from_hub(
     ):
         config["quantization"] = quantization
         # Keep source keys the loader reads; quant_method would re-convert on reload.
-        source = {} if native else source
+        source = {} if native else (declared or {})
         config["quantization_config"] = {
             **{k: v for k, v in source.items() if k != "quant_method"},
             **quantization,

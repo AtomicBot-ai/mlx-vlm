@@ -3334,7 +3334,11 @@ def _fp8_conversion_case(family):
     "family,q_bits,q_mode",
     [
         ("qwen3_5", None, "affine"),
+        ("qwen3_5", 4, "affine"),
+        ("qwen3_5", 8, "mxfp8"),
         ("qwen3_5-nvfp4_expert", None, "affine"),
+        ("qwen3_5-nvfp4_expert", 4, "affine"),
+        ("qwen3_5-nvfp4_expert-null_root_config", 4, "affine"),
         ("qwen3_5-null_root_config", None, "affine"),
         ("qwen3_5", None, "dequantize"),
         ("ernie5_5_moe", None, "affine"),
@@ -3384,13 +3388,13 @@ def test_convert_fp8_preserves_loaded_layout(tmp_path, family, q_bits, q_mode):
         "fmt": "e4m3",
         "weight_block_size": [128, 128],
     }
-    if family == "qwen3_5-nvfp4_expert":
+    if family.startswith("qwen3_5-nvfp4_expert"):
         config["quantization_config"].update(moe_quant_algo="NVFP4", quant_algo="NVFP4")
         prefix = "language_model.model.layers.1.mlp.gate_proj"
         weights[prefix + ".weight"] = mx.full((128, 64), 0x22, mx.uint8)
         weights[prefix + ".weight_scale"] = mx.full((128, 8), 56, mx.uint8)
         weights[prefix + ".weight_scale_2"] = mx.array(0.5)
-    if family == "qwen3_5-null_root_config":
+    if family.endswith("-null_root_config"):
         config["text_config"]["quantization_config"] = config["quantization_config"]
         config["quantization_config"] = None
     source, destination = tmp_path / "source", tmp_path / "converted"
@@ -3412,7 +3416,7 @@ def test_convert_fp8_preserves_loaded_layout(tmp_path, family, q_bits, q_mode):
         assert "quantization" not in config
         return
     assert "quant_method" not in (config["quantization_config"] or {})
-    if family == "qwen3_5-nvfp4_expert":
+    if family.startswith("qwen3_5-nvfp4_expert"):
         assert config["quantization_config"]["moe_quant_algo"] == "NVFP4"
     restored = load_model(destination)
     modules = dict(restored.named_modules())
@@ -3441,6 +3445,88 @@ def test_convert_fp8_preserves_loaded_layout(tmp_path, family, q_bits, q_mode):
     if family == "ernie5_5_moe":
         assert restored.language_model.lm_head.weight.dtype == mx.bfloat16
         assert mx.isfinite(restored(mx.array([[1, 2, 3]])).logits).all().item()
+    if family == "qwen3_5" and q_bits is not None:
+        # A second conversion must not reapply the first export's layer overrides.
+        dense = tmp_path / "dense"
+        with patch("mlx_vlm.utils.load_processor", return_value=SimpleNamespace()):
+            convert(str(destination), str(dense), dequantize=True)
+        reloaded = load_model(dense)
+        dense_config = json.loads((dense / "config.json").read_text())
+        assert "quantization" not in dense_config
+        assert "quantization_config" not in dense_config
+        assert not any(hasattr(m, "scales") for _, m in reloaded.named_modules())
+        embedding = modules["language_model.model.embed_tokens"]
+        expected_embedding = mx.dequantize(
+            embedding.weight,
+            embedding.scales,
+            embedding.biases,
+            embedding.group_size,
+            embedding.bits,
+            embedding.mode,
+        )
+        assert mx.array_equal(
+            reloaded.language_model.model.embed_tokens.weight, expected_embedding
+        ).item()
+
+
+def test_convert_block_fp8_preserves_minimax_nvfp4_experts(tmp_path):
+    from mlx_vlm.convert import convert
+    from mlx_vlm.models.minimax_m3_vl import Model, ModelConfig
+    from mlx_vlm.tests.test_models import model_case
+
+    config = model_case("minimax_m3_vl")["config"]
+    config["model_type"] = "minimax_m3_vl"
+    config["text_config"].update(
+        hidden_size=64,
+        intermediate_size=64,
+        shared_intermediate_size=64,
+        sparse_attention_config={"use_sparse_attention": False},
+    )
+    config["quantization_config"] = {
+        "quant_method": "fp8",
+        "weight_block_size": [128, 128],
+        "moe_quant_algo": "NVFP4",
+        "moe_quant_format": "nvfp4-pack-quantized",
+    }
+    model = Model(ModelConfig.from_dict(config))
+    weights = dict(tree_flatten(model.parameters()))
+    prefix = "language_model.model.layers.1.block_sparse_moe"
+    shared = f"{prefix}.shared_experts.gate_proj"
+    weights[f"{shared}.weight"] = mx.to_fp8(weights[f"{shared}.weight"])
+    weights[f"{shared}.weight_scale_inv"] = mx.ones((1, 1))
+    scales = mx.array([2.0, 3.0])
+    for name in ("gate_proj", "up_proj", "down_proj"):
+        weights[f"{prefix}.switch_mlp.{name}.weight_global_scale"] = scales
+
+    source, destination = tmp_path / "source", tmp_path / "converted"
+    source.mkdir()
+    mx.save_safetensors(str(source / "model.safetensors"), weights)
+    (source / "config.json").write_text(json.dumps(config))
+    with patch("mlx_vlm.utils.load_processor", return_value=SimpleNamespace()):
+        convert(str(source), str(destination), quantize=True)
+
+    restored = load_model(destination)
+    metadata = json.loads((destination / "config.json").read_text())[
+        "quantization_config"
+    ]
+    assert "quant_method" not in metadata
+    assert metadata["moe_quant_format"] == "nvfp4-pack-quantized"
+    moe = restored.layers[1].block_sparse_moe
+    assert not moe.pack_shared_expert
+    assert moe.shared_experts.gate_proj.mode == "mxfp8"
+    expert = moe.switch_mlp.gate_proj
+    assert isinstance(expert, ScaledQuantizedSwitchLinear)
+    assert mx.array_equal(expert.global_scale, scales).item()
+    assert restored.language_model.model.embed_tokens.mode == "affine"
+
+    # Dequantization removes NVFP4 but leaves the shared expert separate.
+    dense = tmp_path / "dense"
+    with patch("mlx_vlm.utils.load_processor", return_value=SimpleNamespace()):
+        convert(str(destination), str(dense), dequantize=True)
+    dense_moe = load_model(dense).layers[1].block_sparse_moe
+    assert not dense_moe.pack_shared_expert
+    assert isinstance(dense_moe.switch_mlp.gate_proj, SwitchLinear)
+    assert isinstance(dense_moe.shared_experts.gate_proj, nn.Linear)
 
 
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
