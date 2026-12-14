@@ -2040,6 +2040,38 @@ def test_get_cached_model_omitted_adapter_inherits_loaded_adapter(monkeypatch):
     assert cache["adapter_path"] == "adapter-a"
 
 
+def test_get_cached_model_reloads_after_worker_exits(monkeypatch):
+    generators = []
+
+    def make(model_path, adapter_path=None, **kwargs):
+        resources = NS(), NS(), NS(model_type="qwen2_vl")
+        generator = NS(
+            model=resources[0],
+            processor=resources[1],
+            config=resources[2],
+            exited=False,
+            wait_until_ready=lambda: resources,
+            stop_and_join=MagicMock(),
+        )
+        generator.worker_exited = lambda: generator.exited
+        generators.append(generator)
+        return generator
+
+    monkeypatch.setattr(server._app_module, "ResponseGenerator", make)
+    monkeypatch.setattr(server._app_module._apc, "from_env", lambda *a, **kw: None)
+    _reset_runtime(monkeypatch, model_cache={})
+    first = server.get_cached_model("demo-model")
+    assert server.get_cached_model("demo-model")[0] is first[0]
+    assert len(generators) == 1
+
+    generators[0].exited = True
+    reloaded = server.get_cached_model("demo-model")
+    assert len(generators) == 2
+    assert reloaded[0] is generators[1].model
+    assert server.runtime.response_generator is generators[1]
+    generators[0].stop_and_join.assert_called_once_with()
+
+
 def test_unload_model_cache_group_resets_apc_around_generator_shutdown(monkeypatch):
     events = []
 
@@ -2201,6 +2233,7 @@ def _generator(**overrides):
         quantized_kv_start=server.DEFAULT_QUANTIZED_KV_START,
         top_logprobs_k=0,
         requests=Queue(),
+        _admission_lock=Lock(),
         _stop=False,
         _ready=Event(),
         _cancelled=set(),
@@ -3453,6 +3486,117 @@ def test_responses_native_tool_calls(client, kind, stream):
         assert json.loads(done["arguments"]) == args
 
 
+_NAMESPACE_TOOL = dict(
+    type="namespace",
+    name="my_server",
+    description="Tools from an MCP server",
+    tools=[
+        dict(
+            type="function",
+            name="get_status",
+            description="Report status",
+            parameters=dict(type="object", properties={}),
+        ),
+        dict(type="custom", name="freeform"),
+    ],
+)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_responses_namespace_tools_are_unpacked(client, stream):
+    server.response_store.clear()
+    server.response_store_order.clear()
+    call = '<tool_call>{"name":"my_server__get_status","arguments":{}}</tool_call>'
+    result = _result(call, finish_reason="stop")
+    with _endpoint(result=result, chunks=[result], parser=_JSON_TOOLS) as fake:
+        response = _post(
+            client,
+            "responses",
+            input="status?",
+            tools=[
+                _NAMESPACE_TOOL,
+                dict(_NAMESPACE_TOOL, name="other"),
+                _tool("get_status"),
+            ],
+            stream=stream,
+        )
+    assert response.status_code == 200, response.text
+    tools = fake.template.call_args.kwargs["tools"]
+    assert [t["function"]["name"] for t in tools] == [
+        "my_server__get_status",
+        "other__get_status",
+        "get_status",
+    ]
+    assert tools[0]["function"]["description"] == "Report status"
+    if stream:
+        events = list(_sse_events(response.text))
+        added = next(
+            data["item"]
+            for event, data in events
+            if event == "response.output_item.added"
+            and data["item"]["type"] == "function_call"
+        )
+        assert (added["name"], added["namespace"]) == ("get_status", "my_server")
+        item = next(
+            data["item"]
+            for event, data in events
+            if event == "response.output_item.done"
+            and data["item"]["type"] == "function_call"
+        )
+    else:
+        item = response.json()["output"][0]
+    assert item["type"] == "function_call"
+    assert (item["name"], item["namespace"]) == ("get_status", "my_server")
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        dict(type="function", name="a__b__c"),
+        dict(type="namespace", name="a", tools=[dict(type="function", name="b__c")]),
+    ],
+    ids=["plain", "namespace"],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_responses_reject_ambiguous_namespace_tools(client, other, reverse):
+    tools = [
+        dict(type="namespace", name="a__b", tools=[dict(type="function", name="c")]),
+        other,
+    ]
+    if reverse:
+        tools.reverse()
+    with _endpoint() as fake:
+        error = _response(client, tools=tools, status=400)
+    assert "a__b__c" in error["detail"]
+    fake.template.assert_not_called()
+
+
+@pytest.mark.parametrize("inner", [True, "get_status", {"type": "function"}, None])
+def test_responses_reject_invalid_namespace_tools(client, inner):
+    with _endpoint() as fake:
+        error = _response(
+            client, tools=[dict(_NAMESPACE_TOOL, tools=inner)], status=400
+        )
+    assert "tools" in error["detail"]
+    fake.template.assert_not_called()
+
+
+def test_responses_namespaced_function_call_input_uses_chat_tool_name():
+    items = [
+        dict(
+            type="function_call",
+            name="get_status",
+            namespace="my_server",
+            arguments="{}",
+            call_id="c1",
+        ),
+        dict(type="function_call_output", call_id="c1", output="ok"),
+    ]
+    messages, _ = _response_items_to_chat(items)
+    assert messages[0]["tool_calls"][0]["function"]["name"] == "my_server__get_status"
+    assert messages[1] == dict(role="tool", tool_call_id="c1", content="ok")
+
+
 def _completed_response(response):
     events = _data(response)
     final = next(
@@ -3907,7 +4051,7 @@ def test_response_template_tool_text(
     assert "<|" not in response.text
 
 
-def _stream_inkling(client, api, chunks, finish_reason, continuous=True):
+def _stream_inkling(client, api, chunks, finish_reason, continuous=True, *, tool=None):
     config = NS(model_type="inkling2")
     result = _token if continuous else _result
     chunks = [
@@ -3921,7 +4065,27 @@ def _stream_inkling(client, api, chunks, finish_reason, continuous=True):
         chunks=chunks,
         generator=_streaming(chunks) if continuous else None,
     ):
-        return _post(client, api, tools=[_tool()], stream=True)
+        return _post(client, api, tools=[tool or _tool()], stream=True)
+
+
+@pytest.mark.parametrize("continuous", [True, False])
+def test_responses_incomplete_inkling_call_preserves_namespace(client, continuous):
+    chunks = [
+        "<|message_model|>my_server__get_status<|content_invoke_tool_json|>",
+        '{"name":"my_server__get_status","args":{"id":"ab',
+    ]
+    wire = _stream_inkling(
+        client, "responses", chunks, "length", continuous, tool=_NAMESPACE_TOOL
+    )
+    response = _completed_response(wire)
+    assert response["status"] == "incomplete"
+    [call] = response["output"]
+    assert call["status"] == "incomplete" and call["arguments"] == '{"id":"ab'
+    added = next(
+        e["item"] for e in _data(wire) if e["type"] == "response.output_item.added"
+    )
+    for item in (added, call):
+        assert (item["name"], item.get("namespace")) == ("get_status", "my_server")
 
 
 @pytest.mark.parametrize("api", ["chat", "responses"])
@@ -3996,6 +4160,24 @@ def test_inkling_length_after_a_completed_call(client, api):
         ]
 
 
+def test_chat_stream_failure_is_an_openai_error_object(client):
+    def failing():
+        yield _token("Hel")
+        raise RuntimeError("generation exploded")
+
+    generator = _streaming([])
+    generator.generate.return_value = (
+        server.GenerationContext(uid=1, prompt_tokens=3),
+        failing(),
+    )
+    with _endpoint(generator=generator):
+        events = _data(_post(client, "chat", stream=True))
+    assert events[-1]["error"] == {
+        "message": "generation exploded",
+        "type": "server_error",
+    }
+
+
 @pytest.mark.parametrize("api", ["chat", "responses"])
 @pytest.mark.parametrize(
     "prefix, tail, emits_args",
@@ -4028,6 +4210,59 @@ def test_inkling_malformed_call_reports_error(client, api, prefix, tail, emits_a
         )
         assert events[-1]["type"] == "response.failed"
         assert events[-1]["response"]["error"]["code"] == "tool_call_parse_error"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "name_chunks", [[], ["get_", "weather"]], ids=["unnamed", "named"]
+)
+def test_inkling_tool_call_after_custom_thinking_markers(client, stream, name_chunks):
+    config = NS(model_type="inkling2")
+    chunks = [
+        "<|message_model|>",
+        *name_chunks,
+        "<|content_thinking|>Check the weather.",
+        "<|end_message|>",
+        "<|message_model|>get_weather<|content_invoke_tool_json|>",
+        '{"name":"get_weather","args":{"city":"Warsaw"}}',
+        "<|end_message|>",
+    ]
+    tokens = [*map(_token, chunks), _token(finish_reason="stop")]
+    with _endpoint(
+        config=config,
+        processor=_inkling_processor(config=config),
+        parser=load_tool_module("inkling"),
+        generator=_streaming(tokens),
+    ):
+        response = _post(
+            client,
+            tools=[_tool()],
+            stream=stream,
+            thinking_budget=2048,
+            thinking_start_token="<|content_thinking|>",
+            thinking_end_token="<|end_message|>",
+        )
+
+    assert response.status_code == 200, response.text
+    if stream:
+        assert _thinking_text(response, "chat") == ("Check the weather.", "")
+        choices = [event["choices"][0] for event in _data(response)]
+        assert choices[-1]["finish_reason"] == "tool_calls"
+        calls = [
+            c for choice in choices for c in choice["delta"].get("tool_calls") or []
+        ]
+        assert [c["function"]["name"] for c in calls if "id" in c] == ["get_weather"]
+        assert json.loads(_joined([c["function"] for c in calls], "arguments")) == {
+            "city": "Warsaw"
+        }
+    else:
+        choice = response.json()["choices"][0]
+        assert choice["finish_reason"] == "tool_calls"
+        assert choice["message"]["reasoning_content"] == "Check the weather."
+        assert not choice["message"]["content"]
+        (call,) = choice["message"]["tool_calls"]
+        assert call["function"]["name"] == "get_weather"
+        assert json.loads(call["function"]["arguments"]) == {"city": "Warsaw"}
 
 
 @pytest.mark.parametrize("api", ["chat", "responses"])
@@ -7158,6 +7393,151 @@ class TestResponseGenerator:
         batch.apc.prepare_prefill.assert_called_with(1, prefill_step_size=3072)
         manager.close.assert_called_once_with()
 
+    def test_failed_batch_release_keeps_worker_alive(self, monkeypatch):
+        gen, batches = _worker_setup(monkeypatch)
+        original_step = gen._step
+        oom = RuntimeError("[METAL] Insufficient Memory")
+
+        def step(engine, active):
+            if engine is batches[0]:
+                # The cleanup after a failed prefill can fail the same way.
+                engine.remove = MagicMock(side_effect=oom)
+                engine.close = MagicMock()
+                raise oom
+            return original_step(engine, active)
+
+        gen._step = step
+        failed = _enqueue(gen, 1, max_tokens=1)
+        with _running(gen) as worker:
+            assert isinstance(failed.get(timeout=1), server.GenerationContext)
+            assert failed.get(timeout=1) is oom
+            assert failed.get(timeout=1) is None
+            _, tokens = _drain(_enqueue(gen, 2, max_tokens=1))
+            assert worker.is_alive()
+        assert len(tokens) == 1 and tokens[0].finish_reason == "length"
+        assert len(batches) == 2
+        batches[0].close.assert_called_once_with()
+
+    def test_worker_exit_during_preprocessing_rejects_request(self, monkeypatch):
+        gen = _ready_generator()
+        stop_worker = Event()
+        gen._run_impl = lambda: stop_worker.wait(5)
+        gen._thread = Thread(target=gen._run)
+        gen._thread.start()
+
+        def preprocess(*args, **kwargs):
+            stop_worker.set()
+            gen._thread.join(timeout=5)
+            assert gen.worker_exited()
+            return {"input_ids": mx.array([[1]])}
+
+        monkeypatch.setattr(gen, "_preprocess_request", preprocess)
+        # A late enqueue would otherwise leave this test waiting for context.
+        monkeypatch.setattr(gen.requests, "put", lambda _: pytest.fail("late enqueue"))
+        with pytest.raises(RuntimeError, match="worker stopped"):
+            gen.generate("hi", args=Args(max_tokens=1))
+
+    @pytest.mark.parametrize("resumable", [False, True])
+    def test_worker_exit_notifies_active_peer(self, monkeypatch, resumable):
+        gen, _ = _worker_setup(monkeypatch)
+        cancelled = _enqueue(gen)
+        session = sessions.InferenceSession() if resumable else None
+        peer = Queue()
+        gen.requests.put(
+            generation.QueuedGenerationRequest(
+                rqueue=peer,
+                raw_inputs={"request_id": 2},
+                prompt_tokens=1,
+                args=Args(),
+                session=session,
+            )
+        )
+
+        def cancel_first_row(engine, active):
+            gen._cancel(next(iter(active)))
+            engine.remove = Mock(side_effect=RuntimeError("cancellation failed"))
+
+        gen._step = cancel_first_row
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            worker = pool.submit(gen._run)
+            with pytest.raises(RuntimeError, match="cancellation failed"):
+                worker.result(timeout=5)
+        for queue in (cancelled, peer):
+            assert isinstance(queue.get_nowait(), server.GenerationContext)
+        assert isinstance(cancelled.get_nowait(), RuntimeError)
+        assert cancelled.get_nowait() is None
+        if resumable:
+            with pytest.raises(ValueError, match="worker stopped"):
+                next(session.reader(timeout=1))
+        else:
+            assert isinstance(peer.get_nowait(), RuntimeError)
+            assert peer.get_nowait() is None
+
+    def test_resume_after_peer_discards_failed_engine(self, monkeypatch):
+        gen, batches = _worker_setup(monkeypatch, steps=2)
+        session = sessions.InferenceSession()
+        context = Queue()
+        gen.requests.put(
+            generation.QueuedGenerationRequest(
+                rqueue=context,
+                raw_inputs={"request_id": 1},
+                prompt_tokens=1,
+                args=Args(max_tokens=2, temperature=0),
+                session=session,
+            )
+        )
+        peer = _enqueue(gen, 2, max_tokens=2, temperature=0)
+        original_step = gen._step
+
+        def suspend(engine, uid):
+            return uid, engine.active.pop(uid)
+
+        def resume(engine, checkpoint):
+            uid, step = checkpoint
+            engine.active[uid] = step
+
+        monkeypatch.setattr(_Batch, "suspend", suspend, raising=False)
+        monkeypatch.setattr(_Batch, "resume", resume, raising=False)
+        monkeypatch.setattr(generation.BatchGenerator, "discard", Mock(), raising=False)
+
+        def step(engine, active):
+            if engine is batches[0]:
+                if not session.paused:
+                    original_step(engine, active)
+                    session.pause(session.lease)
+                    return
+                engine.remove = Mock(side_effect=RuntimeError("removal failed"))
+                raise RuntimeError("prefill failed")
+            original_step(engine, active)
+
+        gen._step = step
+        with _running(gen):
+            uid = context.get(timeout=2).uid
+            _, peer_outputs = _drain(peer)
+            assert str(peer_outputs[-1]) == "prefill failed"
+            lease = session.claim()
+            tokens = list(session.reader(lease=lease, timeout=2))
+        assert [token.token for token in tokens] == [uid * 10, uid * 10 + 1]
+        assert tokens[-1].finish_reason == "length"
+        assert len(batches) == 2
+        assert batches[1].kwargs["greedy_sampling"] is True
+        assert not batches[1].inserted
+
+    def test_worker_exit_answers_queued_requests(self):
+        gen = _generator()
+        gen._run_impl = MagicMock(side_effect=RuntimeError("worker failed"))
+        queue = _enqueue(gen, max_tokens=1)
+        # _run clears the calling thread's MLX streams, so keep it off this one.
+        worker = Thread(target=lambda: pytest.raises(RuntimeError, gen._run))
+        worker.start()
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+        gen._run_impl.assert_called_once_with()
+        error = queue.get(timeout=1)
+        assert isinstance(error, RuntimeError)
+        assert "generation worker stopped" in str(error)
+        assert queue.get(timeout=1) is None
+
     def test_new_sampler_recreates_idle_batch(self, monkeypatch):
         gen, batches = _worker_setup(monkeypatch, idle=True)
         gen._make_sampler = lambda args: f"sampler-{args.temperature}"
@@ -7664,6 +8044,38 @@ def test_incomplete_thinking_markers(chunks, field, expected):
 def test_thinking_stream_strips_newlines_after_close(chunks, enabled, expected):
     state = server.ThinkingStreamState(enable_thinking=enabled)
     assert _thoughts(_feed_thinking(state, chunks, last=True)) == expected
+
+
+@pytest.mark.parametrize(
+    "started,prefix,reasoning",
+    [
+        (
+            False,
+            "<|message_model|>get_weather<|content_thinking|>Plan.<|end_message|>",
+            "Plan.",
+        ),
+        (
+            True,
+            "<|message_model|>get_weather<|content_thinking|>Plan.<|end_message|>",
+            "Plan.",
+        ),
+        (False, "<|content_thinking|>Plan.<|end_message|>", "Plan."),
+        (False, "", ""),
+    ],
+    ids=["named", "preopened", "bare", "no-thinking"],
+)
+def test_inkling_thinking_at_every_chunk_boundary(started, prefix, reasoning):
+    call = (
+        "<|message_model|>get_weather<|content_invoke_tool_json|>"
+        '{"name":"get_weather","args":{}}<|end_message|>'
+    )
+    text = prefix + call
+    for split in range(len(text) + 1):
+        state = server.ThinkingStreamState(
+            started, "<|content_thinking|>", "<|end_message|>"
+        )
+        deltas = _feed_thinking(state, [text[:split], text[split:]], last=True)
+        assert _thoughts(deltas) == (reasoning, call), split
 
 
 @pytest.mark.parametrize(
@@ -8351,6 +8763,25 @@ class TestReranking:
                 usage=dict(prompt_tokens=12, total_tokens=12),
             )
         fake.cache.assert_called_once_with("reranker", model_kind="reranker")
+
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_clears_mlx_cache(self, client, fails):
+        kwargs = (
+            dict(side_effect=ValueError("boom"))
+            if fails
+            else dict(return_value=([0.5], 1))
+        )
+        with (
+            _endpoint(),
+            patch.object(reranking, "score_documents", **kwargs),
+            patch.object(reranking.mx, "clear_cache") as clear_cache,
+        ):
+            response = client.post(
+                "/v1/rerank",
+                json=dict(query="query", documents=["document"], model="reranker"),
+            )
+        assert response.status_code == (400 if fails else 200)
+        clear_cache.assert_called_once_with()
 
     @pytest.mark.parametrize(
         "value,expected",
@@ -9220,8 +9651,7 @@ def test_invalid_apc_values_are_rejected_without_reload(settings_client, name, v
 def test_generation_worker_closes_disk_after_final_store(tmp_path, fail):
     disk = apc.DiskBlockStore(tmp_path)
     manager = apc.APCManager(num_blocks=1, disk=disk)
-    generator = server.ResponseGenerator.__new__(server.ResponseGenerator)
-    generator.apc_manager = manager
+    generator = _generator(apc_manager=manager)
 
     def finish_request():
         cache = KVCache()

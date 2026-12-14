@@ -83,6 +83,7 @@ from mlx_vlm.models.qwen4_exp.language import (
     QSAQuantizedKVCache,
     Qwen4ExpAttention,
 )
+from mlx_vlm.models.qwen4_exp.qsa_kernel import dispatch_qsa_attention
 from mlx_vlm.models.unlimited_ocr.language import RingSlidingKVCache
 from mlx_vlm.models.z1t.language import AFTConv, Z1TCache
 from mlx_vlm.speculative import dflash
@@ -1311,6 +1312,17 @@ def test_cache_position_offset_includes_batch_padding(rotating):
         cache.update_and_fetch(kv, kv)
     assert cache_position_offset(cache) == 21
     assert cache.offset.tolist() == [19, 18]
+
+
+def test_prompt_cache_limit_requires_opt_in_for_custom_layouts():
+    custom = [ArraysCache(2), KVCache()]
+    model = NS(layers=[object(), object()], make_cache=lambda: custom)
+    assert C.make_prompt_cache(model, max_kv_size=8) is custom
+
+    model.supports_rotating_kv_cache = True
+    assert C.make_prompt_cache(model) is custom
+    with pytest.raises(ValueError, match="positive"):
+        C.make_prompt_cache(model, max_kv_size=0)
 
 
 @pytest.mark.parametrize("max_kv_size", [None, 1024])
@@ -5242,6 +5254,66 @@ def test_ernie55_cache_merge_extract_filter_and_reset():
         model(inputs).logits,
         atol=2e-5,
         rtol=2e-5,
+    )
+
+
+@pytest.mark.parametrize(
+    "block_size,tail",
+    [(4, 3), (33, 32), (64, 0), (64, 32), (64, 33), (64, 40), (64, 63), (129, 128)],
+)
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_qsa_indexed_kernel_attends_the_whole_incomplete_tail(block_size, tail, dtype):
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        pytest.skip("The indexed QSA kernel needs the Metal backend")
+
+    mx.random.seed(17)
+    batch, q_heads, kv_heads, dim = 2, 4, 2, 64
+    length = 3 * block_size + tail
+    queries = mx.random.normal((batch, q_heads, 3, dim)).astype(dtype)
+    keys = mx.random.normal((batch, kv_heads, length, dim)).astype(dtype)
+    values = mx.random.normal(keys.shape).astype(dtype)
+    # Every query ends `tail` tokens into a block; the second row ends one
+    # token earlier, so the two rows hold different tails. -1 is an unused slot.
+    ends = np.arange(1, 4) * block_size + tail - np.array([[0], [1]])
+    blocks = np.array(
+        [[[0, -1], [1, 0], [2, 0]], [[-1, -1], [0, -1], [1, 0]]], dtype=np.int32
+    )
+
+    actual = dispatch_qsa_attention(
+        queries,
+        keys,
+        values,
+        mx.array(blocks),
+        mx.array(ends),
+        cache=None,
+        scale=dim**-0.5,
+        block_size=block_size,
+        causal=True,
+        mask=None,
+        mask_factory=lambda: pytest.fail("expected the indexed kernel"),
+    )
+
+    positions = np.arange(length)
+    visible = np.any(blocks[..., None] == positions // block_size, axis=-2)
+    visible |= positions >= ends[..., None] // block_size * block_size
+    visible &= positions < ends[..., None]
+    # Float64 NumPy keeps the reference independent of GPU matmul rounding.
+    repeats = q_heads // kv_heads
+    q, k, v = (
+        np.array(a.astype(mx.float32), dtype=np.float64)
+        for a in (queries, keys, values)
+    )
+    k, v = np.repeat(k, repeats, axis=1), np.repeat(v, repeats, axis=1)
+    scores = np.where(visible[:, None], (q * dim**-0.5) @ k.swapaxes(-1, -2), -np.inf)
+    weights = np.exp(scores - scores.max(axis=-1, keepdims=True))
+    expected = (weights / weights.sum(axis=-1, keepdims=True)) @ v
+
+    assert actual.shape == queries.shape and actual.dtype == dtype
+    np.testing.assert_allclose(
+        np.array(actual.astype(mx.float32)),
+        expected,
+        rtol=0.008 if dtype == mx.bfloat16 else 0.002,
+        atol=0.004 if dtype == mx.bfloat16 else 0.0005,
     )
 
 

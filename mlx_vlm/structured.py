@@ -21,11 +21,24 @@ _LLGUIDANCE_MASK_KERNEL = mx.fast.metal_kernel(
 )
 
 
+def _llguidance_mask_fallback(logits: mx.array, mask: mx.array) -> mx.array:
+    bits = (mask.astype(mx.uint32)[..., None] >> mx.arange(32, dtype=mx.uint32)) & 1
+    allowed = bits.reshape(mask.shape[0], mask.shape[1] * 32)
+    vocab_size = logits.shape[1]
+    if allowed.shape[1] < vocab_size:
+        allowed = mx.pad(allowed, ((0, 0), (0, vocab_size - allowed.shape[1])))
+    return mx.where(
+        allowed[:, :vocab_size] != 0, logits, mx.array(-float("inf"), logits.dtype)
+    )
+
+
 def _apply_llguidance_mask(logits: mx.array, mask: mx.array) -> mx.array:
     if logits.ndim == 1:
         logits = logits[None, :]
     if mask.ndim == 1:
         mask = mask[None, :]
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return _llguidance_mask_fallback(logits, mask)
     return _LLGUIDANCE_MASK_KERNEL(
         inputs=[logits, mask],
         template=[("T", logits.dtype)],

@@ -3,7 +3,7 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from ..base import InputEmbeddingsFeatures
+from ..base import InputEmbeddingsFeatures, masked_scatter_mlx
 from .config import ModelConfig
 from .language import LanguageModel, RMSNormNoScale
 from .vision import VisionModel, gelu
@@ -14,14 +14,6 @@ _NESTED_VISION_PREFIXES = (
     "model.vision_projection.",
     "model.perception_emb_norm.",
 )
-
-
-def masked_scatter(input_tensor: mx.array, mask: mx.array, source: mx.array):
-    shape = input_tensor.shape
-    flat_input = input_tensor.flatten()
-    flat_mask = mask.flatten()
-    flat_input[flat_mask] = source.flatten()
-    return flat_input.reshape(shape)
 
 
 class VisionAdapter(nn.Module):
@@ -92,14 +84,14 @@ class Model(nn.Module):
         token_mask = (input_ids == self.config.image_token_id) | (
             input_ids == self.config.video_token_id
         )
-        expanded_mask = mx.broadcast_to(token_mask[..., None], inputs_embeds.shape)
-        if int(token_mask.sum().item()) != image_features.shape[0]:
+        n_tokens = token_mask.sum().item()
+        if n_tokens != image_features.shape[0]:
             raise ValueError(
                 "Image features and image tokens do not match: "
-                f"tokens={int(token_mask.sum().item())}, "
+                f"tokens={n_tokens}, "
                 f"features={image_features.shape[0]}"
             )
-        inputs_embeds = masked_scatter(inputs_embeds, expanded_mask, image_features)
+        inputs_embeds = masked_scatter_mlx(inputs_embeds, token_mask, image_features)
         return InputEmbeddingsFeatures(inputs_embeds=inputs_embeds)
 
     def __call__(

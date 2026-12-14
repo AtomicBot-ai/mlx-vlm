@@ -270,7 +270,14 @@ class LanguageModel(nn.Module):
 
         capture_layer_ids = kwargs.get("capture_layer_ids")
         hidden = [] if capture_layer_ids is not None else None
-        out = self.model(inputs, cache, inputs_embeds, capture_layer_ids, hidden)
+        model_kwargs = {}
+        if getattr(self, "uses_token_padding_mask", False):
+            model_kwargs["padding_mask"] = kwargs.get(
+                "mask", kwargs.get("attention_mask")
+            )
+        out = self.model(
+            inputs, cache, inputs_embeds, capture_layer_ids, hidden, **model_kwargs
+        )
         if self.args.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)
         else:

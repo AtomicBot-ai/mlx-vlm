@@ -932,6 +932,8 @@ class MiniMaxMLP(nn.Module):
 
 
 class MiniMaxPackedSwitchGLU(nn.Module):
+    sort_threshold = 6
+
     def __init__(
         self,
         input_dims: int,
@@ -950,7 +952,7 @@ class MiniMaxPackedSwitchGLU(nn.Module):
     def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
         x = mx.expand_dims(x, (-2, -3))
 
-        do_sort = indices.size >= 6
+        do_sort = indices.size >= self.sort_threshold
         idx = indices
         inv_order = None
         if do_sort:

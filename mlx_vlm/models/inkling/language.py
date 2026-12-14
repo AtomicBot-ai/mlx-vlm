@@ -510,6 +510,10 @@ class InklingSwitchGLU(SwitchGLU):
             )
         return self._scales_trivial
 
+    @property
+    def tokenwise_decode(self):
+        return self.scales_trivial()
+
     def __call__(self, x, indices) -> mx.array:
         # All-ones expert scales: skip the two gather+mul chains entirely.
         if self.scales_trivial():

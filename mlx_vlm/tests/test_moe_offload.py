@@ -2,15 +2,17 @@
 
 import dataclasses
 import json
+import math
 import shutil
 import threading
 from unittest.mock import patch
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 import pytest
 
-from mlx_vlm.models import deepseek_v3, diffusion_gemma, laguna, minimax
+from mlx_vlm.models import deepseek_v3, diffusion_gemma, inkling2, laguna, minimax
 from mlx_vlm.models.diffusion_gemma.language import DecoderLayer as DiffusionGemmaLayer
 from mlx_vlm.models.diffusion_gemma.language import Experts as DiffusionGemmaExperts
 from mlx_vlm.models.hy_v4.fused_switch_glu import FusedSwitchGLU
@@ -120,21 +122,25 @@ def _deepseek_config():
     )
 
 
-def _build_and_repack(root, model=None, config=None, quant_paths=("switch_mlp",)):
+def _build_and_repack(
+    root, model=None, config=None, quant_paths=("switch_mlp",), mode="affine"
+):
     if model is None:
         config = _deepseek_config()
         model = deepseek_v3.Model(config)
     mx.eval(model.parameters())
+    group_size = 16 if mode == "nvfp4" else 32
     nn.quantize(
         model,
-        group_size=32,
+        group_size=group_size,
         bits=4,
+        mode=mode,
         class_predicate=lambda path, module: any(q in path for q in quant_paths)
         and hasattr(module, "to_quantized"),
     )
     mx.eval(model.parameters())
     config = dict(config) if isinstance(config, dict) else dataclasses.asdict(config)
-    config["quantization"] = dict(group_size=32, bits=4, mode="affine")
+    config["quantization"] = dict(group_size=group_size, bits=4, mode=mode)
     build, offload = root / "build", root / "offload"
     save_weights(str(build), model)
     (build / "config.json").write_text(json.dumps(config))
@@ -221,6 +227,18 @@ def test_plan_partitions_stacked_and_shared_experts():
     assert result["layers"] == [1, 2]
     assert result["experts"][1][0][2] == "STACK"
     assert result["experts"][2][0][0] == "e3.gate_proj.weight"
+
+
+def test_plan_keeps_bundled_mtp_experts_out_of_decoder_layers():
+    names = [
+        "language_model.model.layers.0.mlp.switch_mlp.gate_proj.weight",
+        "mtp.layers.0.mlp.switch_mlp.gate_proj.weight",
+        "model.mtp.layers.0.mlp.experts.3.gate_proj.weight",
+        "language_model.mtp.layers.0.mlp.experts.gate_up_proj.weight",
+    ]
+    result = plan(names)
+    assert result["experts"][0] == [(None, names[0], "STACK")]
+    assert set(names[1:]) <= set(result["resident"])
 
 
 def test_expert_store_get_is_thread_safe(tmp_path):
@@ -337,7 +355,9 @@ def test_patch_model_raises_on_missing_expert_layer_file(tmp_path):
         patch_model(model, str(offload))
 
 
-def test_repack_sanitizes_raw_mixtral_style_expert_naming(tmp_path):
+def _minimax_raw_build(tmp_path):
+    """A MiniMax-M2 checkpoint in its raw (Mixtral-style) upstream naming,
+    which sends repack() down the sanitize() fallback path."""
     config = minimax.ModelConfig(
         model_type="minimax_m2",
         hidden_size=64,
@@ -386,6 +406,11 @@ def test_repack_sanitizes_raw_mixtral_style_expert_naming(tmp_path):
     build_raw.mkdir()
     mx.save_safetensors(str(build_raw / "model.safetensors"), raw_weights)
     (build_raw / "config.json").write_text(json.dumps(dataclasses.asdict(config)))
+    return model, build_raw, offload_raw
+
+
+def test_repack_sanitizes_raw_mixtral_style_expert_naming(tmp_path):
+    model, build_raw, offload_raw = _minimax_raw_build(tmp_path)
     repack(str(build_raw), str(offload_raw))
     index = json.loads((offload_raw / "offload_index.json").read_text())
     # Both layers must be sanitized together for the model's global layer-0 guard.
@@ -397,6 +422,199 @@ def test_repack_sanitizes_raw_mixtral_style_expert_naming(tmp_path):
     offloaded = load_model(offload_raw)
     assert getattr(offloaded, "moe_offload_store", None) is not None
     _assert_offload_parity(resident, offloaded(prompt).logits)
+
+
+def test_repack_keeps_layerless_tensors_that_sanitize_to_layer_names(
+    tmp_path, monkeypatch
+):
+    # Inkling 2 stores its attn_res queries as model.llm.attn_res.*.<i>, with
+    # no layer index, and sanitize() renames them to per-layer names. They are
+    # grouped under None, so they must not be mistaken for probe leaks.
+    import mlx_vlm.moe_offload as moe_offload
+
+    _, build_raw, offload_raw = _minimax_raw_build(tmp_path)
+    raw = mx.load(str(build_raw / "model.safetensors"))
+    for i in (0, 1):
+        raw[f"model.extra_queries.{i}"] = mx.full((64,), float(i + 1))
+    mx.save_safetensors(str(build_raw / "model.safetensors"), raw)
+
+    real = moe_offload._get_language_sanitizer
+
+    def fake_get_sanitizer(config):
+        sanitize = real(config)
+
+        def wrapped(weights):
+            moved = {
+                f"language_model.model.layers.{k.rsplit('.', 1)[1]}.extra_query": v
+                for k, v in weights.items()
+                if k.startswith("model.extra_queries.")
+            }
+            rest = {
+                k: v
+                for k, v in weights.items()
+                if not k.startswith("model.extra_queries.")
+            }
+            return {**sanitize(rest), **moved}
+
+        return wrapped
+
+    monkeypatch.setattr(moe_offload, "_get_language_sanitizer", fake_get_sanitizer)
+    repack(str(build_raw), str(offload_raw))
+    weight_map = json.loads((offload_raw / "model.safetensors.index.json").read_text())[
+        "weight_map"
+    ]
+    for i in (0, 1):
+        name = f"language_model.model.layers.{i}.extra_query"
+        assert name in weight_map
+        value = mx.load(str(offload_raw / weight_map[name]))[name]
+        assert mx.array_equal(value, mx.full((64,), float(i + 1)))
+
+
+def test_repack_writes_native_sidecar_quantization(tmp_path, monkeypatch):
+    import mlx_vlm.moe_offload as moe_offload
+
+    _, build_raw, offload_raw = _minimax_raw_build(tmp_path)
+    native = {
+        "group_size": 16,
+        "bits": 4,
+        "mode": "nvfp4",
+        "language_model.model.layers.1.mlp.switch_mlp.down_proj": {
+            "group_size": 32,
+            "bits": 8,
+            "mode": "mxfp8",
+        },
+    }
+    seen = []
+
+    def fake_native(build, config):
+        seen.append(build)
+        return native
+
+    monkeypatch.setattr(moe_offload, "_native_quantization", fake_native)
+    repack(str(build_raw), str(offload_raw))
+    assert seen == [str(build_raw)]
+    config = json.loads((offload_raw / "config.json").read_text())
+    assert config["quantization"] == native
+    assert config["quantization_config"] == native
+
+
+def _inkling2_sidecar(build):
+    build.mkdir()
+    (build / "hf_quant_config.json").write_text(
+        json.dumps(
+            {
+                "quant_method": "inkling2",
+                "model": {
+                    "parameter_groups": [
+                        {
+                            "weight_transform": "cast",
+                            "tensors": ["model.llm.attn_res.attn_queries.0"],
+                        },
+                        {
+                            "weight_transform": "nvfp4_nearest",
+                            "tensors": [
+                                "model.llm.layers.0.mlp.experts.w13_weight",
+                                "model.llm.layers.0.mlp.experts.w2_weight",
+                            ],
+                        },
+                        {
+                            "weight_transform": "mxfp8_nearest",
+                            "tensors": ["model.llm.layers.1.mlp.experts.w2_weight"],
+                        },
+                    ]
+                },
+            }
+        )
+    )
+
+
+def test_native_quantization_resolves_inkling2_sidecar(tmp_path):
+    from mlx_vlm.moe_offload import _native_quantization
+
+    build = tmp_path / "build"
+    _inkling2_sidecar(build)
+    modelopt = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+    config = {"model_type": "inkling2", "quantization_config": modelopt}
+    quant = _native_quantization(str(build), config)
+    nvfp4 = {"group_size": 16, "bits": 4, "mode": "nvfp4"}
+    prefix = "language_model.model.layers"
+    assert {k: quant[k] for k in ("group_size", "bits", "mode")} == nvfp4
+    for projection in ("gate_proj", "up_proj", "down_proj"):
+        assert quant[f"{prefix}.0.mlp.switch_mlp.{projection}"] == nvfp4
+    assert quant[f"{prefix}.1.mlp.switch_mlp.down_proj"] == {
+        "group_size": 32,
+        "bits": 8,
+        "mode": "mxfp8",
+    }
+    # Only a ModelOpt (or absent) root config defers to the sidecar, as in
+    # load_model(); other quant methods and models without the hook do not.
+    fp8 = {**config, "quantization_config": {"quant_method": "fp8"}}
+    assert _native_quantization(str(build), fp8) is None
+    no_hook = {**config, "model_type": "minimax_m2"}
+    assert _native_quantization(str(build), no_hook) is None
+    unregistered = {**config, "model_type": "unregistered_moe"}
+    assert _native_quantization(str(build), unregistered) is None
+    assert _native_quantization(str(tmp_path), config) is None
+
+
+@pytest.mark.parametrize("with_native_sidecar", [False, True])
+def test_repack_converted_inkling2_short_prefill(tmp_path, with_native_sidecar):
+    from mlx_vlm.generate.ar import generate_step
+
+    config = inkling2.ModelConfig(
+        text_config=inkling2.TextConfig(
+            hidden_size=64,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            vocab_size=128,
+            unpadded_vocab_size=128,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            swa_num_attention_heads=2,
+            swa_num_key_value_heads=1,
+            swa_head_dim=32,
+        ),
+        vision_config=inkling2.VisionConfig(
+            hidden_size=64, num_hidden_layers=0, projection_hidden_dim=64
+        ),
+    )
+    if with_native_sidecar:
+        _inkling2_sidecar(tmp_path / "build")
+    build, offload = _build_and_repack(tmp_path, inkling2.Model(config), config)
+    source_config = json.loads((build / "config.json").read_text())
+    offload_config = json.loads((offload / "config.json").read_text())
+    assert offload_config["quantization"] == source_config["quantization"]
+
+    prompt = mx.array([[1, 2, 3, 4, 5]])
+
+    def next_logprobs(path):
+        model = load_model(path)
+        _, logprobs = next(generate_step(prompt, model, None, None, max_tokens=1))
+        return logprobs
+
+    _assert_offload_parity(next_logprobs(build), next_logprobs(offload))
+
+
+def test_repack_custom_model_with_sidecar(tmp_path):
+    config = _deepseek_config()
+    build, offload = tmp_path / "build", tmp_path / "offload"
+    save_weights(build, deepseek_v3.Model(config))
+    source_config = {
+        **dataclasses.asdict(config),
+        "model_type": "custom_moe",
+        "model_file": "custom_model.py",
+    }
+    (build / "config.json").write_text(json.dumps(source_config))
+    (build / "custom_model.py").write_text(
+        "from mlx_vlm.models.deepseek_v3 import Model, ModelConfig\n"
+    )
+    (build / "hf_quant_config.json").write_text("{}")
+    repack(str(build), str(offload))
+
+    prompt = mx.array([[1, 2, 3]])
+    resident = load_model(build, trust_remote_code=True)(prompt).logits
+    offloaded = load_model(offload, trust_remote_code=True)(prompt).logits
+    _assert_offload_parity(resident, offloaded)
 
 
 def test_repack_rewrites_stale_source_weight_index(tmp_path):
@@ -523,6 +741,187 @@ def test_every_swappable_block_matches_resident(tmp_path, family, tokens):
     store = patch_model(model, str(offload))
     assert store.swapped == 1
     _assert_offload_parity(resident, model.model.layers[0].experts(x, indices))
+
+
+@pytest.mark.parametrize(
+    "mode", ["affine", "nvfp4", None], ids=["affine", "nvfp4", "dense"]
+)
+@pytest.mark.parametrize("shape", [(1, 8), (8, 3), (1, 31), (1, 32), (96,), (1, 512)])
+def test_switch_glu_prefill_is_bit_exact(tmp_path, shape, mode):
+    # Prefill has to pick the same gather kernel as SwitchGLU or the KV cache
+    # drifts. With quantized experts (1, 31) stays just below four routes per
+    # expert, so the resident call computes row by row; the larger shapes take
+    # the sorted kernel. Unquantized gather_mm sorts from 64 routes on. (1, 8)
+    # and (8, 3) are decode blocks, which SwitchGLU computes per position.
+    mx.random.seed(61)
+    hidden, inter, experts, top_k = 256, 128, 64, 8
+    model = _wrap_block(SwitchGLU(hidden, inter, experts))
+    # Real checkpoints carry BF16 scales; FP32 ones add a separate cast gap.
+    # The resident CPU gather_mm requires FP32. Dense BF16 offload on CPU
+    # has a matmul reference in test_dense_bfloat16_experts_still_run_on_cpu.
+    dtype = (
+        mx.float32 if mode is None and mx.default_device() == mx.cpu else mx.bfloat16
+    )
+    model.set_dtype(dtype)
+    _, offload = _build_and_repack(
+        tmp_path,
+        model,
+        model.config,
+        quant_paths=("experts",) if mode else (),
+        mode=mode or "affine",
+    )
+    model.eval()
+    tokens = math.prod(shape)
+    x = mx.random.normal((*shape, hidden)).astype(dtype)
+    # Real routers are skewed: a few experts take many routes, most take few.
+    rng = np.random.default_rng(61)
+    weights = 1.0 / np.arange(1, experts + 1) ** 1.1
+    weights = weights[rng.permutation(experts)] / weights.sum()
+    indices = mx.array(
+        np.stack(
+            [
+                rng.choice(experts, top_k, replace=False, p=weights)
+                for _ in range(tokens)
+            ]
+        ),
+        dtype=mx.uint32,
+    )
+    indices = indices.reshape(*shape, top_k)
+    mx.eval(x, indices)
+    resident = model.model.layers[0].experts(x, indices)
+    mx.eval(resident)
+
+    patch_model(model, str(offload))
+    model.eval()
+    offloaded = model.model.layers[0].experts(x, indices)
+    mx.eval(offloaded)
+    assert mx.array_equal(resident, offloaded).item()
+
+
+@pytest.mark.parametrize(
+    "family,shape,quant_paths,sorted_mm,sorted_qmm",
+    [
+        ("switch", (8, 8), ("experts",), None, False),
+        ("switch", (32, 3), ("experts",), None, True),
+        ("switch", (1, 31), ("gate_proj", "up_proj"), True, False),
+        ("switch", (1, 31), ("down_proj",), True, False),
+        ("laguna", (8, 8), ("experts",), None, True),
+        ("inkling", (8, 8), ("experts",), None, True),
+        ("minimax", (1, 5), (), True, None),
+    ],
+)
+def test_offload_matches_resident_routing_policy(
+    tmp_path, family, shape, quant_paths, sorted_mm, sorted_qmm
+):
+    mx.random.seed(61)
+    hidden, inter, experts, k = 256, 128, 64, 8
+    if family == "minimax":
+        block = MiniMaxPackedSwitchGLU(hidden, inter, experts, MiniMaxSwiGLUOAI())
+    elif family == "inkling":
+        block = InklingSwitchGLU(hidden, inter, experts)
+        block.gate_scale = mx.linspace(0.5, 1.5, experts)
+    elif family == "laguna":
+        block = LagunaPackedSwitchGLU(hidden, inter, experts)
+    else:
+        block = SwitchGLU(hidden, inter, experts)
+    model = _wrap_block(block)
+    dense = quant_paths != ("experts",)
+    dtype = mx.float32 if dense and mx.default_device() == mx.cpu else mx.bfloat16
+    model.set_dtype(dtype)
+    _, offload = _build_and_repack(
+        tmp_path, model, model.config, quant_paths=quant_paths, mode="nvfp4"
+    )
+    model.eval()
+    rng = np.random.default_rng(61)
+    indices = mx.array(
+        np.stack(
+            [rng.choice(experts, k, replace=False) for _ in range(math.prod(shape))]
+        ),
+        dtype=mx.uint32,
+    ).reshape(*shape, k)
+    x = mx.random.normal((*shape, hidden)).astype(dtype)
+    expected = block(x, indices)
+    mx.eval(expected)
+
+    store = patch_model(model, str(offload))
+    offloaded = model.model.layers[0].experts
+    with (
+        patch.object(store, "get_all", wraps=store.get_all) as bulk,
+        patch.object(store, "get_many", wraps=store.get_many) as selective,
+        patch.object(mx, "gather_mm", wraps=mx.gather_mm) as mm,
+        patch.object(mx, "gather_qmm", wraps=mx.gather_qmm) as qmm,
+    ):
+        actual = offloaded(x, indices)
+    assert bulk.call_count + selective.call_count == 1
+    for gather, expected_sort in ((mm, sorted_mm), (qmm, sorted_qmm)):
+        flags = {call.kwargs["sorted_indices"] for call in gather.call_args_list}
+        assert flags == (set() if expected_sort is None else {expected_sort})
+    assert mx.array_equal(actual, expected).item()
+
+
+def test_short_decode_keeps_selective_expert_cache(tmp_path):
+    model = _wrap_block(SwitchGLU(32, 32, 128))
+    _, offload = _build_and_repack(
+        tmp_path, model, model.config, quant_paths=("experts",)
+    )
+    model.eval()
+    store = patch_model(model, str(offload), expert_cache_gb=0.01)
+    block = model.model.layers[0].experts
+    # Each position touches half the experts. The full block touches all 128.
+    indices = mx.arange(128).reshape(2, 8, 8).transpose(1, 0, 2)
+    x = mx.ones((8, 2, 32))
+    mx.eval(block(x, indices))
+    mx.eval(block(x, indices))
+    assert store.stats()["misses"] == 128
+    assert store.stats()["hits"] == 128
+
+
+def test_offload_handles_empty_inputs_and_last_uint8_expert(tmp_path):
+    experts, k, hidden = 256, 8, 64
+    model = _wrap_block(SwitchGLU(hidden, hidden, experts))
+    model.set_dtype(mx.bfloat16)
+    _, offload = _build_and_repack(
+        tmp_path, model, model.config, quant_paths=("experts",)
+    )
+    model.eval()
+    x = mx.random.normal((1, 128, hidden)).astype(mx.bfloat16)
+    indices = (mx.arange(128 * k) % experts).astype(mx.uint8).reshape(1, 128, k)
+    expected = model.model.layers[0].experts(x, indices)
+    mx.eval(expected)
+    store = patch_model(model, str(offload))
+    block = model.model.layers[0].experts
+    assert mx.array_equal(block(x, indices), expected).item()
+    with patch.object(store, "get_many") as fetch:
+        empty = block(x[:, :0], indices[:, :0])
+    fetch.assert_not_called()
+    assert empty.shape == (1, 0, k, hidden)
+    assert empty.dtype == x.dtype
+
+
+@pytest.mark.parametrize("mode", ["affine", "nvfp4"])
+def test_sorted_qmm_with_partial_input_tile(tmp_path, mode):
+    mx.random.seed(1)
+    # Use the row-wise path as an independent reference for a partial Metal tile.
+    experts, k, width = 16, 4, 32
+    block = SwitchGLU(width, width, experts)
+    model = _wrap_block(block)
+    model.set_dtype(mx.bfloat16)
+    _, offload = _build_and_repack(
+        tmp_path, model, model.config, quant_paths=("experts",), mode=mode
+    )
+    model.eval()
+    x = mx.random.normal((1, 64, width)).astype(mx.bfloat16)
+    indices = (mx.arange(64 * k) % experts).reshape(1, 64, k)
+    expected = mx.concatenate(
+        [block(x[:, i : i + 1], indices[:, i : i + 1]) for i in range(64)], axis=1
+    )
+    mx.eval(expected)
+    patch_model(model, str(offload))
+    with patch.object(mx, "gather_qmm", wraps=mx.gather_qmm) as qmm:
+        actual = model.model.layers[0].experts(x, indices)
+    if mx.metal.is_available() and mx.default_device() == mx.gpu:
+        assert {call.args[0].shape[-1] for call in qmm.call_args_list} == {64}
+    _assert_offload_parity(expected, actual)
 
 
 @pytest.mark.parametrize("shape", [(1, 1), (2, 9)])

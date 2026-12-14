@@ -62,6 +62,7 @@ Some models have detailed documentation with prompt formats, examples, and best 
 | Model | Documentation |
 |-------|---------------|
 | Amazon Ergo | [Docs](mlx_vlm/models/ergo/README.md) |
+| Nanbeige4.3-3B (text) | [Docs](mlx_vlm/models/nanbeige/README.md) |
 | Inkling 2 Mini and Small | [Docs](mlx_vlm/models/inkling2/README.md) |
 | LFM3 / LFM3-VL | [Docs](mlx_vlm/models/lfm3/README.md) |
 | SenseNova-Loop-9B | [Docs](mlx_vlm/models/sensenova_loop/README.md) |
@@ -116,6 +117,7 @@ Some models have detailed documentation with prompt formats, examples, and best 
 | Idol (image to 3D Gaussian splats) | [Docs](mlx_vlm/models/idol/README.md) |
 | Depth Pro 2 (image and video depth) | [Docs](mlx_vlm/models/depth_pro_2/README.md) · [S](https://huggingface.co/nativ-community/DepthPro2-S) · [B](https://huggingface.co/nativ-community/DepthPro2-B) · [L](https://huggingface.co/nativ-community/DepthPro2-L) · [H+](https://huggingface.co/nativ-community/DepthPro2-H) |
 | Omoikane (text) | [Docs](mlx_vlm/models/omoikane/README.md) |
+| SmolVLA (robot actions) | [Docs](mlx_vlm/models/smolvla/README.md) |
 
 ## Installation
 
