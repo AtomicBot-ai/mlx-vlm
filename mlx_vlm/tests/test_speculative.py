@@ -2471,6 +2471,74 @@ def test_quantized_linear_and_argmax(mode, bits, size, batch):
     equal(quantized.decode_quantized_argmax(linear, inputs, token_mask=mask), allowed)
 
 
+def test_qwen4_cached_decode_captures_with_quantized_head():
+    mx.random.seed(2430)
+    arch = module("models.qwen4_exp")
+    values = model_case("qwen4_exp")["config"]
+    values["text_config"].update(hidden_size=512, tie_word_embeddings=False)
+    config = build_config(arch, values)
+    model = arch.LanguageModel(config.text_config, config)
+    model.lm_head.set_dtype(mx.bfloat16)
+    model.lm_head = nn.QuantizedLinear.from_linear(model.lm_head, bits=6, group_size=64)
+    assert model._supports_batch_invariant_decode()
+
+    cache = model.make_cache()
+    model(mx.array([[1, 2]]), cache=cache)
+    token = mx.array([[3]])
+    position = mx.full((3, 1, 1), 2)
+    expected = []
+    final = model.model(
+        token,
+        cache=deepcopy(cache),
+        position_ids=position,
+        capture_layer_ids=[0, 1],
+        hidden_sink=expected,
+    )
+    for return_hidden in (False, True):
+        output = model(
+            token,
+            cache=deepcopy(cache),
+            position_ids=position,
+            capture_layer_ids=[0, 1],
+            return_hidden=return_hidden,
+        )
+        equal(output.hidden_states, [*expected, final] if return_hidden else expected)
+
+    # Native MTP requests just the final state before the hyper-connection mixer.
+    output = model(token, cache=cache, position_ids=position, return_hidden=True)
+    (hidden,) = output.hidden_states
+    assert hidden.shape == (
+        1,
+        1,
+        config.text_config.hc_count * config.text_config.hidden_size,
+    )
+
+
+@parametrize("bits", [2, 3, 4, 5, 6, 8])
+@parametrize("size", [32, 64, 128])
+@parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_optimized_affine_rows_match_decode(bits, size, dtype):
+    mx.random.seed(700 + bits + size)
+    dense = nn.Linear(1024, 48, bias=False)
+    dense.weight = dense.weight.astype(dtype)
+    linear = nn.QuantizedLinear.from_linear(dense, bits=bits, group_size=size)
+    assert quantized.supports_optimized_affine_head(linear)
+    metal = mx.metal.is_available() and mx.default_device() == mx.gpu
+    for length in (1, 2, 3, 4, 5, 6, 8):
+        inputs = mx.random.normal((2, length, 1024)).astype(dtype)
+        expected = verifier_linear._target_verify_singletons(linear, inputs)
+        use_kernel = metal and (bits in (4, 5, 8) or length <= 4)
+        output = quantized.optimized_affine_linear(linear, inputs)
+        tokens = quantized.optimized_affine_argmax(linear, inputs)
+        assert (output is not None) == use_kernel
+        assert (tokens is not None) == use_kernel
+        if not use_kernel:
+            output = verifier_linear._target_verify_quantized_linear(linear, inputs)
+            tokens = verifier_linear._target_verify_quantized_argmax(linear, inputs)
+        equal(output, expected)
+        equal(tokens, greedy(expected))
+
+
 @parametrize("mode,bits,size", [("affine", 4, 64), ("affine", 5, 64), ("mxfp8", 8, 32)])
 @parametrize("sharding", ["all-to-sharded", "sharded-to-all"])
 @parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
@@ -2539,9 +2607,9 @@ def test_quantized_moe_hyperconnection(mode, bits, size, batch, monkeypatch):
     equal(actual, expected)
 
 
-@parametrize("bits", [4, 5, 8])
+@parametrize("bits", [2, 3, 4, 5, 6, 8])
 @parametrize("widths", [(16, 24), (16, 24, 32), (8, 16, 24, 32)])
-@parametrize("length", [2, 3, 6, 8])
+@parametrize("length", [2, 3, 4, 5, 6, 8])
 def test_fused_projection_parity(bits, widths, length):
     mx.random.seed(51 + bits + len(widths) + length)
     linears = [
@@ -2554,6 +2622,9 @@ def test_fused_projection_parity(bits, widths, length):
     expected = [
         verifier_linear._target_verify_timewise(linear, inputs) for linear in linears
     ]
+    metal = mx.metal.is_available() and mx.default_device() == mx.gpu
+    fused = quantized.optimized_affine_linears(linears, inputs)
+    assert (fused is not None) == (metal and (bits in (4, 5, 8) or length <= 4))
     actual = verifier_linear._target_verify_linears(linears, inputs)
     equal(actual, expected)
 
