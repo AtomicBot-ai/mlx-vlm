@@ -3,6 +3,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from ...sample_utils import greedy_argmax
 from ..activations import swiglu
 from ..base import (
     LanguageModelOutput,
@@ -632,10 +633,9 @@ class LanguageModel(nn.Module):
         return _EXACT_SPECULATIVE_VERIFIER.linear(self.lm_head, hidden)
 
     def speculative_argmax_from_hidden(self, hidden: mx.array) -> mx.array:
-        output = _EXACT_SPECULATIVE_VERIFIER.quantized_argmax(self.lm_head, hidden)
-        if output is not None:
-            return output
-        return mx.argmax(self.speculative_logits_from_hidden(hidden), axis=-1)
+        # Match generate_step's tie-breaking when BF16 normalization rounds
+        # distinct logits to the same log probability, including quantized heads.
+        return greedy_argmax(self.speculative_logits_from_hidden(hidden))
 
     def speculative_verify_hidden(self, inputs: mx.array, cache):
         out = self(

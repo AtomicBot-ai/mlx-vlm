@@ -3712,6 +3712,27 @@ def test_nemotron_native_mtp_load_split_and_forward(tmp_path, quantized):
         load_drafter(str(tmp_path))
 
 
+@parametrize("quantized", [False, True])
+def test_nemotron_mtp_greedy_matches_bf16_logprob_ties(quantized):
+    arch = module("models.nemotron_h.language")
+    config = model_case("nemotron_super_vl")["config"]["llm_config"]
+    config["hidden_size"] = 512  # Exercise the optimized affine head on Metal.
+    lm = arch.LanguageModel(arch.ModelConfig.from_dict(config))
+    lm.set_dtype(mx.bfloat16)
+    lm.lm_head.weight = mx.zeros_like(lm.lm_head.weight)
+    lm.lm_head.weight[1, 0] = 1
+    if quantized:
+        lm.lm_head = lm.lm_head.to_quantized(group_size=32, bits=4)
+    hidden = mx.zeros((1, 2, lm.config.hidden_size), dtype=mx.bfloat16)
+    hidden[0, 0, 0] = 1e-4
+    hidden[0, 1, 0] = 1
+
+    logits = lm.speculative_logits_from_hidden(hidden)
+    assert mx.argmax(logits, axis=-1).tolist() == [[1, 1]]
+    # Only the first position rounds to a tie in generate_step's BF16 logprobs.
+    assert lm.speculative_argmax_from_hidden(hidden).tolist() == [[0, 1]]
+
+
 @parametrize("media", ["text", "image", "video"])
 @parametrize("dtype", [mx.float32, mx.bfloat16])
 @parametrize("temperature", [0, 0.7])
