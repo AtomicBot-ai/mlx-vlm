@@ -108,6 +108,33 @@ def test_short_conv_block_matches_stateful_decode(
         assert mx.array_equal(actual_state, expected_state).item()
 
 
+@pytest.mark.parametrize("state_size", [8, 48, 64])
+def test_ssm_decode_step_matches_reference_for_any_state_size(state_size):
+    from mlx_vlm.models.ssm import ssm_attn, ssm_update
+
+    mx.random.seed(7)
+    batch, heads, head_dim, groups = 2, 4, 16, 2
+    hidden_states = mx.random.normal((batch, 1, heads, head_dim))
+    A_log = mx.random.normal((heads,))
+    B = mx.random.normal((batch, 1, groups, state_size))
+    C = mx.random.normal((batch, 1, groups, state_size))
+    D = mx.random.normal((heads,))
+    dt = mx.random.normal((batch, 1, heads))
+    dt_bias = mx.random.normal((heads,))
+    state = mx.random.normal((batch, heads, head_dim, state_size))
+    args = (hidden_states, A_log, B, C, D, dt, dt_bias, state, (0.0, float("inf")))
+
+    # A single decode step with a cached state may take the Metal kernel.
+    output, new_state = ssm_update(*args)
+    expected_output, expected_state = ssm_attn(*args)
+    np.testing.assert_allclose(
+        np.array(output), np.array(expected_output), atol=1e-4, rtol=1e-4
+    )
+    np.testing.assert_allclose(
+        np.array(new_state), np.array(expected_state), atol=1e-4, rtol=1e-4
+    )
+
+
 def test_mimo_v2_unfuses_tensor_parallel_qkv_shards():
     module = importlib.import_module("mlx_vlm.models.mimo_v2")
     text = module.TextConfig(
