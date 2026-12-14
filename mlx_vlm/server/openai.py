@@ -2752,7 +2752,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             "error": (
                                 _tool_call_error(e)
                                 if isinstance(e, ToolCallParseError)
-                                else str(e)
+                                else {"message": str(e), "type": "server_error"}
                             )
                         }
                     )

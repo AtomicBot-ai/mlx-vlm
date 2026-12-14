@@ -4029,6 +4029,24 @@ def test_inkling_length_after_a_completed_call(client, api):
         ]
 
 
+def test_chat_stream_failure_is_an_openai_error_object(client):
+    def failing():
+        yield _token("Hel")
+        raise RuntimeError("generation exploded")
+
+    generator = _streaming([])
+    generator.generate.return_value = (
+        server.GenerationContext(uid=1, prompt_tokens=3),
+        failing(),
+    )
+    with _endpoint(generator=generator):
+        events = _data(_post(client, "chat", stream=True))
+    assert events[-1]["error"] == {
+        "message": "generation exploded",
+        "type": "server_error",
+    }
+
+
 @pytest.mark.parametrize("api", ["chat", "responses"])
 @pytest.mark.parametrize(
     "prefix, tail, emits_args",
