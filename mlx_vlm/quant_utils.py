@@ -223,8 +223,13 @@ def quantize_model(
         class_predicate=lambda path, module: requantize.get(path)
         or (hasattr(module, "to_quantized") and wrapped_predicate(path, module)),
     )
-    # support hf model tree #957
-    quantized_config["quantization_config"] = quantized_config["quantization"]
+    # MiniMax reads the expert layout before loading the MLX layer settings.
+    # Only copy layout hints, since a source quant_method triggers reconversion.
+    metadata = quantized_config.get("quantization_config") or {}
+    quantized_config["quantization_config"] = dict(quantized_config["quantization"])
+    for key in ("moe_quant_algo", "moe_quant_format"):
+        if key in metadata:
+            quantized_config["quantization_config"][key] = metadata[key]
 
     bpw = compute_bits_per_weight(model)
     print(f"[INFO] Quantized model with {bpw:.3f} bits per weight.")
