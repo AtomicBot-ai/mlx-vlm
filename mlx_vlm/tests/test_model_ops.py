@@ -3266,8 +3266,8 @@ def test_mixed_recipe_finds_lfm2_down_projection():
 def _fp8_conversion_case(family):
     from mlx_vlm.tests.test_models import model_case
 
-    config = model_case(family)["config"]
-    if family == "qwen3_5":
+    config = model_case(family.split("-")[0])["config"]
+    if family.startswith("qwen3_5"):
         config["text_config"].update(hidden_size=128, intermediate_size=128)
         model = qwen35.Model(qwen35.ModelConfig.from_dict(config))
         weights = dict(tree_flatten(model.parameters()))
@@ -3334,6 +3334,9 @@ def _fp8_conversion_case(family):
     "family,q_bits,q_mode",
     [
         ("qwen3_5", None, "affine"),
+        ("qwen3_5-nvfp4_expert", None, "affine"),
+        ("qwen3_5-null_root_config", None, "affine"),
+        ("qwen3_5", None, "dequantize"),
         ("ernie5_5_moe", None, "affine"),
         ("ernie5_5_moe", 4, "affine"),
         ("ernie5_5_moe", 8, "affine"),
@@ -3348,7 +3351,7 @@ def test_convert_fp8_preserves_loaded_layout(tmp_path, family, q_bits, q_mode):
     mx.random.seed(55)
     config, weights, source_keys, preserved = _fp8_conversion_case(family)
     mxfp8 = dict(group_size=32, bits=8, mode="mxfp8")
-    group_size = {"affine": 64, "mxfp4": 32, "nvfp4": 16, "mxfp8": 32}[q_mode]
+    group_size = {"affine": 64, "mxfp4": 32, "nvfp4": 16, "mxfp8": 32}.get(q_mode)
     experts = dict(group_size=group_size, bits=4, mode=q_mode) if q_bits == 4 else mxfp8
     expected = {}
     if q_bits is not None and family == "ernie5_5_moe":
@@ -3381,6 +3384,15 @@ def test_convert_fp8_preserves_loaded_layout(tmp_path, family, q_bits, q_mode):
         "fmt": "e4m3",
         "weight_block_size": [128, 128],
     }
+    if family == "qwen3_5-nvfp4_expert":
+        config["quantization_config"].update(moe_quant_algo="NVFP4", quant_algo="NVFP4")
+        prefix = "language_model.model.layers.1.mlp.gate_proj"
+        weights[prefix + ".weight"] = mx.full((128, 64), 0x22, mx.uint8)
+        weights[prefix + ".weight_scale"] = mx.full((128, 8), 56, mx.uint8)
+        weights[prefix + ".weight_scale_2"] = mx.array(0.5)
+    if family == "qwen3_5-null_root_config":
+        config["text_config"]["quantization_config"] = config["quantization_config"]
+        config["quantization_config"] = None
     source, destination = tmp_path / "source", tmp_path / "converted"
     source.mkdir()
     mx.save_safetensors(str(source / "model.safetensors"), weights)
@@ -3393,11 +3405,19 @@ def test_convert_fp8_preserves_loaded_layout(tmp_path, family, q_bits, q_mode):
             q_bits=q_bits,
             q_mode=q_mode,
             q_group_size=None,
+            dequantize=q_mode == "dequantize",
         )
+    config = json.loads((destination / "config.json").read_text())
+    if q_mode == "dequantize":
+        assert "quantization" not in config
+        return
+    assert "quant_method" not in (config["quantization_config"] or {})
+    if family == "qwen3_5-nvfp4_expert":
+        assert config["quantization_config"]["moe_quant_algo"] == "NVFP4"
     restored = load_model(destination)
     modules = dict(restored.named_modules())
     if q_bits is not None:
-        exported = json.loads((destination / "config.json").read_text())["quantization"]
+        exported = config["quantization"]
         for path, module in modules.items():
             if hasattr(module, "scales"):
                 params = exported.get(path, exported)
@@ -3462,6 +3482,50 @@ def test_convert_dtype_round_trip_preserves_cast_exclusions(tmp_path, dtype, qua
                 assert exported["quantization"]["bits"] == 4
                 assert any(weight.dtype == mx.uint32 for weight in weights.values())
             source = destination
+
+
+@pytest.mark.parametrize(
+    "model_type,quant_method,nested",
+    [
+        ("inkling2_loop", "modelopt", False),
+        ("inkling2_loop", "fp8", False),
+        ("inkling2_loop", "fp8", True),
+        ("deepseek_v4", "modelopt", False),
+    ],
+)
+def test_fetch_from_hub_quantization_export_exceptions(
+    tmp_path, model_type, quant_method, nested
+):
+    from mlx_vlm.utils import fetch_from_hub
+
+    native = {"group_size": 16, "bits": 4, "mode": "nvfp4"}
+    model = SimpleNamespace(config=SimpleNamespace(quantization=native))
+    source = {"quant_method": quant_method, "quant_algo": "NVFP4"}
+    config = {"model_type": model_type, "quantization_config": source}
+    if nested:
+        config = {
+            "model_type": model_type,
+            "text_config": {"quantization_config": source},
+        }
+    if model_type == "inkling2_loop":
+        model.quantization_from_metadata = lambda metadata: native
+    with (
+        patch("mlx_vlm.utils.load_model", return_value=model),
+        patch("mlx_vlm.utils.load_config", return_value=config),
+        patch("mlx_vlm.utils.load_processor", return_value=SimpleNamespace()),
+    ):
+        _, exported, _ = fetch_from_hub(
+            tmp_path, export_quantization=model_type == "deepseek_v4"
+        )
+
+    # --dequantize keeps main's output: only Inkling 2's native ModelOpt metadata is exported.
+    expected = (
+        native if quant_method == "modelopt" and model_type == "inkling2_loop" else None
+    )
+    assert exported.get("quantization") == expected
+    assert exported.get("quantization_config") == (
+        expected or config.get("quantization_config")
+    )
 
 
 @pytest.mark.parametrize(

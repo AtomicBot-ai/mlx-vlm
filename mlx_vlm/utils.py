@@ -616,6 +616,8 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
                 from .fp8 import transform_fp8_weights
 
                 weights, quantization = transform_fp8_weights(weights, config)
+                # fetch_from_hub re-reads config.json, which still describes the source format.
+                model_config.quantization = quantization
                 # TODO: Refactor DeepSeek-V4 to use the shared FP8 transform.
                 if quantization is None and config.get("model_type") == "deepseek_v4":
                     from .models.deepseek_v4.language import make_quantization_config
@@ -679,6 +681,7 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
                 weights, config["quantization"], transformed_quantization
             )
         )
+        model_config.quantization = config["quantization"]
 
     return load_model_weights(
         model,
@@ -1168,16 +1171,31 @@ def load_processor(
 
 
 def fetch_from_hub(
-    model_path: Path, lazy: bool = False, **kwargs
+    model_path: Path, lazy: bool = False, export_quantization: bool = True, **kwargs
 ) -> Tuple[nn.Module, dict, ProcessorMixin]:
     model = load_model(model_path, lazy, **kwargs)
     config = load_config(model_path, **kwargs)
+    source = config.get("quantization_config") or {}
+    # Native metadata survives --dequantize as on main, unless it came from an FP8 source.
+    declared = config.get("quantization_config")
+    if declared is None:
+        declared = config.get("text_config", {}).get("quantization_config")
+    native = hasattr(model, "quantization_from_metadata")
+    native_export = native and (declared or {}).get("quant_method") != "fp8"
+    # Keep DeepSeek-V4 out to leave its converted output unchanged.
     if (
-        "quantization" not in config
-        and hasattr(model, "quantization_from_metadata")
-        and (native_quantization := getattr(model.config, "quantization", None))
+        (export_quantization or native_export)
+        and "quantization" not in config
+        and config.get("model_type") != "deepseek_v4"
+        and (quantization := getattr(model.config, "quantization", None))
     ):
-        config["quantization"] = config["quantization_config"] = native_quantization
+        config["quantization"] = quantization
+        # Keep source keys the loader reads; quant_method would re-convert on reload.
+        source = {} if native else source
+        config["quantization_config"] = {
+            **{k: v for k, v in source.items() if k != "quant_method"},
+            **quantization,
+        }
     processor = load_processor(
         model_path,
         add_detokenizer=False,
