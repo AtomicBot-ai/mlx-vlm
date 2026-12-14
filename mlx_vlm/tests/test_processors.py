@@ -751,6 +751,33 @@ def test_tokenizer_chat_template_owns_special_tokens(name):
     assert not should_add_special_tokens(name, processor)
 
 
+def test_nanbeige_generation_does_not_duplicate_chat_start():
+    from tokenizers.processors import TemplateProcessing
+
+    from mlx_vlm.generate.dispatch import _prepare_generation_inputs
+
+    backend = Tokenizer(WordLevel({"<unk>": 0, "<|im_start|>": 1, "hello": 2}))
+    backend.pre_tokenizer = Whitespace()
+    backend.post_processor = TemplateProcessing(
+        single="<|im_start|> $A", special_tokens=[("<|im_start|>", 1)]
+    )
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        bos_token="<|im_start|>",
+        unk_token="<unk>",
+        pad_token="<unk>",
+    )
+    tokenizer.chat_template = "{{ bos_token }}{{ messages[0].content }}"
+    messages = [{"role": "user", "content": "hello"}]
+    prompt = tokenizer.apply_chat_template(messages, tokenize=False)
+    model = NS(config=NS(model_type="nanbeige"))
+    ids, _, _, _ = _prepare_generation_inputs(
+        model, tokenizer, prompt, None, None, None, {}
+    )
+    assert ids.tolist() == [tokenizer.apply_chat_template(messages, return_dict=False)]
+    assert ids.tolist() == [[1, 2]]
+
+
 @pytest.mark.parametrize(
     "name,prompt",
     [("gemma3", "<bos><boi> Describe"), ("gemma3n", "<bos><image> Describe")],

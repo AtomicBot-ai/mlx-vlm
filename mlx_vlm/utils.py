@@ -2546,6 +2546,7 @@ def should_add_special_tokens(model_type: str, processor) -> bool:
         "gemma4",
         "gemma4_unified",
         "laguna",
+        "nanbeige",
     }
     if model_type not in template_owns_markers:
         return True

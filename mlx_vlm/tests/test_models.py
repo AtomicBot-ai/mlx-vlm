@@ -1834,6 +1834,162 @@ def regression_model(case):
     return model
 
 
+@pytest.mark.parametrize("skip_norm", [False, True])
+@pytest.mark.parametrize("loops,loss_weights", [(1, None), (2, None), (1, [0.2, 0.3])])
+def test_nanbeige_loop_cache_and_chunked_prefill(skip_norm, loops, loss_weights):
+    module, config = regression_config(
+        model_case("nanbeige"),
+        {
+            "num_loops": loops,
+            "loop_loss_weights": loss_weights,
+            "skip_loop_final_norm": skip_norm,
+        },
+    )
+    mx.random.seed(17)
+    model = module.Model(config)
+    resolved, kind = get_model_and_args(asdict(config))
+    assert resolved.Model is type(model) and kind == "nanbeige"
+    passes = len(loss_weights) + 1 if loss_weights else loops
+    language = model.language_model
+    decoder = language.model
+    count = passes * len(decoder.layers)
+    assert len(model.layers) == count
+    assert all(
+        layer is decoder.layers[i % len(decoder.layers)]
+        for i, layer in enumerate(model.layers)
+    )
+    ids = mx.array([[1, 2, 3, 4, 5, 6]])
+    # Unroll the physical blocks independently of the looped forward. Normalize
+    # the final output once, and optionally the input to each subsequent pass.
+    h = decoder.embed_tokens(ids)
+    for visit in range(passes):
+        if visit and not skip_norm:
+            h = decoder.norm(h)
+        for layer in decoder.layers:
+            h = layer(h, mask="causal")
+    expected = language.lm_head(decoder.norm(h))
+    np.testing.assert_allclose(
+        np.array(model(ids).logits), np.array(expected), atol=2e-5
+    )
+    for chunks in ((1, 1, 1, 1, 1, 1), (2, 3, 1)):
+        cache = make_prompt_cache(model)
+        assert len(cache) == len({id(c) for c in cache}) == count
+        offset, outputs = 0, []
+        for size in chunks:
+            outputs.append(model(ids[:, offset : offset + size], cache=cache).logits)
+            offset += size
+        np.testing.assert_allclose(
+            np.array(mx.concatenate(outputs, axis=1)),
+            np.array(expected),
+            atol=2e-5,
+            rtol=2e-5,
+        )
+        assert all(c.offset == ids.shape[1] for c in cache)
+        if passes > 1:
+            assert not mx.allclose(
+                cache[0].keys, cache[len(decoder.layers)].keys
+            ).item()
+    with pytest.raises(ValueError, match="cache entries"):
+        model(ids, cache=[KVCache()])
+
+
+def test_nanbeige_explicit_padding_mask():
+    model = regression_model(model_case("nanbeige"))
+    ids = mx.array([[0, 0, 1, 2], [3, 4, 5, 6]])
+    mask = (ids != 0).astype(mx.int32)
+    expected = model(ids[:1, 2:]).logits
+    cache = model.make_cache()
+    for prompt_cache in (None, cache):
+        actual = model(ids, mask=mask, cache=prompt_cache).logits
+        assert mx.allclose(actual[:1, 2:], expected, atol=2e-5).item()
+        assert mx.allclose(actual[1:], model(ids[1:]).logits, atol=2e-5).item()
+    # Decode no longer receives the prompt mask.
+    decoded = model(mx.array([[7], [8]]), cache=cache).logits
+    solo = model(mx.array([[1, 2, 7]])).logits
+    assert mx.allclose(decoded[:1], solo[:, -1:], atol=2e-5).item()
+
+
+@pytest.mark.parametrize("step,bits", [(None, None), (1, None), (3, None), (3, 8)])
+def test_nanbeige_padded_generation(step, bits):
+    from mlx_vlm.generate.ar import generate_step
+
+    model = regression_model(model_case("nanbeige"))
+
+    def tokens(ids):
+        return [
+            token
+            for token, _ in generate_step(
+                ids,
+                model,
+                None,
+                ids != 0,
+                temperature=0,
+                max_tokens=3,
+                prefill_step_size=step,
+                kv_bits=bits,
+                kv_group_size=32,
+                kv_quant_scheme="uniform",
+                quantized_kv_start=0,
+            )
+        ]
+
+    assert tokens(mx.array([[0, 0, 1, 2]])) == tokens(mx.array([[1, 2]]))
+
+
+@pytest.mark.parametrize("limit,pad", [(8, 0), (8, 2), (4, 0)])
+def test_nanbeige_bounded_prompt_cache(limit, pad):
+    model = regression_model(model_case("nanbeige"))
+    ids = mx.arange(1, 22)[None]
+    valid = mx.arange(21)[None] >= pad
+    outputs = []
+    for owner, schedule in ((model, [1] * 21), (model.language_model, [12, 7, 1, 1])):
+        cache = make_prompt_cache(owner, max_kv_size=limit)
+        assert len(cache) == len({id(c) for c in cache}) == 4
+        chunks = []
+        start = 0
+        for length in schedule:
+            mask = valid[:, start : start + length] if start < pad else None
+            chunks.append(
+                owner(ids[:, start : start + length], mask=mask, cache=cache).logits
+            )
+            start += length
+        assert all(c.size() == c.state[0].shape[2] == limit for c in cache)
+        outputs.append(mx.concatenate(chunks, axis=1))
+    assert mx.allclose(outputs[0][:, pad:], outputs[1][:, pad:], atol=2e-5).item()
+
+
+def test_nanbeige_checkpoint_roundtrip_and_speculative_cache(tmp_path):
+    module, config = regression_config(model_case("nanbeige"))
+    model = module.Model(config)
+    parameters = dict(tree_flatten(model.parameters()))
+    source = {k.removeprefix("language_model."): v for k, v in parameters.items()}
+    assert set(model.sanitize(source)) == set(parameters)
+    assert set(model.sanitize(parameters)) == set(parameters)
+    # Only the physical layers are serialized, despite twice as many visits.
+    assert not any("layers.2." in k for k in parameters)
+    (tmp_path / "config.json").write_text(json.dumps(asdict(config)))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), source)
+    restored = load_model(tmp_path)
+    ids = mx.array([[1, 2, 3, 4, 5]])
+    np.testing.assert_allclose(
+        np.array(restored(ids).logits), np.array(model(ids).logits), atol=1e-6
+    )
+    language = restored.language_model
+    cache = language.make_cache()
+    language(ids[:, :2], cache=cache)
+    result = language(
+        ids[:, 2:], cache=cache, speculative_verify=True, capture_layer_ids=[0, 3]
+    )
+    assert len(result.hidden_states) == 2
+    language.rollback_speculative_cache(
+        cache, result.gdn_states, accepted=1, block_size=3
+    )
+    assert all(c.offset == 4 for c in cache)
+    actual = language(mx.array([[6]]), cache=cache).logits
+    expected = language(mx.array([[1, 2, 3, 4, 6]])).logits[:, -1:]
+    np.testing.assert_allclose(np.array(actual), np.array(expected), atol=2e-5)
+
+
 def test_ergo_amazon_layout_preserves_mxfp4():
     language = importlib.import_module("mlx_vlm.models.ergo.language")
 

@@ -466,6 +466,9 @@ def generate_step(
             model.language_model, "uses_token_padding_mask", False
         ):
             padding_mask = mask[:, -inputs_embeds.shape[1] :]
+            # Check once per prompt so unpadded chunks can use causal SDPA.
+            if mx.all(padding_mask).item():
+                padding_mask = None
 
         kwargs.update(
             {

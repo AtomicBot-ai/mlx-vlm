@@ -1314,6 +1314,17 @@ def test_cache_position_offset_includes_batch_padding(rotating):
     assert cache.offset.tolist() == [19, 18]
 
 
+def test_prompt_cache_limit_requires_opt_in_for_custom_layouts():
+    custom = [ArraysCache(2), KVCache()]
+    model = NS(layers=[object(), object()], make_cache=lambda: custom)
+    assert C.make_prompt_cache(model, max_kv_size=8) is custom
+
+    model.supports_rotating_kv_cache = True
+    assert C.make_prompt_cache(model) is custom
+    with pytest.raises(ValueError, match="positive"):
+        C.make_prompt_cache(model, max_kv_size=0)
+
+
 @pytest.mark.parametrize("max_kv_size", [None, 1024])
 def test_generation_forwards_max_kv_size(max_kv_size):
     class Model(nn.Module):
