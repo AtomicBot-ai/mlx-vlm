@@ -408,12 +408,17 @@ class LanguageModel(nn.Module):
         if cache and cache[0] is not None:
             c0 = cache[0]
             cache_offset = cache_position_offset(c0)
-            if (
-                isinstance(c0.offset, mx.array)
-                and c0.offset.ndim > 0
-                and c0.offset.size > 1
-            ):
-                cache_offsets = mx.maximum(c0.offset, 0)
+            if isinstance(c0.offset, mx.array):
+                if c0.offset.ndim > 0 and c0.offset.size > 1:
+                    cache_offsets = mx.maximum(c0.offset, 0)
+            # A single-request cache may resume after another prompt has
+            # changed the model's delta. BatchGenerator manages its own rows.
+            elif rope_deltas_kw is not None:
+                c0._paddleocr_rope_deltas = rope_deltas_kw
+            elif cache_offset:
+                self._rope_deltas = getattr(
+                    c0, "_paddleocr_rope_deltas", self._rope_deltas
+                )
 
         # Single-request generation passes full prompt positions on every
         # prefill chunk. BatchGenerator already slices them per step.

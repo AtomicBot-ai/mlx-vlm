@@ -4902,6 +4902,48 @@ def test_paddleocr_vl_image_positions_only_follow_cached_continuations(
     np.testing.assert_allclose(continuation, full[:, -2:], atol=1e-5)
 
 
+@pytest.mark.parametrize("suffix_length, step", [(1, 1), (2, 1), (2, None)])
+def test_paddleocr_vl_generate_step_resumes_image_cache(
+    tiny_paddleocr_vl, suffix_length, step
+):
+    from mlx_vlm.generate import generate_step
+    from mlx_vlm.models.cache import make_prompt_cache
+
+    model, processor = tiny_paddleocr_vl
+    inputs = prepare_inputs(
+        processor,
+        images=[Image.new("RGB", (112, 112), "blue")],
+        prompts=["[START]<|IMAGE_PLACEHOLDER|>OCR:"],
+    )
+    ids = inputs["input_ids"]
+    media = {key: inputs[key] for key in ("pixel_values", "image_grid_thw")}
+    positions, deltas = model.language_model.get_rope_index(
+        ids, media["image_grid_thw"]
+    )
+
+    def resume(**metadata):
+        cache = make_prompt_cache(model.language_model)
+        model(ids[:, :-suffix_length], cache=cache, **media)
+        # A separate prompt must not replace the image cache's RoPE delta.
+        model(mx.array([[4, 5]]))
+        output = list(
+            generate_step(
+                ids[:, -suffix_length:],
+                model,
+                None,
+                None,
+                prompt_cache=cache,
+                prefill_step_size=step,
+                max_tokens=2,
+                **metadata,
+            )
+        )
+        return mx.stack([logprobs for _, logprobs in output])
+
+    expected = resume(position_ids=positions, rope_deltas=deltas)
+    np.testing.assert_allclose(resume(), expected, atol=1e-5)
+
+
 @pytest.mark.parametrize("sizes", [[(56, 28)], [(56, 28)] * 2, [(56, 28), (28, 84)]])
 def test_paddleocr_vl_still_image_patches_and_tokens(sizes):
     from mlx_vlm.models.paddleocr_vl.processing_paddleocr_vl import (

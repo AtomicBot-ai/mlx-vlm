@@ -17,6 +17,8 @@ install_auto_processor_patch("paddleocr_vl", PaddleOCRVLProcessor)
 
 
 class Model(nn.Module):
+    uses_prompt_cache_for_embeddings = True
+
     def __init__(self, config: ModelConfig):
         super().__init__()
         self.config = config
@@ -27,6 +29,7 @@ class Model(nn.Module):
         self,
         input_ids: Optional[mx.array] = None,
         pixel_values: Optional[mx.array] = None,
+        prompt_cache=None,
         **kwargs,
     ):
         image_grid_thw = kwargs.pop("image_grid_thw", None)
@@ -35,11 +38,16 @@ class Model(nn.Module):
         grid_thw = image_grid_thw if image_grid_thw is not None else video_grid_thw
 
         if pixel_values is None:
+            inputs_embeds = self.language_model.model.embed_tokens(input_ids)
+            if prompt_cache and cache_position_offset(prompt_cache[0]) > 0:
+                # The suffix alone cannot reconstruct image positions. Let
+                # the language model advance from the cached prompt instead.
+                return InputEmbeddingsFeatures(inputs_embeds=inputs_embeds)
             position_ids, rope_deltas = self.language_model.get_rope_index(
                 input_ids, attention_mask=mask
             )
             return InputEmbeddingsFeatures(
-                inputs_embeds=self.language_model.model.embed_tokens(input_ids),
+                inputs_embeds=inputs_embeds,
                 position_ids=position_ids,
                 rope_deltas=rope_deltas,
             )

@@ -451,9 +451,13 @@ def generate_step(
             for key in ("position_ids", "rope_deltas")
             if kwargs.get(key) is not None
         }
-        # Get input embeddings (handles both multimodal and text-only)
+        # Some embedding helpers need to distinguish a fresh prompt from
+        # the uncached suffix of a prompt supplied with a raw KV cache.
+        cache_kwargs = {}
+        if getattr(model, "uses_prompt_cache_for_embeddings", False):
+            cache_kwargs["prompt_cache"] = prompt_cache
         embedding_output = model.get_input_embeddings(
-            input_ids, pixel_values, mask=mask, **kwargs
+            input_ids, pixel_values, mask=mask, **cache_kwargs, **kwargs
         )
 
         inputs_embeds = embedding_output.inputs_embeds
