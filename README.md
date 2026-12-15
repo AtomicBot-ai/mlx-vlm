@@ -2052,7 +2052,7 @@ See [docs/usage.md](https://github.com/Neywa-Labs/mlx-vlm/blob/main/docs/usage.m
 
 # Fine-tuning
 
-MLX-VLM supports VLM SFT, ORPO, DPO, and GRPO with LoRA, QLoRA, DoRA, or full
+MLX-VLM supports VLM SFT, ORPO, DPO, GRPO, and PPO with LoRA, QLoRA, DoRA, or full
 fine-tuning. Fine-tuning (and the
 eval scripts) need the training extra, which is not installed by default:
 

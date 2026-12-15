@@ -796,7 +796,7 @@ def validate_model(model: str) -> dict[str, Any]:
 # Row shapes the trainers read, and the algorithms each one suits.
 _ROW_FORMATS = (
     ("preference", {"chosen", "rejected"}, ("orpo", "dpo")),
-    ("reward", {"prompt", "answer"}, ("grpo",)),
+    ("reward", {"prompt", "answer"}, ("grpo", "ppo")),
     ("messages", {"messages"}, ("sft",)),
     ("conversations", {"conversations"}, ("sft",)),
     ("question_answer", {"question", "answer"}, ("sft",)),

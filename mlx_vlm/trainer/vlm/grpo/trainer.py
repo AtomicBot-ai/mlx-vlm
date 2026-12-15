@@ -51,10 +51,7 @@ def _cache_frozen_vision(model, rows):
     return result
 
 
-def generate_grpo(model, tokenizer, rows, args):
-    """Bound KV concurrency to one completion, retaining EOS in training IDs."""
-    from mlx_vlm.generate import generate_step
-
+def _media_logit_bias(model):
     # These tokens represent processor-expanded input features, never generated
     # media. Sampling them would create image slots without matching features.
     config = _config_mapping(model.config)
@@ -73,7 +70,14 @@ def generate_grpo(model, tokenizer, rows, args):
         and config[name] >= 0
         and (vocab_size is None or config[name] < vocab_size)
     }
-    logit_bias = {token: -float("inf") for token in media_token_ids}
+    return {token: -float("inf") for token in media_token_ids}
+
+
+def generate_grpo(model, tokenizer, rows, args, *, on_token=None):
+    """Bound KV concurrency to one completion, retaining EOS in training IDs."""
+    from mlx_vlm.generate import generate_step
+
+    logit_bias = _media_logit_bias(model)
 
     eos = getattr(tokenizer, "eos_token_ids", None)
     if eos is None:
@@ -125,8 +129,10 @@ def generate_grpo(model, tokenizer, rows, args):
                     **options,
                 )
                 try:
-                    for token, _ in stream:
+                    for token, logps in stream:
                         token = int(token)
+                        if on_token is not None:
+                            on_token(token, logps)
                         tokens.append(token)
                         if token in eos or (
                             end_ids and tokens[-len(end_ids) :] == end_ids
@@ -146,20 +152,36 @@ def generate_grpo(model, tokenizer, rows, args):
         model.train(training)
 
 
-def prepare_rollout(model, tokenizer, rows, args, reward_funcs, reward_weights):
+def prepare_rollout(
+    model, tokenizer, rows, args, reward_funcs, reward_weights, *, sampling_logits=None
+):
+    scores = []
+
+    def record(token, logps):
+        # generate_step yields log-probabilities after media suppression but
+        # before truncation and temperature. Keep only the sampled scalar.
+        logits = sampling_logits(logps[None, :])[0].astype(mx.float32)
+        score = mx.stop_gradient(logits[token] - mx.logsumexp(logits))
+        mx.async_eval(score)
+        scores.append(score)
+
     rows = _cache_frozen_vision(model, rows)
-    completions, texts, indices = generate_grpo(model, tokenizer, rows, args)
+    completions, texts, indices = generate_grpo(
+        model, tokenizer, rows, args, on_token=record if sampling_logits else None
+    )
     advantages, metrics = calculate_rewards_and_advantages(
         reward_funcs,
         [rows[i]["prompt"] for i in indices],
         texts,
         [rows[i]["answer"] for i in indices],
-        indices,
+        # One completion per prompt (PPO) normalizes across the batch instead.
+        indices if args.group_size > 1 else [0] * len(indices),
         metadata=[rows[i].get("metadata", {}) for i in indices],
         reward_weights=reward_weights,
         epsilon=args.advantage_epsilon,
     )
     samples = []
+    offset = 0
     for position, (completion, index) in enumerate(zip(completions, indices)):
         inputs = rows[index]["inputs"]
         prompt = inputs["input_ids"]
@@ -172,6 +194,10 @@ def prepare_rollout(model, tokenizer, rows, args, reward_funcs, reward_weights):
                 "advantage": advantages[position : position + 1],
             }
         )
+        if sampling_logits is not None:
+            end = offset + completion.size
+            samples[-1]["old_logps"] = mx.stack(scores[offset:end])[None, :]
+            offset = end
     return {"samples": samples, "reward_metrics": metrics}
 
 
@@ -184,6 +210,7 @@ def make_task(
     reference_model=None,
     reward_funcs=None,
     reward_weights=None,
+    sampling_logits=None,
 ):
     if processing_class is None:
         raise ValueError("GRPO requires processing_class for decoding rollouts.")
@@ -211,9 +238,25 @@ def make_task(
     if reward_weights is not None and len(reward_weights) != len(reward_funcs):
         raise ValueError("reward_weights must match reward_funcs.")
 
+    blocked = list(_media_logit_bias(model)) if sampling_logits else []
+
+    def replay_logits(logits):
+        if blocked:
+            logits = logits.at[..., mx.array(blocked)].add(-mx.inf)
+        # Match generate_step's normalization before applying the sampler.
+        shift = mx.stop_gradient(mx.logsumexp(logits, axis=-1, keepdims=True))
+        return sampling_logits(logits - shift)
+
     def sample_loss(policy, sample):
         batch, start = sample["batch"], sample["start"]
-        logps = completion_logps(policy, batch, start, args.logit_chunk_size)
+        scores = completion_logps(
+            policy,
+            batch,
+            start,
+            args.logit_chunk_size,
+            sampling_logits=replay_logits if sampling_logits else None,
+        )
+        logps, policy_logps = scores if sampling_logits else (scores, None)
         reference_batch = {
             key: value for key, value in batch.items() if key != "cached_image_features"
         }
@@ -231,6 +274,8 @@ def make_task(
             ref,
             mx.ones_like(logps, dtype=mx.bool_),
             sample["advantage"],
+            old_logps=sample.get("old_logps"),
+            policy_logps=policy_logps,
             beta=args.beta,
             epsilon=args.epsilon,
             epsilon_high=args.epsilon_high,
@@ -312,6 +357,7 @@ def make_task(
                 # Release this completion's graph before building the next one.
                 mx.eval(loss, metrics, gradients)
             metrics.update(rollout["reward_metrics"])
+            metrics["num_completions"] = mx.array(len(samples))
             metrics["weight"] = mx.array(
                 total_tokens if args.grpo_loss_type == "bnpo" else len(samples)
             )
@@ -364,6 +410,7 @@ def make_task(
                 args,
                 reward_funcs,
                 reward_weights,
+                sampling_logits=sampling_logits,
             )
 
     return TrainingTask(

@@ -2,12 +2,14 @@
 
 import math
 from dataclasses import dataclass
+from typing import ClassVar
 
 from mlx_vlm.trainer.vlm.config import VLMTrainConfig
 
 
 @dataclass
 class GRPOTrainConfig(VLMTrainConfig):
+    min_group_size: ClassVar[int] = 2
     group_size: int = 4
     beta: float = 0.0
     epsilon: float = 1e-4
@@ -25,8 +27,8 @@ class GRPOTrainConfig(VLMTrainConfig):
 
     def validate(self):
         super().validate()
-        if self.group_size < 2:
-            raise ValueError("group_size must be at least 2.")
+        if self.group_size < self.min_group_size:
+            raise ValueError(f"group_size must be at least {self.min_group_size}.")
         for name in ("max_completion_length", "logit_chunk_size"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be positive.")

@@ -73,6 +73,9 @@ def test_describe_lists_every_registered_algorithm_and_its_options():
         assert {"model", "iters", "batch_size", "learning_rate"} <= names
     grpo = report["tasks"]["vlm"]["algorithms"]["grpo"]
     assert "accuracy_reward" in grpo["reward_functions"]
+    ppo = report["tasks"]["vlm"]["algorithms"]["ppo"]
+    assert ppo["reward_functions"] == grpo["reward_functions"]
+    assert "ppo_epochs" in {o["name"] for o in ppo["options"]}
     options = {o["name"]: o for o in grpo["options"]}
     assert options["iters"]["type"] == "int" and options["iters"]["group"] == "training"
     assert options["grad_clip"]["type"] == "float"  # Optional[float] unwrapped

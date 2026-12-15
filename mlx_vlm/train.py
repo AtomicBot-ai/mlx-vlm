@@ -245,9 +245,9 @@ def build_parser(task="vlm", algorithm=None):
         "--output-path", help="Output file or folder; alias for --adapter-file."
     )
     parser.add_argument(
-        "--reference-model", help="Frozen DPO/GRPO reference; defaults to --model."
+        "--reference-model", help="Frozen DPO/GRPO/PPO reference; defaults to --model."
     )
-    if algorithm == "grpo":
+    if algorithm in {"grpo", "ppo"}:
         parser.add_argument(
             "--reward-functions",
             default="accuracy_reward",
@@ -328,8 +328,8 @@ def parse_args(argv=None, *, task="vlm"):
         value = getattr(args, name)
         if value is not None and not (math.isfinite(value) and value > 0):
             parser.error(f"{name} must be positive.")
-    if args.reference_model and args.algorithm not in {"dpo", "grpo"}:
-        parser.error("--reference-model is only used by DPO or GRPO.")
+    if args.reference_model and args.algorithm not in {"dpo", "grpo", "ppo"}:
+        parser.error("--reference-model is only used by DPO, GRPO or PPO.")
     if args.optimizer not in {"adam", "adamw", "sgd", "muon"}:
         parser.error("optimizer must be adam, adamw, sgd, or muon.")
     if (
@@ -432,6 +432,8 @@ def _reward_functions(task, algorithm):
     """Names of built-in reward callbacks, when the algorithm ships any."""
     from importlib import import_module
 
+    if (task, algorithm) == ("vlm", "ppo"):
+        algorithm = "grpo"
     try:
         module = import_module(f"mlx_vlm.trainer.{task}.{algorithm}.rewards")
     except ImportError:
@@ -838,7 +840,7 @@ def _bundles_mtp_head(checkpoint_path):
     return any(key.startswith("mtp_head.") for key in mx.load(str(path)))
 
 
-def build_optimizer(args, iters, accumulation_steps=1):
+def build_optimizer(args, iters, accumulation_steps=1, *, batches_per_epoch=None):
     """Create the optimizer; schedules count updates, not microsteps."""
     import mlx.optimizers as optim
 
@@ -858,7 +860,14 @@ def build_optimizer(args, iters, accumulation_steps=1):
     if args.optimizer in OPTIMIZER_OPTIONS["weight_decay"]:
         options["weight_decay"] = args.weight_decay
     learning_rate = args.learning_rate
-    updates = total_optimizer_updates(iters, accumulation_steps)
+    if batches_per_epoch is not None and args.algorithm == "ppo":
+        from .trainer.vlm.ppo.trainer import replay_updates
+
+        updates = replay_updates(
+            iters, batches_per_epoch, accumulation_steps, args.ppo_epochs
+        )
+    else:
+        updates = total_optimizer_updates(iters, accumulation_steps)
     config = resolve_schedule_config(
         _named_schedule(
             args.lr_schedule,
@@ -901,7 +910,7 @@ def run(args, settings, training_callback=None):
         mx.set_memory_limit(int(max_memory_gb * 1e9))
     model, processor = _load_model(args.task, args.model, args.trust_remote_code)
     reference = None
-    if args.algorithm == "dpo" or (args.algorithm == "grpo" and settings.beta):
+    if args.algorithm == "dpo" or (args.algorithm in {"grpo", "ppo"} and settings.beta):
         reference, _ = _load_model(
             args.task, args.reference_model or args.model, args.trust_remote_code
         )
@@ -936,7 +945,7 @@ def run(args, settings, training_callback=None):
     if head is not None:
         attach_mtp_head(model, head, checkpoint_path=args.resume_adapter_file)
     reward_options = {}
-    if args.algorithm == "grpo":
+    if args.algorithm in {"grpo", "ppo"}:
         from .trainer.vlm.grpo import rewards
 
         if args.reward_functions_file:
@@ -958,9 +967,14 @@ def run(args, settings, training_callback=None):
             "reward_funcs": reward_funcs,
             "reward_weights": args.reward_weights,
         }
-    optimizer = build_optimizer(
-        args, settings.iters, settings.gradient_accumulation_steps
-    )
+    optimizer = None
+    if args.epochs is None:
+        optimizer = build_optimizer(
+            args,
+            settings.iters,
+            settings.gradient_accumulation_steps,
+            batches_per_epoch=len(train_rows) // settings.batch_size,
+        )
     trainer = Trainer(
         model,
         settings,
@@ -978,8 +992,8 @@ def run(args, settings, training_callback=None):
     )
     if args.epochs is not None:
         signature = getattr(trainer.train_dataset, "media_signature", None)
-        if args.algorithm == "grpo":
-            # GRPO scores rows independently and accepts mixed text/image batches.
+        if args.algorithm in {"grpo", "ppo"}:
+            # GRPO/PPO score rows independently and accept mixed text/image batches.
             signature = None
         counts = Counter(
             signature(i) if signature else () for i in range(len(train_rows))
@@ -987,10 +1001,13 @@ def run(args, settings, training_callback=None):
         batches = sum(count // settings.batch_size for count in counts.values())
         if not batches:
             raise ValueError("No complete batches fit the dataset; reduce batch_size.")
-        trainer.args.iters = args.epochs * batches
-        # Rebuild so schedules see the final epoch-derived update count.
+        # PPO replays each rollout ppo_epochs times.
+        trainer.args.iters = args.epochs * batches * getattr(settings, "ppo_epochs", 1)
         trainer.optimizer = build_optimizer(
-            args, trainer.args.iters, settings.gradient_accumulation_steps
+            args,
+            trainer.args.iters,
+            settings.gradient_accumulation_steps,
+            batches_per_epoch=batches,
         )
     if max_iters and trainer.args.iters > max_iters:
         raise ValueError(f"iters {trainer.args.iters} is over the cap of {max_iters}.")
