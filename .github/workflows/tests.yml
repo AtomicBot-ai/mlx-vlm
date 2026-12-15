@@ -110,6 +110,7 @@ jobs:
               tests/test_cache.py
               tests/test_model_ops.py
               tests/test_moe_offload.py
+              tests/test_qat.py
               tests/test_trainer.py
               tests/test_trainer_facades.py
               tests/test_training_batching.py
