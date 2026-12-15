@@ -3,7 +3,7 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from ..base import InputEmbeddingsFeatures, masked_scatter
+from ..base import InputEmbeddingsFeatures, masked_scatter_mlx
 from . import processing_gemma3n  # noqa: F401
 from .audio import AudioModel
 from .config import ModelConfig, TextConfig
@@ -243,9 +243,9 @@ class Model(nn.Module):
     def merge_multimodal_and_text(
         inputs_embeds, features, special_modality_mask, modality="image"
     ):
-        # Count special tokens by summing the mask
-        modality_tokens_in_text = special_modality_mask.sum()
-        feature_tokens = features.size
+        token_mask = special_modality_mask[..., 0]
+        modality_tokens_in_text = token_mask.sum()
+        feature_tokens = features.size // inputs_embeds.shape[-1]
 
         if modality_tokens_in_text != feature_tokens:
             raise ValueError(
@@ -253,10 +253,9 @@ class Model(nn.Module):
                 f"Got {modality_tokens_in_text} {modality} tokens in the text and "
                 f"{feature_tokens} tokens from {modality} embeddings."
             )
-        features = features.astype(inputs_embeds.dtype)
-
-        inputs_embeds = masked_scatter(inputs_embeds, special_modality_mask, features)
-        return inputs_embeds
+        return masked_scatter_mlx(
+            inputs_embeds, token_mask, features.astype(inputs_embeds.dtype)
+        )
 
     def __call__(
         self,

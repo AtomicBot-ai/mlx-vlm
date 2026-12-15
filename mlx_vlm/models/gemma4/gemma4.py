@@ -2,9 +2,8 @@ from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
-import numpy as np
 
-from ..base import InputEmbeddingsFeatures
+from ..base import InputEmbeddingsFeatures, masked_scatter_mlx
 from ..switch_layers import (
     move_expert_projection,
     split_expert_projection,
@@ -14,28 +13,6 @@ from .audio import AudioEncoder
 from .config import ModelConfig
 from .language import LanguageModel, RMSNormNoScale
 from .vision import VisionModel
-
-
-def masked_scatter(input_tensor, mask, source):
-    """Scatter feature rows into masked token positions, cycling rows if needed.
-
-    ``mask`` is a token-level mask broadcast over the hidden axis.  Scattering
-    rows of the ``(-1, hidden)`` view keeps the hidden axis out of MLX's int32
-    shape space; the old element-wise flatten overflowed on long contexts.
-    Feature rows wrap around when there are more masked tokens than rows,
-    matching the previous ``indices % source.size`` behaviour.
-    """
-    shape = input_tensor.shape
-    hidden = shape[-1]
-    rows = input_tensor.reshape(-1, hidden)
-    token_mask = mask[..., 0].reshape(-1)
-    positions = mx.array(np.where(token_mask)[0], mx.uint32)
-    feature_rows = source.reshape(-1, hidden)
-    if positions.size:
-        rows[positions] = feature_rows[
-            mx.arange(positions.size, dtype=mx.uint32) % feature_rows.shape[0]
-        ]
-    return rows.reshape(shape)
 
 
 class MultimodalEmbedder(nn.Module):
@@ -139,10 +116,9 @@ class Model(nn.Module):
                     mx.eval(features)
                     vision_cache.put(cache_key, features)
 
-            mask_expanded = mx.broadcast_to(
-                mx.expand_dims(input_ids == token_id, -1), inputs_embeds.shape
+            return masked_scatter_mlx(
+                inputs_embeds, input_ids == token_id, features, cycle_features=True
             )
-            return masked_scatter(inputs_embeds, mask_expanded, features)
 
         def _encode_vision(pixels, position_ids=None):
             return self.embed_vision(self.vision_tower(pixels, position_ids))

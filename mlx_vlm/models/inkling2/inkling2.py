@@ -3,7 +3,7 @@ import re
 import mlx.core as mx
 import mlx.nn as nn
 
-from ..base import InputEmbeddingsFeatures, masked_scatter
+from ..base import InputEmbeddingsFeatures, masked_scatter_mlx
 from ..inkling.inkling import _split_gate_up, _to_mlx_conv
 from .config import ModelConfig
 from .language import LanguageModel
@@ -29,7 +29,7 @@ class Model(nn.Module):
             slots = input_ids == self.config.image_token_id
             if int(slots.sum()) != features.shape[0]:
                 raise ValueError("Image tokens do not match image features")
-            h = masked_scatter(h, mx.broadcast_to(slots[..., None], h.shape), features)
+            h = masked_scatter_mlx(h, slots, features)
         return InputEmbeddingsFeatures(inputs_embeds=h)
 
     def __call__(self, input_ids, pixel_values=None, mask=None, cache=None, **kwargs):

@@ -3,8 +3,8 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from ..base import InputEmbeddingsFeatures
-from ..gemma4.gemma4 import MultimodalEmbedder, masked_scatter
+from ..base import InputEmbeddingsFeatures, masked_scatter_mlx
+from ..gemma4.gemma4 import MultimodalEmbedder
 from ..gemma4.language import LanguageModel
 from .config import ModelConfig, VisionConfig
 
@@ -158,18 +158,6 @@ class Model(nn.Module):
 
         return True
 
-    def _placeholder_mask(
-        self,
-        input_ids: mx.array,
-        token_id: Optional[int],
-        inputs_embeds: mx.array,
-    ) -> Optional[mx.array]:
-        if input_ids is None or token_id is None:
-            return None
-        return mx.broadcast_to(
-            mx.expand_dims(input_ids == token_id, -1), inputs_embeds.shape
-        )
-
     def get_image_features(
         self,
         pixel_values: mx.array,
@@ -257,8 +245,8 @@ class Model(nn.Module):
                 per_layer_inputs_tokens
             )
 
-        def _scatter(source, token_id, encode, mask, cached_kw=None, key_kw=None):
-            if source is None or token_id is None or mask is None:
+        def _scatter(source, token_id, encode, cached_kw=None, key_kw=None):
+            if source is None or token_id is None or input_ids is None:
                 return inputs_embeds
             vision_cache = kwargs.get("vision_cache", None) if key_kw else None
             cache_key = kwargs.get(key_kw) if key_kw else None
@@ -272,21 +260,14 @@ class Model(nn.Module):
                 if vision_cache is not None and cache_key is not None:
                     mx.eval(features)
                     vision_cache.put(cache_key, features)
-            return masked_scatter(inputs_embeds, mask, features)
-
-        image_mask = self._placeholder_mask(
-            input_ids, self.config.image_token_id, inputs_embeds
-        )
-        video_mask = self._placeholder_mask(input_ids, video_token_id, inputs_embeds)
-        audio_token_mask = self._placeholder_mask(
-            input_ids, self.config.audio_token_id, inputs_embeds
-        )
+            return masked_scatter_mlx(
+                inputs_embeds, input_ids == token_id, features, cycle_features=True
+            )
 
         inputs_embeds = _scatter(
             pixel_values,
             self.config.image_token_id,
             lambda pixels: self.get_image_features(pixels, image_position_ids),
-            image_mask,
             "cached_image_features",
             "_image_key",
         )
@@ -294,7 +275,6 @@ class Model(nn.Module):
             pixel_values_videos,
             video_token_id,
             lambda pixels: self.get_video_features(pixels, video_position_ids),
-            video_mask,
             "cached_video_features",
             "_video_key",
         )
@@ -302,7 +282,6 @@ class Model(nn.Module):
             audio_features,
             self.config.audio_token_id,
             lambda features: self.get_audio_features(features, audio_mask),
-            audio_token_mask,
         )
 
         return InputEmbeddingsFeatures(
