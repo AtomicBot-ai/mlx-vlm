@@ -20,6 +20,7 @@ from pathlib import Path
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+from mlx.utils import tree_flatten
 
 
 def load_audio(audio, sample_rate: int = 16000) -> mx.array:
@@ -31,10 +32,14 @@ def load_audio(audio, sample_rate: int = 16000) -> mx.array:
     return audio if isinstance(audio, mx.array) else mx.array(audio)
 
 
-def sft_example(prompt, transcript, **inputs) -> dict:
+def sft_example(prompt, transcript, *, audio_token_id=None, **inputs) -> dict:
     """Join prompt and transcript token ids; only the transcript is supervised."""
     prompt = np.asarray(prompt, dtype=np.int32).reshape(-1)
     transcript = np.asarray(transcript, dtype=np.int32).reshape(-1)
+    if audio_token_id is not None:
+        inputs["audio_positions"] = np.flatnonzero(prompt == audio_token_id).astype(
+            np.int32
+        )
     return {
         "input_ids": np.concatenate([prompt, transcript]),
         "completion_mask": np.concatenate(
@@ -73,6 +78,8 @@ def bpe_encode(text: str, vocabulary) -> list[int]:
     Pairs merge in vocabulary order, which reproduces SentencePiece BPE
     segmentation; characters the vocabulary cannot spell are dropped.
     """
+    if not text.strip():
+        return []
     pieces = {piece: index for index, piece in enumerate(vocabulary)}
     if not any(piece != piece.lower() for piece in pieces):
         text = text.lower()
@@ -90,13 +97,20 @@ def bpe_encode(text: str, vocabulary) -> list[int]:
         symbols[index : index + 2] = [symbols[index] + symbols[index + 1]]
 
 
-def inject_audio(embedding, input_ids, audio_embeddings, positions) -> mx.array:
+def inject_audio(
+    embedding, input_ids, audio_embeddings, positions, token_id=None
+) -> mx.array:
     """Differentiably place [1, N, H] audio embeddings at token positions."""
     hidden = embedding(input_ids)
-    positions = mx.array(positions)
-    if positions.shape[0] != audio_embeddings.shape[1]:
-        raise ValueError("Audio placeholder count does not match encoder output.")
-    mask = mx.any(mx.arange(input_ids.shape[1])[:, None] == positions[None, :], axis=1)
+    if positions is None:
+        # Prepared examples can supply just token IDs. Keep the mask on
+        # device so a compiled step can reuse it with different prompts.
+        mask = input_ids[0] == token_id
+    else:
+        if positions.shape[0] != audio_embeddings.shape[1]:
+            raise ValueError("Audio placeholder count does not match encoder output.")
+        mask = mx.zeros((input_ids.shape[1],), dtype=mx.bool_)
+        mask[positions] = True
     indices = mx.clip(
         mx.cumsum(mask.astype(mx.int32)) - 1, 0, audio_embeddings.shape[1] - 1
     )
@@ -107,14 +121,9 @@ def inject_audio(embedding, input_ids, audio_embeddings, positions) -> mx.array:
     )
 
 
-def slots(input_ids, token_id) -> np.ndarray:
-    """Positions of an audio placeholder token in a single sequence."""
-    return np.flatnonzero(np.asarray(input_ids[0]) == token_id)
-
-
-def merged_forward(model, input_ids, audio, token_id, embedding):
+def merged_forward(model, input_ids, audio, token_id, embedding, audio_positions):
     """Call a decoder whose audio embeddings replace ``token_id`` placeholders."""
-    embeddings = inject_audio(embedding, input_ids, audio, slots(input_ids, token_id))
+    embeddings = inject_audio(embedding, input_ids, audio, audio_positions, token_id)
     return model(input_ids, input_embeddings=embeddings)
 
 
@@ -146,6 +155,7 @@ class Whisper:
 
 class Qwen3Asr:
     objective = "sft"
+    compile_loss_only = True
 
     @staticmethod
     def prepare_example(model, audio, text: str, language: str = "en") -> dict:
@@ -160,7 +170,37 @@ class Qwen3Asr:
         )
 
     @staticmethod
-    def forward_logits(model, input_ids, input_features, feature_attention_mask=None):
+    def compiled_preprocessor(model):
+        # mlx-audio splits the waveform into chunks using host-side lengths.
+        # Move only a frozen tower outside the compiled training step.
+        if tree_flatten(model.audio_tower.trainable_parameters()):
+            return None
+
+        def encode(example):
+            features = example.pop("input_features")
+            mask = example.pop("feature_attention_mask", None)
+            example["audio_embeddings"] = model.get_audio_features(features, mask)[None]
+            return example
+
+        return encode
+
+    @staticmethod
+    def forward_logits(
+        model,
+        input_ids,
+        input_features=None,
+        feature_attention_mask=None,
+        audio_embeddings=None,
+    ):
+        if audio_embeddings is not None:
+            return merged_forward(
+                model,
+                input_ids,
+                audio_embeddings,
+                model.config.audio_token_id,
+                model.model.embed_tokens,
+                None,
+            )
         return model(
             input_ids,
             input_features=input_features,
@@ -283,6 +323,7 @@ class Fireredasr2:
 
 class Glmasr:
     objective = "sft"
+    compile_loss_only = True
 
     @staticmethod
     def prepare_example(model, audio, text: str, language: str = "en") -> dict:
@@ -317,21 +358,29 @@ class Qwen2Audio:
 
     @staticmethod
     def prepare_example(model, audio, text: str, language: str = "en") -> dict:
-        features, count = model._extract_features(load_audio(audio))
+        audio = load_audio(audio)
+        if audio.shape[0] > model._mel_max_samples:
+            raise ValueError(
+                "Split Qwen2-Audio training audio into clips of at most "
+                f"{model._mel_max_samples / 16000:g} s."
+            )
+        features, count = model._extract_features(audio)
         return sft_example(
             model._build_prompt([count]),
             transcript_ids(model, model._processor.tokenizer, text),
+            audio_token_id=model.audio_token_id,
             input_features=features,
         )
 
     @staticmethod
-    def forward_logits(model, input_ids, input_features):
+    def forward_logits(model, input_ids, input_features, audio_positions=None):
         return merged_forward(
             model,
             input_ids,
             model.get_audio_features(input_features),
             model.audio_token_id,
             model.language_model.model.embed_tokens,
+            audio_positions,
         )
 
 
@@ -342,12 +391,14 @@ class GraniteSpeech(Qwen2Audio):
         return sft_example(
             model._build_prompt(count),
             transcript_ids(model, model._tokenizer, text),
+            audio_token_id=model.audio_token_id,
             input_features=features,
         )
 
 
 class FunAsrNano:
     objective = "sft"
+    compile_loss_only = True
 
     @staticmethod
     def prepare_example(model, audio, text: str, language: str = "en") -> dict:
@@ -371,8 +422,14 @@ class FunAsrNano:
     ):
         encoded, lengths = model.audio_encoder(input_features, feature_lengths)
         audio, _ = model.audio_adaptor(encoded, lengths)
+        # Match mlx-audio's _build_inputs_embeds. The prompt reserves a
+        # downsampled span even when the adaptor emits every encoder frame.
+        count = min(audio_positions.size, audio.shape[1])
         embeddings = inject_audio(
-            model.llm.model.embed_tokens, input_ids, audio, audio_positions
+            model.llm.model.embed_tokens,
+            input_ids,
+            audio[:, :count],
+            audio_positions[:count],
         )
         return model(input_ids, input_embeddings=embeddings)
 
@@ -392,21 +449,26 @@ class Voxtral:
         return sft_example(
             processed["input_ids"],
             transcript_ids(model, model._processor.tokenizer, text),
+            audio_token_id=model.config.audio_token_id,
             input_features=np.asarray(processed["input_features"]).transpose(0, 2, 1),
         )
 
     @staticmethod
-    def forward_logits(model, input_ids, input_features):
+    def forward_logits(model, input_ids, input_features, audio_positions=None):
         audio = model.get_audio_embeds(input_features)[None]
-        positions = slots(input_ids, model.config.audio_token_id)
         embeddings = inject_audio(
-            model.language_model.model.embed_tokens, input_ids, audio, positions
+            model.language_model.model.embed_tokens,
+            input_ids,
+            audio,
+            audio_positions,
+            model.config.audio_token_id,
         )
         return model.language_model(input_embeddings=embeddings)
 
 
 class MossTranscribeDiarize:
     objective = "sft"
+    compile_loss_only = True
 
     @staticmethod
     def prepare_example(model, audio, text: str, language: str = "en") -> dict:
@@ -435,6 +497,7 @@ class MossTranscribeDiarize:
 
 class VibevoiceAsr:
     objective = "sft"
+    compile_loss_only = True
 
     @staticmethod
     def prepare_example(model, audio, text: str, language: str = "en") -> dict:
@@ -449,6 +512,7 @@ class VibevoiceAsr:
         prompt = model.tokenizer.apply_chat_template(
             [{"role": "user", "content": content}],
             tokenize=True,
+            return_dict=False,
             add_generation_prompt=True,
         )
         return sft_example(
@@ -491,17 +555,19 @@ class HiggsAudio3:
         return sft_example(
             prefix + [model.audio_in_token_idx] * count + suffix,
             transcript_ids(model, tokenizer, text),
+            audio_token_id=model.audio_in_token_idx,
             input_features=features,
         )
 
     @staticmethod
-    def forward_logits(model, input_ids, input_features):
+    def forward_logits(model, input_ids, input_features, audio_positions=None):
         return merged_forward(
             model,
             input_ids,
             model.get_audio_features(input_features),
             model.audio_in_token_idx,
             model.model.embed_tokens,
+            audio_positions,
         )
 
 
@@ -670,6 +736,7 @@ def normalize_model(model):
             f"normalization. Supported families: {', '.join(sorted(FAMILIES))}."
         )
     model.training_objective = objective
+    model._asr_family = family
     model.prepare_example = partial(family.prepare_example, model)
     model.forward_logits = partial(family.forward_logits, model)
     if objective == "ctc":

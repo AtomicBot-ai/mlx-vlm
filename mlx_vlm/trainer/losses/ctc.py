@@ -19,7 +19,8 @@ def ctc_loss(
     ``logits`` [B, T, V] score frames; ``targets`` [B, S] are right-padded
     with ``ignore_index``; ``input_lengths`` [B] counts valid frames (all T
     when omitted). Targets that cannot be aligned within their frames add
-    neither loss nor weight.
+    neither loss nor weight. An empty transcript supervises the all-blank
+    path with unit weight and contributes zero transcript tokens.
     """
     if logits.ndim != 3 or targets.ndim != 2 or logits.shape[0] != targets.shape[0]:
         raise ValueError("Expected logits [batch, time, vocab] and targets [batch, S].")
@@ -40,7 +41,7 @@ def ctc_loss(
     # when it differs from the label before that blank.
     skip = mx.concatenate(
         [
-            mx.zeros((batch, 2), dtype=mx.bool_),
+            mx.zeros((batch, min(2, states)), dtype=mx.bool_),
             (extended[:, 2:] != blank_id) & (extended[:, 2:] != extended[:, :-2]),
         ],
         axis=1,
@@ -65,12 +66,13 @@ def ctc_loss(
 
     feasible = nll < -_NEG / 2
     num_tokens = mx.where(feasible, target_lengths, 0).sum()
-    loss = mx.where(feasible, nll, 0).sum() / mx.maximum(num_tokens, 1)
+    weight = mx.where(feasible, mx.maximum(target_lengths, 1), 0).sum()
+    loss = mx.where(feasible, nll, 0).sum() / mx.maximum(weight, 1)
     frames = (
         batch * time if input_lengths is None else mx.minimum(input_lengths, time).sum()
     )
     return loss, {
-        "weight": num_tokens,
+        "weight": weight,
         "num_tokens": num_tokens,
         "num_frames": mx.array(frames, dtype=mx.int32),
     }

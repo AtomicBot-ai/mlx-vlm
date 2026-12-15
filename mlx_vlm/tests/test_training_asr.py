@@ -5,8 +5,11 @@ Families are checked on small randomly initialized models; nothing downloads.
 
 import itertools
 import math
+import shlex
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -15,7 +18,7 @@ import numpy as np
 import pytest
 from mlx.utils import tree_flatten
 
-from mlx_vlm.train import parse_args
+from mlx_vlm.train import _load_dataset, parse_args
 from mlx_vlm.trainer import CoreTrainingArgs, Trainer
 from mlx_vlm.trainer.asr.models import (
     FAMILIES,
@@ -77,6 +80,24 @@ def test_ctc_loss_skips_targets_longer_than_their_frames():
     assert loss.item() == pytest.approx(
         brute_force_ctc(np.full((2, 3), -math.log(3)), [1], blank=0), rel=1e-5
     )
+
+
+@pytest.mark.parametrize("targets", [[[]], [[-100, -100]]])
+def test_empty_ctc_transcript_supervises_blank_frames(targets):
+    logits = mx.random.normal((1, 4, 3), key=mx.random.key(2))
+    lengths = mx.array([3])
+
+    def objective(x):
+        return ctc_loss(x, mx.array(targets), lengths, blank_id=2)
+
+    (loss, metrics), grad = mx.value_and_grad(objective)(logits)
+
+    def expected(x):
+        return -nn.log_softmax(x, axis=-1)[0, :3, 2].sum()
+
+    assert loss.item() == pytest.approx(expected(logits).item())
+    assert mx.allclose(grad, mx.grad(expected)(logits), atol=1e-6).item()
+    assert metrics["weight"].item() == 1 and metrics["num_tokens"].item() == 0
 
 
 # Trainer and CLI, with models that define the interface themselves
@@ -175,6 +196,28 @@ def test_cli_leaves_the_objective_to_the_model():
     assert args.algorithm is None and type(settings) is CoreTrainingArgs
 
 
+def test_documented_parakeet_command_loads_hub_jsonl_without_audio_codecs(tmp_path):
+    docs = (Path(__file__).resolve().parents[2] / "docs/training.md").read_text()
+    command = next(
+        line
+        for line in docs.replace("\\\n", " ").splitlines()
+        if line.startswith("python -m mlx_vlm.train") and "parakeet-" in line
+    )
+    args, _ = parse_args(shlex.split(command)[3:])
+    assert args.task == "asr" and args.dataset is None
+    (tmp_path / "train.jsonl").write_text('{"audio":"audio/0.wav","text":"1 2"}\n')
+    with patch(
+        "huggingface_hub.snapshot_download", return_value=str(tmp_path)
+    ) as download:
+        split = _load_dataset(args)["train"]
+    assert (
+        download.call_args.kwargs["repo_id"]
+        == "Goekdeniz-Guelmez/mlx-omni-lora-stt-tts-demo"
+    )
+    ASRDataset(split, TinyDecoder())[0]
+    assert SEEN[-1] == (str(tmp_path / "audio/0.wav"), "en")
+
+
 def test_hugging_face_audio_columns_reach_the_model_as_files(tmp_path):
     import wave
 
@@ -209,6 +252,7 @@ def test_bpe_encode_merges_in_vocabulary_order():
     vocabulary = ["<unk>", "▁", "a", "b", "c", "▁a", "ab", "▁ab"]
     assert bpe_encode("ab c", vocabulary) == [7, 1, 4]
     assert bpe_encode("AB?", vocabulary) == [7]
+    assert bpe_encode("  ", vocabulary) == []
 
 
 def test_unknown_models_are_rejected_and_native_ones_pass_through():
@@ -403,6 +447,7 @@ def fun_asr_nano():
     model = Model(
         FunASRNanoConfig(
             input_size=16,
+            frontend_conf=dict(n_mels=16, lfr_m=1, lfr_n=1),
             audio_encoder_conf=SANM,
             audio_adaptor_conf=adaptor,
             text_config=TEXT,
@@ -619,6 +664,140 @@ CASES = {
 
 def test_every_family_has_a_random_model():
     assert set(CASES) == set(FAMILIES)
+
+
+def test_qwen3_facade_can_be_prepared_before_trainer():
+    from mlx_audio.stt.models.qwen3_asr.qwen3_asr import Model
+
+    facade = Model(qwen3_asr().model.config)
+    core = prepare_model_for_training(facade, verbose=False)
+    assert core is facade._model
+    assert Trainer(core, task="asr").model is core
+    assert any(
+        k.endswith("lora_b") for k, _ in tree_flatten(core.trainable_parameters())
+    )
+
+
+def test_fun_asr_raw_audio_uses_the_same_frames_as_inference():
+    model = normalize_model(fun_asr_nano().model)
+    model.eval()
+    model._tokenizer = SimpleNamespace(
+        encode=lambda text, **kwargs: [3], eos_token_id=2
+    )
+    audio = mx.random.normal((4000,))
+    ids, embeddings = model._build_inputs_embeds(
+        audio, language="English", hotwords=None, itn=True
+    )
+    example = ASRDataset([dict(audio=audio, text="hello")], model)[0]
+    assert example["audio_positions"].size < example["input_features"].shape[1]
+    assert mx.array_equal(example.pop("input_ids")[: ids.size], ids[0]).item()
+    example.pop("completion_mask")
+    actual = model.forward_logits(input_ids=ids, **example)
+    assert mx.allclose(actual, model(ids, input_embeddings=embeddings)).item()
+
+
+def test_vibevoice_extracts_ids_from_chat_template():
+    model = normalize_model(vibevoice_asr().model)
+
+    def chat_template(messages, *, tokenize, add_generation_prompt, return_dict=True):
+        count = messages[0]["content"].count("<|box_start|>")
+        ids = [1] + [7] * count + [4]
+        return {"input_ids": ids} if return_dict else ids
+
+    model.tokenizer = SimpleNamespace(
+        apply_chat_template=chat_template,
+        encode=lambda text, **kwargs: [3],
+        eos_token_id=2,
+    )
+    example = model.prepare_example(mx.random.normal((64,)), "hello")
+    assert example["input_ids"].tolist() == [1] + [7] * model.encode_speech(
+        example["input_features"]
+    ).shape[1] + [4, 3, 2]
+    assert example["completion_mask"].sum() == 2
+
+
+def test_qwen2_audio_rejects_truncated_speech():
+    model = normalize_model(qwen2_audio().model)
+    model._processor = SimpleNamespace(
+        tokenizer=SimpleNamespace(
+            apply_chat_template=lambda *args, **kwargs: "prompt",
+            encode=lambda text, **kwargs: [3],
+            eos_token_id=2,
+        )
+    )
+    limit = model._mel_max_samples
+    model.prepare_example(mx.zeros((limit,)), "hello")
+    with pytest.raises(ValueError, match="Split Qwen2"):
+        model.prepare_example(mx.zeros((limit + 1,)), "hello")
+
+
+def test_parakeet_adapter_reload_preserves_validation_after_training(tmp_path):
+    mx.random.seed(2)
+    case = parakeet()
+    data = [dict(**case.inputs, labels=[2, 3])]
+    base = list(tree_flatten(case.model.parameters()))
+    model = prepare_model_for_training(case.model, verbose=False)
+    args = config(tmp_path, 2, batch_size=1)
+    args.steps_per_eval = 1
+    trainer = Trainer(
+        model,
+        args,
+        task="asr",
+        prepared=True,
+        train_dataset=data,
+        eval_dataset=data,
+        optimizer=optim.Adam(learning_rate=1e-3),
+    )
+    loss = trainer.train()["val_loss"]
+    restored = parakeet().model
+    restored.load_weights(base)
+    prepare_model_for_training(restored, checkpoint_path=tmp_path, verbose=False)
+    reloaded = Trainer(restored, args, task="asr", prepared=True, eval_dataset=data)
+    assert reloaded.evaluate()["val_loss"] == pytest.approx(loss, abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    "build,targets",
+    [
+        (granite_speech, None),
+        (fun_asr_nano, None),
+        (qwen3_asr, None),
+        (qwen3_asr, ["audio_tower.proj2"]),
+    ],
+)
+def test_compile_matches_eager_adapter_updates(build, targets, tmp_path):
+    def train(compiled):
+        mx.random.seed(0)
+        case = build()
+        model = prepare_model_for_training(
+            case.model, target_modules=targets, verbose=False
+        )
+        prompt = [1] + [7] * case.audio_count + [4]
+        data = [sft_example(prompt, [3, 2], **case.inputs)]
+        args = config(tmp_path, 2, batch_size=1)
+        args.compile = compiled
+        trainer = Trainer(
+            model,
+            args,
+            task="asr",
+            prepared=True,
+            train_dataset=data,
+            optimizer=optim.SGD(learning_rate=1e-3),
+        )
+        return trainer.train()["train_loss"], dict(
+            tree_flatten(model.trainable_parameters())
+        )
+
+    loss, params = train(False)
+    compiled_loss, compiled_params = train(True)
+    assert compiled_loss == pytest.approx(loss, rel=1e-5)
+    assert any(
+        mx.any(v != 0).item()
+        for k, v in compiled_params.items()
+        if k.endswith("lora_b")
+    )
+    for key in params:
+        assert mx.allclose(params[key], compiled_params[key], atol=1e-6).item(), key
 
 
 @pytest.mark.parametrize("family", sorted(CASES))
