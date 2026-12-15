@@ -83,6 +83,7 @@ from mlx_vlm.models.qwen4_exp.language import (
     QSAQuantizedKVCache,
     Qwen4ExpAttention,
 )
+from mlx_vlm.models.qwen4_exp.qsa_kernel import dispatch_qsa_attention
 from mlx_vlm.models.unlimited_ocr.language import RingSlidingKVCache
 from mlx_vlm.models.z1t.language import AFTConv, Z1TCache
 from mlx_vlm.speculative import dflash
@@ -91,7 +92,16 @@ from mlx_vlm.tests.test_models import (
     DATA,
     build_config,
     make_ernie55_model,
+    make_inkling2_model,
     model_case,
+    molmo3_visual_inputs,
+)
+from mlx_vlm.tests.test_models import (
+    qwen4_reference_checkpoint as qwen4_reference_checkpoint,
+)
+from mlx_vlm.tests.test_models import (
+    regression_cases,
+    regression_config,
     tiny_language_model,
 )
 from mlx_vlm.turboquant import (
@@ -105,6 +115,56 @@ from mlx_vlm.turboquant import (
 from mlx_vlm.vision_cache import VisionFeatureCache, processed_image_key
 
 # Cache lifecycle
+
+
+def test_molmo3_cached_decode_and_left_padding():
+    mx.random.seed(7)
+    module, config = regression_config(model_case("molmo3"))
+    model = module.Model(config)
+    model.eval()
+    ids = mx.array([[1, 5, 6, 7]])
+    full = model(ids).logits
+    cache = model.make_cache()
+    model(ids[:, :3], cache=cache)
+    decoded = model(ids[:, 3:], cache=cache).logits
+    np.testing.assert_allclose(
+        np.array(decoded[:, -1]), np.array(full[:, -1]), atol=2e-5, rtol=2e-5
+    )
+    padded = mx.array([[0, 0, 1, 5, 6]])
+    cache = model.make_cache()
+    model(padded, mask=mx.array([[0, 0, 1, 1, 1]]), cache=cache)
+    decoded = model(mx.array([[7]]), cache=cache).logits
+    np.testing.assert_allclose(
+        np.array(decoded[:, -1]), np.array(full[:, -1]), atol=2e-5, rtol=2e-5
+    )
+
+
+def test_molmo3_grounding_is_per_cache_and_reset_for_text():
+    module, c = regression_config(model_case("molmo3"))
+    model = module.Model(c)
+    a, b = model.make_cache(), model.make_cache()
+    first = model(**molmo3_visual_inputs(c), cache=a)
+    assert np.isfinite(np.array(first.logits)).all()
+    assert len(model.grounding(a)) == 1 and model.grounding(b) == []
+    state = a[0]._molmo3_grounding
+    state.patch_resolved[0] = True
+    state.prev_token[0] = c.point_patch_id
+    model(mx.array([[c.point_subpatch_id]]), cache=a)
+    model(mx.array([[c.point_loc_id]]), cache=a)
+    assert len(model.grounding(a)[0].point_ids) == 1
+    assert model.grounding(b) == []
+    model(mx.array([[1, 2, 3]]), cache=b)
+    assert model.grounding(b) == []
+
+
+def test_molmo3_reused_prefix_cache_is_rejected():
+    module, config = regression_config(model_case("molmo3"))
+    model = module.Model(config)
+    cache = model.make_cache()
+    model(mx.array([[1, 2]]), cache=cache)
+    embeddings = model.get_input_embeddings(mx.array([[3, 4]]))
+    with pytest.raises(ValueError, match="prefix-cache reuse"):
+        model(mx.array([[3, 4]]), inputs_embeds=embeddings.inputs_embeds, cache=cache)
 
 
 def _make_kv_cache(batch_size=1, length=3, factory=KVCache):
@@ -1254,6 +1314,17 @@ def test_cache_position_offset_includes_batch_padding(rotating):
     assert cache.offset.tolist() == [19, 18]
 
 
+def test_prompt_cache_limit_requires_opt_in_for_custom_layouts():
+    custom = [ArraysCache(2), KVCache()]
+    model = NS(layers=[object(), object()], make_cache=lambda: custom)
+    assert C.make_prompt_cache(model, max_kv_size=8) is custom
+
+    model.supports_rotating_kv_cache = True
+    assert C.make_prompt_cache(model) is custom
+    with pytest.raises(ValueError, match="positive"):
+        C.make_prompt_cache(model, max_kv_size=0)
+
+
 @pytest.mark.parametrize("max_kv_size", [None, 1024])
 def test_generation_forwards_max_kv_size(max_kv_size):
     class Model(nn.Module):
@@ -1422,6 +1493,32 @@ def test_finalize_noop_without_prepare():
     assert cache.left_padding.tolist() == before
 
 
+@pytest.mark.parametrize("container", [list, tuple])
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+def test_uniform_kv_memory_profile_accepts_packed_sequences(container, bits):
+    cache = C.QuantizedKVCache(group_size=64, bits=bits)
+    keys = mx.ones((1, 2, 17, 256), dtype=mx.float16)
+    values = mx.ones((1, 2, 17, 128), dtype=mx.float16)
+    cache.update_and_fetch(keys, values)
+    cache.keys = container(cache.keys)
+    cache.values = container(cache.values)
+    mx.eval(cache.keys, cache.values)
+
+    capacity = cache.keys[0].shape[2]
+    allocated = sum(part.nbytes for part in (*cache.keys, *cache.values))
+    assert cache.offset == 17 < capacity
+    profile = cache.memory_profile(cache.offset)
+    assert profile.source_bytes == allocated
+    assert profile.bytes_per_token == allocated / capacity
+    assert profile.step == cache.step
+    assert profile.footprint(cache.offset) == allocated
+    assert profile.footprint(capacity + 1) == 2 * allocated
+
+    profiles = cache_memory_components([cache], cache.offset)
+    assert profiles == [profile]
+    assert not profiles[0].fallback
+
+
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
@@ -1446,6 +1543,282 @@ GROUP = 64
 def test_str_passthrough():
     scores = mx.zeros((2, 8, 2, 4, 4))
     assert align_attention_mask_to_scores("causal", scores) == "causal"
+
+
+@pytest.mark.parametrize(
+    "bits,scheme,key_chunk_size",
+    [
+        (4, "uniform", None),
+        (8, "uniform", None),
+        (4, "turboquant", None),
+        (3.5, "turboquant", None),
+        (4, "turboquant", 8),
+        (3.5, "turboquant", 8),
+    ],
+)
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+@pytest.mark.parametrize("query_heads", [2, 6])
+@pytest.mark.parametrize("length,sink_kind", [(1, "head"), (19, "query")])
+def test_quantized_attention_sinks_match_float_reference_without_unpacking(
+    bits, scheme, key_chunk_size, dtype, query_heads, length, sink_kind, monkeypatch
+):
+    mx.random.seed(123)
+    batch, kv_heads, tokens, dim = 2, 2, 23, 64
+    keys, values = (
+        mx.random.normal((batch, kv_heads, tokens, dim)).astype(dtype) for _ in range(2)
+    )
+    queries = mx.random.normal((batch, query_heads, length, dim)).astype(dtype)
+    if scheme == "uniform":
+        cache = C.BatchQuantizedKVCache([3, 0], group_size=64, bits=bits)
+        packed_keys, packed_values = cache.update_and_fetch(keys, values)
+        keys, values = (
+            mx.dequantize(*state, group_size=64, bits=bits)
+            for state in (packed_keys, packed_values)
+        )
+    else:
+        cache = tq.BatchTurboQuantKVCache([3, 0], bits=bits)
+        packed_keys, packed_values = cache.update_and_fetch(keys, values)
+        keys, values = cache.dequantize(packed_keys, packed_values)
+        if key_chunk_size is not None:
+            # Also exercise online normalization over multiple query/key chunks.
+            cache.decode_key_chunk_size = cache.prefill_key_chunk_size = key_chunk_size
+            cache.prefill_query_block_size = 4
+
+    allowed = create_causal_mask(
+        length, offset=tokens - length, left_padding=mx.array([3, 0])
+    )
+    if sink_kind == "query":
+        mask = mx.where(
+            allowed, mx.random.normal((batch, query_heads, length, tokens)), -mx.inf
+        )
+        # No real keys are visible to this query; all probability belongs to its sink.
+        mask[0, :, 0, :] = -mx.inf
+        sinks = mx.random.normal((batch, query_heads, length, 1)) * 3
+    else:
+        mask = allowed
+        sinks = mx.linspace(-80, 80, query_heads)
+    repeats = query_heads // kv_heads
+    reference_keys = mx.repeat(keys.astype(mx.float32), repeats, axis=1)
+    reference_values = mx.repeat(values.astype(mx.float32), repeats, axis=1)
+    scores = (queries.astype(mx.float32) * dim**-0.5) @ reference_keys.swapaxes(-1, -2)
+    scores = (
+        mx.where(mask, scores, -mx.inf) if mask.dtype == mx.bool_ else scores + mask
+    )
+    sink_logits = sinks[None, :, None, None] if sink_kind == "head" else sinks
+    sink_logits = mx.broadcast_to(sink_logits, (*scores.shape[:-1], 1))
+    weights = mx.softmax(
+        mx.concatenate([scores, sink_logits], axis=-1), axis=-1, precise=True
+    )[..., :-1]
+    expected = (weights @ reference_values).astype(dtype)
+    mx.eval(expected)
+
+    def forbid(*args, **kwargs):
+        raise AssertionError(
+            "Quantized attention materialized floating-point KV tensors"
+        )
+
+    monkeypatch.setattr(mx, "dequantize", forbid)
+    if scheme == "turboquant":
+        monkeypatch.setattr(cache, "dequantize", forbid)
+        if mx.metal.is_available() and mx.default_device() == mx.gpu:
+            monkeypatch.setattr(tq, "_unpack_lowbit", forbid)
+    actual = scaled_dot_product_attention(
+        queries,
+        packed_keys,
+        packed_values,
+        cache,
+        scale=dim**-0.5,
+        mask=mask,
+        sinks=sinks,
+    )
+    tolerance = 2e-2 if dtype == mx.bfloat16 else 2e-5
+    assert actual.shape == queries.shape and actual.dtype == dtype
+    assert mx.all(mx.isfinite(actual)).item()
+    np.testing.assert_allclose(
+        np.array(actual.astype(mx.float32)),
+        np.array(expected.astype(mx.float32)),
+        atol=tolerance,
+        rtol=tolerance,
+    )
+    if sink_kind == "query":
+        assert mx.array_equal(actual[0, :, 0], mx.zeros_like(actual[0, :, 0])).item()
+
+
+@pytest.mark.parametrize(
+    "dim,value_dim,repeats,length,tokens,key_bits,value_bits",
+    [
+        (32, 32, 1, 1, 1, 2, 4),
+        (64, 64, 5, 7, 37, 3, 4),
+        (96, 96, 6, 3, 65, 4, 4),
+        (128, 128, 8, 1, 33, 8, 3),
+        (256, 256, 3, 5, 67, 4, 4),
+        (512, 512, 1, 3, 39, 3, 4),
+        (128, 64, 5, 7, 2051, 4, 4),
+        (64, 64, 3, 5, 41, 3.5, 3.5),
+    ],
+)
+@pytest.mark.parametrize(
+    "mask_kind,sink_kind",
+    [(None, None), ("causal", "head"), ("bool", "query"), ("bias", "query")],
+)
+def test_turboquant_packed_attention_geometries(
+    dim,
+    value_dim,
+    repeats,
+    length,
+    tokens,
+    key_bits,
+    value_bits,
+    mask_kind,
+    sink_kind,
+    monkeypatch,
+):
+    mx.random.seed(42)
+    batch, kv_heads = 2, 2
+    heads = kv_heads * repeats
+    cache = tq.BatchTurboQuantKVCache(
+        [0, 0], bits=4, key_bits=key_bits, value_bits=value_bits
+    )
+    queries = mx.random.normal((batch, heads, length, dim))
+    keys, values = cache.update_and_fetch(
+        mx.random.normal((batch, kv_heads, tokens, dim)),
+        mx.random.normal((batch, kv_heads, tokens, value_dim)),
+    )
+    float_keys, float_values = cache.dequantize(keys, values)
+    mask = mask_kind
+    allowed = mx.arange(tokens)[None, :] <= mx.arange(tokens - length, tokens)[:, None]
+    if mask_kind in ("bool", "bias"):
+        allowed = mx.broadcast_to(allowed, (batch, 1, length, tokens))
+        allowed[0, :, 0, :] = False
+        mask = (
+            allowed
+            if mask_kind == "bool"
+            else mx.where(
+                allowed, mx.random.normal((batch, heads, length, tokens)), -mx.inf
+            )
+        )
+    sinks = None
+    if sink_kind is not None:
+        sinks = (
+            mx.linspace(-80, 80, heads)
+            if sink_kind == "head"
+            else mx.random.normal((batch, heads, length, 1)) * 3
+        )
+    scores = (queries * dim**-0.5) @ mx.repeat(float_keys, repeats, axis=1).swapaxes(
+        -1, -2
+    )
+    if mask_kind == "causal":
+        scores = mx.where(allowed, scores, -mx.inf)
+    elif mask_kind == "bool":
+        scores = mx.where(mask, scores, -mx.inf)
+    elif mask_kind == "bias":
+        scores = scores + mask
+    if sinks is not None:
+        sink_logits = sinks[None, :, None, None] if sink_kind == "head" else sinks
+        sink_logits = mx.broadcast_to(sink_logits, (*scores.shape[:-1], 1))
+        scores = mx.concatenate([scores, sink_logits], axis=-1)
+    weights = mx.softmax(scores, axis=-1, precise=True)[..., :tokens]
+    expected = weights @ mx.repeat(float_values, repeats, axis=1)
+    mx.eval(expected)
+
+    def forbid(*args, **kwargs):
+        raise AssertionError("Packed attention unpacked the KV cache")
+
+    monkeypatch.setattr(cache, "dequantize", forbid)
+    if mx.metal.is_available() and mx.default_device() == mx.gpu:
+        monkeypatch.setattr(tq, "_unpack_lowbit", forbid)
+    actual = cache.quantized_attention(
+        queries, keys, values, scale=dim**-0.5, mask=mask, sinks=sinks
+    )
+    assert actual.shape == (batch, heads, length, value_dim)
+    np.testing.assert_allclose(
+        np.array(actual), np.array(expected), rtol=2e-5, atol=2e-5
+    )
+
+
+@pytest.mark.parametrize(
+    "dtype,sink_dtype",
+    [
+        (mx.float32, mx.float32),
+        (mx.bfloat16, mx.bfloat16),
+        (mx.bfloat16, mx.float32),
+        (mx.float32, mx.bfloat16),
+        (mx.float16, mx.float16),
+    ],
+)
+@pytest.mark.parametrize(
+    "mask_kind",
+    ["causal", "bool", "bias", "bias_input_dtype", "batch_3d", "grouped_5d"],
+)
+def test_turboquant_static_sink_prefill_matches_expanded_sinks(
+    dtype, sink_dtype, mask_kind
+):
+    mx.random.seed(42)
+    batch, kv_heads, heads, length, tokens, dim = 2, 2, 6, 7, 29, 64
+    cache = tq.BatchTurboQuantKVCache([3, 0], bits=4)
+    keys, values = cache.update_and_fetch(
+        *[
+            mx.random.normal((batch, kv_heads, tokens, dim)).astype(dtype)
+            for _ in range(2)
+        ]
+    )
+    queries = mx.random.normal((batch, heads, length, dim)).astype(dtype)
+    sinks = mx.linspace(-4, 4, heads).astype(sink_dtype)
+    mask = mask_kind
+    if mask_kind != "causal":
+        allowed = create_causal_mask(
+            length, offset=tokens - length, left_padding=mx.array([3, 0])
+        )
+        allowed[0, :, 0, :] = False
+        mask = (
+            allowed
+            if mask_kind in ("bool", "batch_3d")
+            else mx.where(
+                allowed, mx.random.normal((batch, heads, length, tokens)), -mx.inf
+            )
+        )
+        if mask_kind in ("bias_input_dtype", "grouped_5d"):
+            mask = mask.astype(dtype)
+    reference_mask = mask
+    if mask_kind == "batch_3d":
+        mask = mask[:, 0]
+    elif mask_kind == "grouped_5d":
+        mask = mask.reshape(batch, kv_heads, heads // kv_heads, length, tokens)
+
+    # Compare both sink representations to explicit FP32 normalization. Mixed
+    # sink/query dtypes must retain precision even when MLX's sink API rejects them.
+    float_keys, float_values = cache.dequantize(keys, values)
+    scores = (queries.astype(mx.float32) * dim**-0.5) @ mx.repeat(
+        float_keys, heads // kv_heads, axis=1
+    ).swapaxes(-1, -2)
+    if mask_kind == "causal":
+        allowed = (
+            mx.arange(tokens)[None, :] <= mx.arange(tokens - length, tokens)[:, None]
+        )
+        scores = mx.where(allowed, scores, -mx.inf)
+    elif reference_mask.dtype == mx.bool_:
+        scores = mx.where(reference_mask, scores, -mx.inf)
+    else:
+        scores += reference_mask
+    expanded = mx.broadcast_to(sinks[None, :, None, None], (batch, heads, length, 1))
+    weights = mx.softmax(
+        mx.concatenate([scores, expanded.astype(mx.float32)], axis=-1),
+        axis=-1,
+        precise=True,
+    )[..., :-1]
+    expected = weights @ mx.repeat(float_values, heads // kv_heads, axis=1)
+    tolerance = {mx.float32: 2e-5, mx.bfloat16: 2e-2, mx.float16: 2e-3}[dtype]
+    for logits in (sinks, expanded):
+        actual = scaled_dot_product_attention(
+            queries, keys, values, cache, scale=dim**-0.5, mask=mask, sinks=logits
+        )
+        assert actual.dtype == dtype and actual.shape == queries.shape
+        np.testing.assert_allclose(
+            np.array(actual.astype(mx.float32)),
+            np.array(expected),
+            atol=tolerance,
+            rtol=tolerance,
+        )
 
 
 def _quant_kv(B, n_kv, L, D, dtype=mx.float16):
@@ -1556,6 +1929,29 @@ class TestVisionFeatureCache:
         wide = processed_image_key(pixels, mx.array([[1, 2, 8]]))
         assert square != wide
         assert square == processed_image_key(mx.zeros((16, 3)), mx.array([[1, 4, 4]]))
+
+    def test_processed_key_separates_granite_docling_routes(self):
+        pixels = mx.zeros((1, 2, 3, 8, 8))
+        coarse = processed_image_key(pixels)
+        fine = processed_image_key(pixels, tile_fine_mask=mx.array([True]))
+        assert coarse != fine
+        assert fine == processed_image_key(
+            mx.zeros((1, 2, 3, 8, 8)), tile_fine_mask=mx.array([True]), max_tokens=8
+        )
+
+    def test_routed_key_includes_valid_tiles_and_page_boundaries(self):
+        pixels = mx.zeros((1, 3, 3, 8, 8))
+
+        def key(mask, pages):
+            return processed_image_key(
+                pixels,
+                auto_fine_route=mx.array([True]),
+                pixel_attention_mask=mx.array([mask]),
+                image_tiles_per_page=mx.array(pages),
+            )
+
+        assert key([1, 1, 0], [2]) != key([0, 1, 1], [2])
+        assert key([1, 1, 1], [2, 1]) != key([1, 1, 1], [1, 2])
 
     def test_processed_key_handles_ragged_image_batches(self):
         images = [mx.zeros((4, 3)), mx.ones((16, 3))]
@@ -1683,10 +2079,9 @@ def coordinate(manager, caches):
 @pytest.fixture
 def managers(tmp_path, monkeypatch):
     """Own writers and readers, including reopened namespaces and memory budgets."""
-    # Keep one real host-memory reading per case. Budget/pressure tests override
-    # this explicitly; repeated vm_stat processes add no cache-lifecycle coverage.
-    free_ram = P._free_ram_bytes()
-    monkeypatch.setattr(P, "_free_ram_bytes", lambda: free_ram)
+    # Lifecycle tests must not depend on the runner's current memory pressure.
+    # Budget/pressure tests override this explicitly to exercise admission limits.
+    monkeypatch.setattr(P, "_free_ram_bytes", lambda: 1 << 40)
     owned = []
 
     def make(
@@ -1854,6 +2249,38 @@ def test_hashes_and_dependencies():
     assert P.model_key_dependencies(None, None) == ()
 
 
+@pytest.mark.parametrize("sequence", [list, tuple])
+def test_ragged_image_payloads_scope_exact_cache(prefix_manager, sequence):
+    def image_cache_key(value):
+        slices = (
+            np.zeros((3, 2, 8), dtype=np.float32),
+            np.full((3, 2, 4), value, dtype=np.float32),
+        )
+        pixels = sequence((sequence(slices),))
+        return P.semantic_extra_hash(
+            image_hash=P.hash_image_payload(pixel_values=pixels)
+        )
+
+    manager = prefix_manager(budget=1 << 20)
+    prefix = list(range(32))
+    tokens = prefix + [32]
+    keys = [image_cache_key(value) for value in (0, 1)]
+    assert keys[0] != keys[1]
+
+    for value, key in enumerate(keys):
+        assert manager.lookup_exact_cache(tokens, extra_hash=key) == (None, 0)
+        assert manager.store_exact_cache(
+            prefix, [allocated(len(prefix), value)], extra_hash=key
+        )
+
+    for value in (0, 1):
+        restored, count = manager.lookup_exact_cache(
+            tokens, extra_hash=image_cache_key(value)
+        )
+        assert count == len(prefix)
+        assert restored[0].keys[0, 0, 0, 0].item() == value
+
+
 def test_blocks_and_statistics(managers):
     manager = managers(blocks=16)
     tokens = list(range(53))
@@ -1897,7 +2324,9 @@ def test_layer_major_threshold(managers, monkeypatch):
 
 def test_disk_block_lifecycle(managers, monkeypatch):
     monkeypatch.setenv("APC_DISK_SHARD_MAX_BLOCKS", "1")
-    manager = managers("disk", blocks=1)
+    # Disk restores check both free RAM and the manager's memory headroom.
+    monkeypatch.setenv("APC_DISK_MIN_FREE_RAM_GB", "0")
+    manager = managers("disk", blocks=1, budget=1 << 20)
     first, second = list(range(48)), list(range(100, 148))
     manager.release(store_blocks(manager, first))
     manager.disk.flush()
@@ -1909,7 +2338,7 @@ def test_disk_block_lifecycle(managers, monkeypatch):
     size = manager.disk.disk_bytes
     assert size > 0 and manager.disk.dir.exists()
     manager.close()
-    reader = managers("disk")
+    reader = managers("disk", budget=1 << 20)
     warm, count = reader.lookup_prefix_disk_cache(second)
     assert count == 48 and all(c.offset == 48 for c in warm)
     assert reader.stats_snapshot()["pool_used"] == 0
@@ -1920,8 +2349,10 @@ def test_disk_block_lifecycle(managers, monkeypatch):
 
 
 @parametrize("evicted", [1, 2])
-def test_disk_prefix_with_evicted_leading_blocks(managers, evicted):
-    manager = managers("disk", blocks=3)
+def test_disk_prefix_with_evicted_leading_blocks(managers, evicted, monkeypatch):
+    # Keep prefix restoration independent of the runner's available memory.
+    monkeypatch.setenv("APC_DISK_MIN_FREE_RAM_GB", "0")
+    manager = managers("disk", blocks=3, budget=1 << 20)
     tokens = list(range(48))
     source = [filled(C.KVCache(), 48, heads=1, dim=4)]
     stored = manager.store_kv_blocks(
@@ -1966,10 +2397,10 @@ def test_disk_policy_and_metadata(managers, monkeypatch):
         tokens, allow_memory_overlap=True, max_prefix_tokens=32, min_prefix_tokens=32
     ) == (None, 0)
     manager._disk_min_free_ram_bytes = 2
-    monkeypatch.setattr(P, "_free_ram_bytes", lambda: 1)
     lookup = manager.lookup_prefix_disk_cache
-    assert lookup(tokens, allow_memory_overlap=True) == (None, 0)
-    monkeypatch.undo()
+    with monkeypatch.context() as pressure:
+        pressure.setattr(P, "_free_ram_bytes", lambda: 1)
+        assert lookup(tokens, allow_memory_overlap=True) == (None, 0)
     writer = managers("disk", namespace="metadata")
     tokens = list(range(16))
     writer.release(store_blocks(writer, tokens, extra_hash=1))
@@ -1983,15 +2414,17 @@ def test_disk_policy_and_metadata(managers, monkeypatch):
 
 
 def test_exact_promotion_and_priority(managers, monkeypatch):
+    # Exercise promotion and LRU priority independently of runner memory pressure.
+    monkeypatch.setenv("APC_DISK_MIN_FREE_RAM_GB", "0")
     monkeypatch.setenv("APC_EXACT_CACHE_ENTRIES", "0")
     tokens = [list(range(20)), list(range(100, 120))]
-    writer = managers("disk")
+    writer = managers("disk", budget=4096)
     for value, ids in enumerate(tokens, 1):
         assert writer.store_exact_cache(ids, [allocated(20, value)])
     writer.disk.flush()
     writer.close()
     monkeypatch.setenv("APC_EXACT_CACHE_ENTRIES", "1")
-    reader = managers("disk")
+    reader = managers("disk", budget=4096)
     for index, hits in [(0, 1), (0, 1), (1, 2), (0, 3)]:
         warm, count = reader.lookup_exact_cache(tokens[index] + [999])
         assert warm is not None and count == 20 and reader.stats.disk_hits == hits
@@ -2925,6 +3358,58 @@ def test_single_row_checkpoint(managers):
     assert batch._apc_manager.stats.exact_stores == 1
 
 
+@pytest.mark.parametrize("right_pad_per_row", [None, [0]], ids=["left", "right"])
+def test_prefill_releases_unused_logits_before_checkpoint(
+    managers, monkeypatch, right_pad_per_row
+):
+    cache = C.ArraysCache(1)
+    cache[0] = mx.arange(128, dtype=mx.float32).reshape(1, 1, -1)
+    mx.eval(cache.state)
+    state_bytes = cache[0].nbytes
+    manager = managers(budget=4 * state_bytes)
+    manager.exact_cache_guard_tokens = 32
+    live_logits = weakref.WeakValueDictionary()
+
+    class RecurrentModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = NS(embed_tokens=lambda ids: mx.zeros((*ids.shape, 1)))
+
+        def make_cache(self):
+            return [cache]
+
+        def __call__(self, inputs, cache, **kwargs):
+            previous = cache[0][0]
+            cache[0][0] = -previous
+            mx.eval(cache[0].state)
+            logits = mx.sin(previous)
+            live_logits["step"] = logits
+            return LanguageModelOutput(logits=logits)
+
+    model = RecurrentModel()
+    tokens = list(range(64))
+    batch = prompt_batch(
+        model,
+        manager,
+        [tokens],
+        [0],
+        [cache],
+        step=32,
+        right_pad_per_row=right_pad_per_row,
+    )
+    # The checkpoint and its reserve need two states' worth of headroom.
+    # Charge one state for the previous buffer while the lazy logits retain it.
+    with monkeypatch.context() as admission:
+        admission.setattr(
+            manager, "_memory_headroom", lambda: state_bytes * (1 if live_logits else 2)
+        )
+        assert batch.prompt_step() == 32
+    assert manager.stats.exact_stores == 1
+    restored, count = manager.lookup_exact_cache(tokens)
+    assert count == 32
+    assert mx.all(restored[0][0] == -mx.arange(128).reshape(1, 1, -1)).item()
+
+
 def test_generation_stream_spill(managers, monkeypatch):
     from mlx_vlm.generate.common import generation_stream
 
@@ -2970,9 +3455,9 @@ def test_tensor_limit_replaces_idle_history(managers, monkeypatch, tier):
 
 
 @parametrize("leased", [1, 2])
-def test_tensor_limit_preserves_active_blocks(managers, monkeypatch, leased):
+def test_tensor_limit_preserves_active_blocks(memory_manager, monkeypatch, leased):
     monkeypatch.setenv("APC_MAX_POOL_TENSORS", "8")
-    manager = managers("disk", blocks=8)
+    manager = memory_manager(disk=True)
     old = store_blocks(manager, list(range(32)))
     active = [(b.block_hash, list(b.keys), list(b.values)) for b in old[:leased]]
     manager.release(old[leased:])
@@ -3855,6 +4340,58 @@ def test_maybe_quantize_kv_cache_policy(mixed):
             assert (entry.key_bits, entry.value_bits) == (3.0, 4.0)
 
 
+@pytest.mark.parametrize("container", [CacheList, list, tuple])
+@pytest.mark.parametrize("bits", [4, 8])
+def test_uniform_quantizes_nested_cache_preserving_other_state(container, bits):
+    global_kv = C.AttentionSinkKVCache()
+    window = C.AttentionSinkKVCache(4)
+    rotating = RotatingKVCache(max_size=4)
+    conv = ArraysCache(1)
+    conv[0] = mx.ones((1, 3, 64))
+    keys = mx.random.normal((1, 2, 8, 64)).astype(mx.bfloat16)
+    for entry in (global_kv, window, rotating):
+        entry.update_and_fetch(keys, keys)
+    leaves = [global_kv, window, rotating, conv]
+    nested = CacheList(*leaves) if container is CacheList else container(leaves)
+    prompt_cache = [CacheList(nested)]
+    options = dict(quantized_kv_start=9, kv_group_size=64, kv_bits=bits)
+    maybe_quantize_kv_cache(prompt_cache, **options)
+    assert prompt_cache[0][0][0] is global_kv
+    keys = keys[:, :, :1]
+    expected_k, expected_v = global_kv.update_and_fetch(keys, keys)
+    maybe_quantize_kv_cache(prompt_cache, **options)
+    converted = prompt_cache[0][0][0]
+    assert isinstance(converted, C.QuantizedKVCache)
+    assert (converted.offset, converted.bits, converted.group_size) == (9, bits, 64)
+    for expected, packed in zip((expected_k, expected_v), converted.state):
+        reference = mx.quantize(expected, group_size=64, bits=bits)
+        assert all(mx.array_equal(a, b).item() for a, b in zip(packed, reference))
+    maybe_quantize_kv_cache(prompt_cache, **options)
+    assert prompt_cache[0][0][0] is converted
+    for index, original in enumerate(leaves[1:], 1):
+        assert prompt_cache[0][0][index] is original
+    assert mx.array_equal(conv[0], mx.ones((1, 3, 64))).item()
+    assert window.size() == 4
+    assert window.max_size == 4
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_uniform_uses_specialized_cache_converter(nested):
+    kv = QSAKVCache()
+    keys = mx.ones((1, 2, 4, 64))
+    kv.update_and_fetch(keys, keys)
+    kv.update_indexer(mx.ones((1, 4, 16)), mx.arange(4)[None])
+    prompt_cache = [CacheList(kv, ArraysCache(1)) if nested else kv]
+    maybe_quantize_kv_cache(
+        prompt_cache, quantized_kv_start=0, kv_group_size=64, kv_bits=8
+    )
+    actual = prompt_cache[0][0] if nested else prompt_cache[0]
+    assert isinstance(actual, QSAQuantizedKVCache)
+    assert actual.index_keys is kv.index_keys
+    assert actual.index_position_ids is kv.index_position_ids
+    assert actual.offset == 4
+
+
 def _turbo_quant_config(**overrides):
     config = {"bits": 3.5, "group_size": 64, "scheme": "turboquant"}
     config.update(overrides)
@@ -4560,13 +5097,9 @@ def test_deepseek_v41_batch_cache_restores_all_state(abort):
     )
 
 
-def test_inkling2_padded_batch_decode_and_extract():
-    from mlx_vlm.generate.ar import _make_cache
-    from mlx_vlm.models.inkling2 import Model, ModelConfig
-
-    mx.random.seed(23)
-    model = Model(ModelConfig.from_dict(model_case("inkling2")["config"]))
-    model.eval()
+@parametrize("family", ["small", "mini"])
+def test_inkling2_padded_batch_decode_and_extract(family):
+    model = make_inkling2_model(family)
     # Nonzero relative profiles expose ordering errors when a ring wraps.
     for layer in model.layers:
         layer.self_attn.rel_proj = mx.random.normal(layer.self_attn.rel_proj.shape)
@@ -4606,6 +5139,116 @@ def test_inkling2_padded_batch_decode_and_extract():
         atol=2e-5,
         rtol=2e-5,
     )
+
+
+@parametrize("max_size", [None, 4])
+def test_attention_sink_cache_safetensors_metadata_roundtrip(tmp_path, max_size):
+    cache = C.AttentionSinkKVCache(max_size=max_size)
+    keys = mx.arange(7).reshape(1, 1, 7, 1)
+    cache.update_and_fetch(keys, -keys)
+    path = str(tmp_path / "cache.safetensors")
+    mx.save_safetensors(
+        path,
+        dict(zip(("keys", "values"), cache.state)),
+        dict(tree_flatten(cache.meta_state)),
+    )
+    tensors, metadata = mx.load(path, return_metadata=True)
+    state = (tensors["keys"], tensors["values"])
+    restored = C.AttentionSinkKVCache.from_state(state, (metadata["0"], metadata["1"]))
+    legacy = C.AttentionSinkKVCache.from_state(state, (max_size, 7))
+    for candidate in (restored, legacy):
+        assert candidate.max_size == max_size
+        assert candidate.offset == 7
+        for actual, expected in zip(candidate.state, cache.state):
+            np.testing.assert_array_equal(actual, expected)
+
+    new_key = mx.array([[[[7]]]])
+    expected = cache.update_and_fetch(new_key, -new_key)
+    for actual, output in zip(restored.update_and_fetch(new_key, -new_key), expected):
+        np.testing.assert_array_equal(actual, output)
+
+
+@parametrize("prefix_len", [3, 4, 5, 11])
+@parametrize("keep", [0, 2, 5])
+def test_inkling2_sink_cache_window_rollback(prefix_len, keep):
+    from mlx_vlm.speculative.cache_state import start_speculative_cache
+
+    cache = C.AttentionSinkKVCache(max_size=4)
+    cache.step = 4  # exercise physical compaction as well as the logical window
+    prefix = mx.arange(1, prefix_len + 1).reshape(1, 1, -1, 1)
+    draft = mx.arange(51, 56).reshape(1, 1, -1, 1)
+    for i in range(prefix_len):
+        row = prefix[:, :, i : i + 1]
+        cache.update_and_fetch(row, -row)
+    transaction = start_speculative_cache([cache], 5)
+    keys, _ = cache.update_and_fetch(draft, -draft)
+    expected = mx.concatenate([prefix[:, :, -3:], draft], axis=2)
+    np.testing.assert_array_equal(keys, expected)
+    if keep:
+        transaction.commit([keep])
+    else:
+        transaction.abort()
+    history = mx.concatenate([prefix, draft[:, :, :keep]], axis=2)
+    assert cache.offset == prefix_len + keep
+    for actual, sign in zip(cache.state, (1, -1)):
+        np.testing.assert_array_equal(actual, sign * history[:, :, -4:])
+    next_key = mx.array([[[[91]]]])
+    keys, _ = cache.update_and_fetch(next_key, -next_key)
+    expected = mx.concatenate(
+        [history[:, :, -3:], next_key, mx.zeros_like(next_key)], axis=2
+    )
+    for actual, sign in zip(cache.with_sink(keys.shape[2]), (1, -1)):
+        np.testing.assert_array_equal(actual, sign * expected)
+
+
+@parametrize("tier", ["memory", "disk"])
+def test_inkling2_mini_prefix_restore_and_padded_verify(
+    tier, prefix_manager, monkeypatch
+):
+    monkeypatch.setenv("APC_EXACT_MIN_TOKENS", "1")
+    lm = make_inkling2_model("mini").language_model
+    long_prefix, short_prefix = list(range(1, 12)), [13, 14]
+    original = lm.make_cache()
+    assert all(isinstance(layer[0], C.AttentionSinkKVCache) for layer in original)
+    for i in range(0, len(long_prefix), 3):
+        mx.eval(lm(mx.array([long_prefix[i : i + 3]]), cache=original).logits)
+    if tier == "disk":
+        restored, _ = disk_roundtrip(prefix_manager, long_prefix, original, block=1)
+    else:
+        manager = prefix_manager(block=1)
+        assert manager.store_exact_cache(long_prefix, original)
+        restored, count = manager.lookup_exact_cache(long_prefix + [15])
+        assert count == len(long_prefix)
+    assert all(isinstance(layer[0], C.AttentionSinkKVCache) for layer in restored)
+    actual = lm(mx.array([[15]]), cache=restored).logits
+    expected = lm(mx.array([long_prefix + [15]])).logits[:, -1:]
+    np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=2e-5)
+
+    # Padded batch rows and pre-existing disk snapshots can supply legacy
+    # cache types. Merge one such short row with the restored, wrapped row.
+    legacy = [
+        CacheList(
+            RotatingKVCache(kv.max_size) if kv.max_size else KVCache(), ArraysCache(4)
+        )
+        for kv, _ in (layer.caches for layer in original)
+    ]
+    mx.eval(lm(mx.array([short_prefix]), cache=legacy).logits)
+    merged, count = warm_exact(
+        [legacy, restored], [len(short_prefix), len(long_prefix) + 1]
+    )
+    assert count == len(long_prefix) + 1
+    drafts = [[18, 19, 20], [21, 22, 23]]
+    verify = lm(mx.array(drafts), cache=merged, speculative_verify=True)
+    mx.eval(verify.logits)
+    verify.gdn_states.commit([1, 2])
+    actual = lm(mx.array([[24], [25]]), cache=merged).logits
+    for row, tokens in enumerate(
+        (short_prefix + [18, 24], long_prefix + [15, 21, 22, 25])
+    ):
+        expected = lm(mx.array([tokens])).logits[:, -1:]
+        np.testing.assert_allclose(
+            actual[row : row + 1], expected, atol=2e-5, rtol=2e-5
+        )
 
 
 def test_ernie55_chunked_decode_compression_and_sparse_attention():
@@ -4664,3 +5307,97 @@ def test_ernie55_cache_merge_extract_filter_and_reset():
         atol=2e-5,
         rtol=2e-5,
     )
+
+
+@pytest.mark.parametrize(
+    "block_size,tail",
+    [(4, 3), (33, 32), (64, 0), (64, 32), (64, 33), (64, 40), (64, 63), (129, 128)],
+)
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_qsa_indexed_kernel_attends_the_whole_incomplete_tail(block_size, tail, dtype):
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        pytest.skip("The indexed QSA kernel needs the Metal backend")
+
+    mx.random.seed(17)
+    batch, q_heads, kv_heads, dim = 2, 4, 2, 64
+    length = 3 * block_size + tail
+    queries = mx.random.normal((batch, q_heads, 3, dim)).astype(dtype)
+    keys = mx.random.normal((batch, kv_heads, length, dim)).astype(dtype)
+    values = mx.random.normal(keys.shape).astype(dtype)
+    # Every query ends `tail` tokens into a block; the second row ends one
+    # token earlier, so the two rows hold different tails. -1 is an unused slot.
+    ends = np.arange(1, 4) * block_size + tail - np.array([[0], [1]])
+    blocks = np.array(
+        [[[0, -1], [1, 0], [2, 0]], [[-1, -1], [0, -1], [1, 0]]], dtype=np.int32
+    )
+
+    actual = dispatch_qsa_attention(
+        queries,
+        keys,
+        values,
+        mx.array(blocks),
+        mx.array(ends),
+        cache=None,
+        scale=dim**-0.5,
+        block_size=block_size,
+        causal=True,
+        mask=None,
+        mask_factory=lambda: pytest.fail("expected the indexed kernel"),
+    )
+
+    positions = np.arange(length)
+    visible = np.any(blocks[..., None] == positions // block_size, axis=-2)
+    visible |= positions >= ends[..., None] // block_size * block_size
+    visible &= positions < ends[..., None]
+    # Float64 NumPy keeps the reference independent of GPU matmul rounding.
+    repeats = q_heads // kv_heads
+    q, k, v = (
+        np.array(a.astype(mx.float32), dtype=np.float64)
+        for a in (queries, keys, values)
+    )
+    k, v = np.repeat(k, repeats, axis=1), np.repeat(v, repeats, axis=1)
+    scores = np.where(visible[:, None], (q * dim**-0.5) @ k.swapaxes(-1, -2), -np.inf)
+    weights = np.exp(scores - scores.max(axis=-1, keepdims=True))
+    expected = (weights / weights.sum(axis=-1, keepdims=True)) @ v
+
+    assert actual.shape == queries.shape and actual.dtype == dtype
+    np.testing.assert_allclose(
+        np.array(actual.astype(mx.float32)),
+        expected,
+        rtol=0.008 if dtype == mx.bfloat16 else 0.002,
+        atol=0.004 if dtype == mx.bfloat16 else 0.0005,
+    )
+
+
+@pytest.mark.parametrize("case", regression_cases("qwen4"), ids=lambda c: c["id"])
+@pytest.mark.parametrize("original_format", [False, True])
+def test_qwen4_transformers_chunked_prefill_and_decode(qwen4_reference_checkpoint):
+    model, reference, torch = qwen4_reference_checkpoint
+    ids = np.array([[3 + (i * 7) % 50 for i in range(48)]])
+    with torch.no_grad():
+        expected = reference(torch.tensor(ids), use_cache=False).logits.numpy()
+    cache = model.language_model.make_cache()
+    chunks = [
+        np.array(model.language_model(mx.array(ids[:, start:end]), cache=cache).logits)
+        for start, end in [(0, 3), (3, 13), (13, 29), (29, 47), (47, 48)]
+    ]
+    np.testing.assert_allclose(
+        np.concatenate(chunks, axis=1), expected, atol=2e-6, rtol=2e-5
+    )
+
+    # Compare actual autoregressive token selection, not just one forward.
+    reference_ids = torch.tensor(ids)
+    mlx_logits = mx.array(chunks[-1][:, -1:])
+    for _ in range(16):
+        with torch.no_grad():
+            next_id = (
+                reference(reference_ids, use_cache=False)
+                .logits[:, -1]
+                .argmax(-1, keepdim=True)
+            )
+        np.testing.assert_array_equal(
+            np.array(mx.argmax(mlx_logits[:, -1], -1, keepdims=True)),
+            next_id.numpy(),
+        )
+        reference_ids = torch.cat([reference_ids, next_id], dim=1)
+        mlx_logits = model.language_model(mx.array(next_id.numpy()), cache=cache).logits

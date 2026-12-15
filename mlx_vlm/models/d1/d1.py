@@ -2,6 +2,7 @@ import mlx.core as mx
 import numpy as np
 from PIL import Image
 
+from ...batching import batch_indices
 from ..cache import ArraysCache, KVCache
 from ..lfm2_vl import Model as Lfm2VlModel
 from .prompt import (
@@ -29,19 +30,9 @@ def _tile(cache, count):
 def _chunks(lengths, trunk, budget):
     """Branch batches, longest first, each in request order: at most `budget` padded
     tokens, trunk included, and no branch padded past twice its length."""
-    order = sorted(range(len(lengths)), key=lambda i: -lengths[i])
-    out = []
-    while order:
-        longest, size = lengths[order[0]], 1
-        while (
-            size < len(order)
-            and (size + 1) * (trunk + longest) <= budget
-            and 2 * lengths[order[size]] >= longest
-        ):
-            size += 1
-        out.append(sorted(order[:size]))
-        order = order[size:]
-    return out
+    return [
+        sorted(batch) for batch in batch_indices(lengths, budget, prefix_length=trunk)
+    ]
 
 
 def _answer(question, p):

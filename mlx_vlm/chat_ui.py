@@ -30,12 +30,18 @@ def parse_arguments():
         default="qnguyen3/nanoLLaVA",
         help="The path to the local model directory or Hugging Face repo.",
     )
+    parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Allow custom checkpoint code for models loaded or selected in the UI.",
+    )
     return parser.parse_args()
 
 
 # Global state for model
 class ModelState:
-    def __init__(self):
+    def __init__(self, trust_remote_code=False):
+        self.trust_remote_code = trust_remote_code
         self.model = None
         self.processor = None
         self.config = None
@@ -48,26 +54,32 @@ class ModelState:
         """Load a model, clearing previous one from memory."""
         # Clear previous model from memory
         if self.model is not None:
-            del self.model
-            del self.processor
-            del self.config
-            del self.image_processor
-            mx.metal.clear_cache()
+            self.model = None
+            self.processor = None
+            self.config = None
+            self.image_processor = None
+            self.current_model_name = None
+            mx.clear_cache()
             gc.collect()
 
         # Load new model
-        self.config = load_config(model_name)
-        self.model, self.processor = load(model_name, trust_remote_code=True)
-        self.image_processor = load_image_processor(model_name)
+        config = load_config(model_name)
+        model, processor = load(model_name, trust_remote_code=self.trust_remote_code)
+        image_processor = load_image_processor(
+            model_name, trust_remote_code=self.trust_remote_code
+        )
+        self.model = model
+        self.processor = processor
+        self.config = config
+        self.image_processor = image_processor
         self.current_model_name = model_name
         self.vision_cache.clear()
         self.prompt_cache_state = PromptCacheState()
 
 
-state = ModelState()
-
 # Parse args and load initial model
 args = parse_arguments()
+state = ModelState(trust_remote_code=args.trust_remote_code)
 state.load(args.model)
 
 # Use most of the viewport for conversation
@@ -216,6 +228,8 @@ def chat(
 ):
     global stop_generation
     stop_generation.clear()
+    if state.model is None:
+        raise gr.Error("Select and load a model before sending a message.")
 
     image_file = extract_image_from_message(message)
     num_images = 1 if image_file else 0

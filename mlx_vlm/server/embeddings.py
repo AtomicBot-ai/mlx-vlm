@@ -87,42 +87,63 @@ def _embed(model, processor, texts: List[str]):
 
 
 def _embed_image(model, processor, image_url: str):
+    vectors, tokens = _embed_images(model, processor, [image_url])
+    return vectors[0], tokens
+
+
+def _embed_images(model, processor, image_urls: List[str]):
+    if len(image_urls) > 1 and not getattr(model, "is_dual_encoder", False):
+        results = [_embed_image(model, processor, url) for url in image_urls]
+        return [vector for vector, _ in results], sum(tokens for _, tokens in results)
     if getattr(processor, "image_processor", None) is None:
         raise ValueError("The loaded embedding model does not support image inputs.")
-    image = load_image(image_url)
-    messages = [{"role": "user", "content": [{"type": "image"}]}]
-    prompt = get_chat_template(processor, messages, add_generation_prompt=True)
+    images = [load_image(url) for url in image_urls]
+    prompt = None
+    if not getattr(model, "is_dual_encoder", False):
+        messages = [{"role": "user", "content": [{"type": "image"}]}]
+        prompt = get_chat_template(processor, messages, add_generation_prompt=True)
     image_token_index = getattr(
         getattr(model, "config", None), "image_token_index", None
     )
     inputs = prepare_inputs(
         processor,
-        images=[image],
+        images=images,
         prompts=prompt,
         image_token_index=image_token_index,
     )
     if inputs.get("pixel_values") is None:
         raise ValueError("The loaded embedding model does not support image inputs.")
     out = model(**inputs)
-    embeds = getattr(out, "text_embeds", None)
+    embeds = getattr(out, "image_embeds", None)
+    if embeds is None:
+        embeds = getattr(out, "text_embeds", None)
     if embeds is None:
         raise ValueError("The loaded embedding model does not support image inputs.")
+    if embeds.shape[0] != len(image_urls):
+        raise ValueError("The loaded model must return one embedding per image.")
     mx.eval(embeds)
     mask = inputs.get("attention_mask")
     tokens = int(mask.sum()) if mask is not None else 0
-    return embeds[0].tolist(), tokens
+    return embeds.tolist(), tokens
 
 
 def _embed_items(model, processor, items: List[Tuple[str, str]]):
+    batch_size = runtime.config.embedding_image_batch_size
     vectors: List[Any] = [None] * len(items)
     prompt_tokens = 0
+    images = []
     for index, (kind, value) in enumerate(items):
         if kind == "image":
-            vector, tokens = _embed_image(model, processor, value)
+            images.append((index, value))
         else:
             batch, tokens = _embed(model, processor, [value])
-            vector = batch[0]
-        vectors[index] = vector
+            vectors[index] = batch[0]
+            prompt_tokens += tokens
+    for start in range(0, len(images), batch_size):
+        chunk = images[start : start + batch_size]
+        batch, tokens = _embed_images(model, processor, [value for _, value in chunk])
+        for (index, _), vector in zip(chunk, batch):
+            vectors[index] = vector
         prompt_tokens += tokens
     return vectors, prompt_tokens
 

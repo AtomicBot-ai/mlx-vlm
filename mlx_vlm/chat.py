@@ -35,6 +35,7 @@ class MLXVisionChat:
         temperature: float = 0.7,
         max_tokens: int = 1000,
         verbose: bool = False,
+        trust_remote_code: bool = False,
         **kwargs,
     ):
         self.console = Console()
@@ -48,16 +49,18 @@ class MLXVisionChat:
         self.vision_cache = VisionFeatureCache()
         self.prompt_cache_state = PromptCacheState()
         thinking_mode = kwargs.pop("thinking_mode", None)
-        enable_thinking = kwargs.get("enable_thinking", False)
-        self.chat_template_kwargs = {
-            "enable_thinking": enable_thinking,
-        }
+        enable_thinking = kwargs.get("enable_thinking")
+        self.chat_template_kwargs = {}
+        if enable_thinking is not None:
+            self.chat_template_kwargs["enable_thinking"] = enable_thinking
         if thinking_mode is not None:
             self.chat_template_kwargs["thinking_mode"] = thinking_mode
         self.stream_kwargs = kwargs
 
         with self.console.status("[bold green]Loading model..."):
-            self.model, self.processor = load(model_path)
+            self.model, self.processor = load(
+                model_path, trust_remote_code=trust_remote_code
+            )
 
         rprint("[bold green]Model loaded successfully![/bold green]")
         self.print_help()
@@ -195,6 +198,11 @@ def main():
         help="Path to the model or model identifier",
     )
     parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Allow the selected model to run custom checkpoint code.",
+    )
+    parser.add_argument(
         "--verbose",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -296,10 +304,12 @@ def main():
     )
     parser.add_argument(
         "--enable-thinking",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help=(
-            "Enable thinking in the chat template. Templates that use "
-            "thinking_mode receive thinking_mode='enabled'."
+            "Enable or disable thinking in the chat template. When omitted, "
+            "use the model's template default. Templates that use thinking_mode "
+            "receive 'enabled' or 'disabled'."
         ),
     )
     parser.add_argument(
@@ -349,7 +359,8 @@ def main():
         kwargs["skip_special_tokens"] = args.skip_special_tokens
 
     # Thinking kwargs
-    kwargs["enable_thinking"] = args.enable_thinking
+    if args.enable_thinking is not None:
+        kwargs["enable_thinking"] = args.enable_thinking
     if args.thinking_mode is not None:
         kwargs["thinking_mode"] = args.thinking_mode
     if args.thinking_budget is not None:
@@ -382,6 +393,7 @@ def main():
             temperature=args.temperature,
             max_tokens=args.max_tokens,
             verbose=args.verbose,
+            trust_remote_code=args.trust_remote_code,
             **kwargs,
         )
         chat.chat_loop()

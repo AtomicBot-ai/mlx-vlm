@@ -1354,10 +1354,16 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             self.ngram_embedding = QuantizedMMapNGramEmbedding(
                 manifest, cache_rows=config.ple_storage.get("cache_rows")
             )
-            if self.ngram_embedding.row_count != padded_vocab_size:
+            # Per-head tables end at the last prime-sized vocabulary. Native
+            # equal-sized shards include padding after that final head.
+            if self.ngram_embedding.row_count not in (
+                total_vocab_size,
+                padded_vocab_size,
+            ):
                 raise ValueError(
                     "external PLE row count does not match model configuration: "
-                    f"{self.ngram_embedding.row_count} != {padded_vocab_size}"
+                    f"got {self.ngram_embedding.row_count}, expected {total_vocab_size} "
+                    f"or {padded_vocab_size} padded rows"
                 )
             row_width = embedding_dim // self.ngram_heads
             if self.ngram_embedding.row_width != row_width:
@@ -1511,6 +1517,8 @@ class Qwen4ExpPLELayer(nn.Module):
 
 
 class Qwen4ExpDecoderLayer(nn.Module):
+    mlp_class = Qwen4ExpSparseMoeBlock
+
     def __init__(self, config: TextConfig, layer_idx: int):
         super().__init__()
         self.layer_type = config.layer_types[layer_idx]
@@ -1519,7 +1527,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             self.linear_attn = Qwen4ExpGatedDeltaNet(config)
         else:
             self.self_attn = Qwen4ExpAttention(config)
-        self.mlp = Qwen4ExpSparseMoeBlock(config)
+        self.mlp = self.mlp_class(config)
         ple_index = (
             config.ple_layer_ids.index(layer_idx + 1)
             if layer_idx + 1 in config.ple_layer_ids
@@ -1583,12 +1591,14 @@ def _create_qwen4_exp_attention_mask(h: mx.array, cache):
 
 
 class Qwen4ExpModel(nn.Module):
+    decoder_layer_class = Qwen4ExpDecoderLayer
+
     def __init__(self, config: TextConfig):
         super().__init__()
         self.args = config
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = [
-            Qwen4ExpDecoderLayer(config, layer_idx)
+            self.decoder_layer_class(config, layer_idx)
             for layer_idx in range(config.num_hidden_layers)
         ]
         self.hyper_connection_mixer = Qwen4ExpGatedResidual(config, use_combine=False)
@@ -2062,27 +2072,31 @@ _QWEN4_EXACT_SPECULATIVE_VERIFIER = _QWEN4_BATCH_INVARIANT_FORWARD
 
 
 class LanguageModel(Qwen3_5LanguageModel):
+    model_class = Qwen4ExpModel
+
     def __init__(self, args: TextConfig, config: ModelConfig = None):
         nn.Module.__init__(self)
         self.args = args
         self.config = config
         self.model_type = args.model_type
-        self.model = Qwen4ExpModel(args)
+        self.model = self.model_class(args)
         self._position_ids = None
         self._rope_deltas = None
         if not args.tie_word_embeddings:
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
     def __call__(self, inputs, inputs_embeds=None, mask=None, cache=None, **kwargs):
-        return_hidden = bool(kwargs.get("return_hidden", False))
-        if return_hidden and kwargs.get("capture_layer_ids") is None:
+        mtp_hidden = kwargs.get("return_hidden", False) and not kwargs.get(
+            "capture_layer_ids"
+        )
+        if mtp_hidden:
             # Force Qwen4ExpModel to capture its final pre-mixer HC state.  The
             # inherited wrapper also appends the mixed output; keep only the
             # first entry so MTP always sees [B, L, hc_count * hidden_size].
             kwargs["capture_layer_ids"] = []
         output = super().__call__(inputs, inputs_embeds, mask, cache, **kwargs)
-        if return_hidden and output.hidden_states:
-            output.hidden_states = [output.hidden_states[0]]
+        if mtp_hidden and output.hidden_states:
+            output.hidden_states = output.hidden_states[:1]
         return output
 
     def _batch_invariant_decode(

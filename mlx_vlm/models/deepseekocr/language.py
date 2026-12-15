@@ -80,6 +80,8 @@ class DeepseekV2YarnRotaryEmbedding(nn.Module):
         self._freqs = (freq_inter * freq_extra) / (
             freq_inter * freq_mask + freq_extra * (1 - freq_mask)
         )
+        # Private frequencies are skipped when the loader evaluates model.parameters().
+        mx.eval(self._freqs)
 
     def __call__(self, x, offset=0):
         if self.mscale != 1.0:

@@ -6,28 +6,10 @@ import numpy as np
 
 from mlx_vlm.models.qwen3_omni_moe.audio import AudioModel
 
-from ..base import InputEmbeddingsFeatures, cache_position_offset
+from ..base import InputEmbeddingsFeatures, cache_position_offset, masked_scatter
 from .config import ThinkerConfig
 from .language import LanguageModel, expand_deepstack_visual_embeds
 from .vision import VisionModel
-
-
-def masked_scatter(
-    final_embedding: mx.array,
-    image_mask_expanded: mx.array,
-    scaled_image_features: mx.array,
-):
-    final_embedding_shape = final_embedding.shape
-    scaled_image_features_flattened = mx.flatten(scaled_image_features)
-    final_embedding_flattened = mx.flatten(final_embedding)
-    image_mask_expanded_flattened = mx.flatten(image_mask_expanded)
-
-    image_positions = mx.array(np.where(image_mask_expanded_flattened)[0], mx.uint32)
-    final_embedding_flattened[image_positions] = scaled_image_features_flattened
-
-    final_embedding = mx.reshape(final_embedding_flattened, final_embedding_shape)
-
-    return final_embedding
 
 
 class Thinker(nn.Module):
@@ -111,7 +93,7 @@ class Thinker(nn.Module):
         special_image_mask = mx.broadcast_to(special_image_mask, inputs_embeds.shape)
         if (
             image_features is not None
-            and mx.sum(special_image_mask) != image_features.size
+            and n_image_tokens.item() * inputs_embeds.shape[-1] != image_features.size
         ):
             raise ValueError(
                 f"Image features and image tokens do not match: tokens: {n_image_tokens}, features {image_features.shape[0]}"
@@ -122,7 +104,7 @@ class Thinker(nn.Module):
         special_video_mask = mx.broadcast_to(special_video_mask, inputs_embeds.shape)
         if (
             video_features is not None
-            and mx.sum(special_video_mask) != video_features.size
+            and n_video_tokens.item() * inputs_embeds.shape[-1] != video_features.size
         ):
             raise ValueError(
                 f"Video features and video tokens do not match: tokens: {n_video_tokens}, features {video_features.shape[0]}"
@@ -306,8 +288,7 @@ class Thinker(nn.Module):
         special_image_mask = mx.broadcast_to(special_image_mask, inputs_embeds.shape)
 
         n_image_features = image_features.shape[0]
-        n_image_mask_elements = special_image_mask.sum()
-        if n_image_mask_elements != image_features.size:
+        if n_image_tokens.item() * inputs_embeds.shape[-1] != image_features.size:
             raise ValueError(
                 f"Image features and image tokens do not match: tokens: {n_image_tokens}, features {n_image_features}"
             )

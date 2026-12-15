@@ -109,11 +109,12 @@ _QSA_SPARSE_ATTENTION_SOURCE = r"""
     }
 
     // QSA also attends the incomplete block immediately after the selected
-    // complete blocks. It contains at most BLOCK_SIZE - 1 tokens.
+    // complete blocks. It contains at most BLOCK_SIZE - 1 tokens, which can
+    // exceed the number of SIMD groups, so each group strides over the tail.
     int tail_start = (query_end / BLOCK_SIZE) * BLOCK_SIZE;
-    int tail_pos = tail_start + int(simd_gid);
-    bool valid_tail = tail_pos < query_end && tail_pos < key_length;
-    if (valid_tail) {
+    int tail_end = min(query_end, key_length);
+    for (int tail_pos = tail_start + int(simd_gid); tail_pos < tail_end;
+         tail_pos += BN) {
         const device T* kptr =
             keys + (((batch_idx * NUM_KV_HEADS + kv_head_idx) * key_length +
                      tail_pos) * D_SIZE) +

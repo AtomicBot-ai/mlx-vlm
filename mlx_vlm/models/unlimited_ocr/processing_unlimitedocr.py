@@ -75,6 +75,9 @@ class UnlimitedOCRProcessor(DeepseekOCRProcessor):
         ignore_id: int = -100,
         page_layout: bool = False,
         max_crops: int = None,
+        base_size: Optional[int] = None,
+        image_size: Optional[int] = None,
+        cropping: Optional[bool] = None,
         **kwargs,
     ):
         super().__init__(
@@ -91,6 +94,9 @@ class UnlimitedOCRProcessor(DeepseekOCRProcessor):
             sft_format=sft_format,
             mask_prompt=mask_prompt,
             ignore_id=ignore_id,
+            base_size=base_size,
+            image_size=image_size,
+            cropping=cropping,
             **kwargs,
         )
 
@@ -122,8 +128,8 @@ class UnlimitedOCRProcessor(DeepseekOCRProcessor):
         prompt: str = None,
         images: List[Image.Image] = None,
         inference_mode: bool = True,
-        base_size: int = 1024,
-        image_size: int = 640,
+        base_size: Optional[int] = None,
+        image_size: Optional[int] = None,
         cropping: Optional[bool] = None,
     ):
         (
@@ -169,16 +175,17 @@ class UnlimitedOCRProcessor(DeepseekOCRProcessor):
         self,
         conversation: str,
         images: List[Image.Image],
-        base_size: int = 1024,
-        image_size: int = 640,
+        base_size: Optional[int] = None,
+        image_size: Optional[int] = None,
         cropping: Optional[bool] = None,
     ):
+        base_size, image_size, cropping = self._resolve_preprocessing(
+            base_size, image_size, cropping
+        )
         patch_size = self.patch_size
         downsample_ratio = self.downsample_ratio
         if self.page_layout:
             conversation = self.page_prompt(conversation, len(images))
-        if cropping is None:
-            cropping = True
         valid_img_tokens = 0
         ratio = 1
 

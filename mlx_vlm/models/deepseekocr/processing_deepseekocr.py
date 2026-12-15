@@ -12,6 +12,15 @@ from PIL import Image, ImageOps
 from transformers import LlamaTokenizerFast
 from transformers.processing_utils import ProcessorMixin
 
+_LEGACY_CHAT_TEMPLATE = (
+    "{% for message in messages %}"
+    "{% if message['role'] == 'user' %}"
+    "{% elif message['role'] == 'assistant' %}{% endif %}"
+    "{{message['content']}} "
+    "{% endfor %}"
+    "{% if add_generation_prompt %}{% endif %}"
+)
+
 
 def find_closest_aspect_ratio(aspect_ratio, target_ratios, width, height, image_size):
     best_ratio_diff = float("inf")
@@ -149,6 +158,9 @@ class ImageTransform:
 class DeepseekOCRProcessor(ProcessorMixin):
     tokenizer_class = ("LlamaTokenizer", "LlamaTokenizerFast")
     attributes = ["tokenizer"]
+    base_size = 1024
+    image_size = 640
+    cropping = True
 
     def __init__(
         self,
@@ -165,10 +177,16 @@ class DeepseekOCRProcessor(ProcessorMixin):
         sft_format: str = "deepseek",
         mask_prompt: bool = True,
         ignore_id: int = -100,
+        chat_template=None,
+        base_size: Optional[int] = None,
+        image_size: Optional[int] = None,
+        cropping: Optional[bool] = None,
         **kwargs,
     ):
         self.candidate_resolutions = candidate_resolutions
-        self.image_size = candidate_resolutions[0][0]
+        self.base_size, self.image_size, self.cropping = self._resolve_preprocessing(
+            base_size, image_size, cropping
+        )
         self.patch_size = patch_size
         self.image_mean = image_mean
         self.image_std = image_std
@@ -219,21 +237,29 @@ class DeepseekOCRProcessor(ProcessorMixin):
         self.mask_prompt = mask_prompt
         self.ignore_id = ignore_id
 
-        super().__init__(tokenizer, **kwargs)
-
-        # Add chat template
-        self.chat_template = kwargs.pop("chat_template", self.default_chat_template)
+        # Released MLX checkpoints also serialize the old trailing-space template.
+        if chat_template is None or (
+            isinstance(chat_template, str)
+            and chat_template.rstrip("\r\n") == _LEGACY_CHAT_TEMPLATE
+        ):
+            chat_template = self.default_chat_template
+        super().__init__(tokenizer, chat_template=chat_template, **kwargs)
 
     @property
     def default_chat_template(self):
-        return (
-            "{% for message in messages %}"
-            "{% if message['role'] == 'user' %}"
-            "{% elif message['role'] == 'assistant' %}{% endif %}"
-            "{{message['content']}} "
-            "{% endfor %}"
-            "{% if add_generation_prompt %}{% endif %}"
-        )
+        return "{{ messages | map(attribute='content') | join(' ') }}"
+
+    def _resolve_preprocessing(self, base_size, image_size, cropping):
+        """Apply per-call overrides without changing the saved processor settings."""
+        base_size = self.base_size if base_size is None else base_size
+        image_size = self.image_size if image_size is None else image_size
+        cropping = self.cropping if cropping is None else cropping
+        for name, value in (("base_size", base_size), ("image_size", image_size)):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer, got {value!r}")
+        if not isinstance(cropping, bool):
+            raise ValueError(f"cropping must be a bool, got {cropping!r}")
+        return base_size, image_size, cropping
 
     @property
     def bos_id(self):
@@ -265,9 +291,9 @@ class DeepseekOCRProcessor(ProcessorMixin):
         prompt: str = None,
         images: List[Image.Image] = None,
         inference_mode: bool = True,
-        base_size: int = 1024,
-        image_size: int = 640,
-        cropping: bool = True,
+        base_size: Optional[int] = None,
+        image_size: Optional[int] = None,
+        cropping: Optional[bool] = None,
     ):
 
         sft_format = prompt
@@ -304,7 +330,12 @@ class DeepseekOCRProcessor(ProcessorMixin):
         )
         input_ids = mx.where(input_ids < 0, self.pad_id, input_ids)
 
-        if inference_mode:
+        if (
+            inference_mode
+            and tokenized_str
+            and self.eos_id is not None
+            and tokenized_str[-1] == self.eos_id
+        ):
             input_ids = input_ids[:-1]
             target_ids = target_ids[:-1]
             images_seq_mask = images_seq_mask[:-1]
@@ -340,21 +371,19 @@ class DeepseekOCRProcessor(ProcessorMixin):
         self,
         conversation: str,
         images: List[Image.Image],
-        base_size: int = 1024,
-        image_size: int = 640,
-        cropping: bool = True,
+        base_size: Optional[int] = None,
+        image_size: Optional[int] = None,
+        cropping: Optional[bool] = None,
     ):
-
-        patch_size = 16
-        downsample_ratio = 4
+        base_size, image_size, cropping = self._resolve_preprocessing(
+            base_size, image_size, cropping
+        )
+        patch_size = self.patch_size
+        downsample_ratio = self.downsample_ratio
+        num_queries = math.ceil((image_size // patch_size) / downsample_ratio)
+        num_queries_base = math.ceil((base_size // patch_size) / downsample_ratio)
+        # Estimate non-padding visual features, excluding row/view separators.
         valid_img_tokens = 0
-        ratio = 1
-
-        image_draw = images[0].copy()
-
-        w, h = image_draw.size
-
-        ratio = 1 - ((max(w, h) - min(w, h)) / (max(w, h)))
 
         """Tokenize text with <image> tags."""
         assert conversation.count(self.image_token) == len(
@@ -366,39 +395,27 @@ class DeepseekOCRProcessor(ProcessorMixin):
         tokenized_str = []
         images_spatial_crop = []
         for text_sep, image in zip(text_splits, images):
-
+            ratio = min(image.size) / max(image.size)
             tokenized_sep = self.encode(text_sep, bos=False, eos=False)
             tokenized_str += tokenized_sep
             images_seq_mask += [False] * len(tokenized_sep)
 
             if cropping:
 
-                if image.size[0] <= 640 and image.size[1] <= 640:
+                if max(image.size) <= image_size:
                     crop_ratio = [1, 1]
-
                 else:
-                    if cropping:
-                        # best_width, best_height = select_best_resolution(image.size, self.candidate_resolutions)
-                        images_crop_raw, crop_ratio = dynamic_preprocess(image)
+                    images_crop_raw, crop_ratio = dynamic_preprocess(
+                        image, image_size=image_size
+                    )
 
-                    else:
-                        # best_width, best_height = self.image_size, self.image_size
-                        crop_ratio = [1, 1]
-
-                """process the global view"""
-                # image = image.resize((base_size, base_size))
                 global_view = ImageOps.pad(
                     image,
                     (base_size, base_size),
                     color=tuple(int(x * 255) for x in self.image_transform.mean),
                 )
 
-                if base_size == 1024:
-                    valid_img_tokens += int(256 * ratio)
-                elif base_size == 1280:
-                    valid_img_tokens += int(400 * ratio)
-                elif base_size == 640:
-                    valid_img_tokens += int(100 * ratio)
+                valid_img_tokens += int(num_queries_base**2 * ratio)
 
                 images_list.append(
                     self.image_transform(global_view).astype(mx.bfloat16)
@@ -410,19 +427,11 @@ class DeepseekOCRProcessor(ProcessorMixin):
 
                 if width_crop_num > 1 or height_crop_num > 1:
                     """process the local views"""
-
+                    valid_img_tokens += len(images_crop_raw) * num_queries**2
                     for i in range(len(images_crop_raw)):
                         images_crop_list.append(
                             self.image_transform(images_crop_raw[i]).astype(mx.bfloat16)
                         )
-
-                if image_size == 640:
-                    valid_img_tokens += len(images_crop_list) * 100
-
-                num_queries = math.ceil((image_size // patch_size) / downsample_ratio)
-                num_queries_base = math.ceil(
-                    (base_size // patch_size) / downsample_ratio
-                )
 
                 """add image tokens"""
 
@@ -454,22 +463,15 @@ class DeepseekOCRProcessor(ProcessorMixin):
                     self.image_transform(global_view).astype(mx.bfloat16)
                 )
 
-                if base_size == 1024:
-                    valid_img_tokens += int(256 * ratio)
-                elif base_size == 1280:
-                    valid_img_tokens += int(400 * ratio)
-                elif base_size == 640:
-                    valid_img_tokens += int(100 * 1)
-                elif base_size == 512:
-                    valid_img_tokens += int(64 * 1)
+                valid_img_tokens += int(
+                    num_queries**2 * (1 if image_size <= 640 else ratio)
+                )
 
                 width_crop_num, height_crop_num = 1, 1
 
                 images_spatial_crop.append([width_crop_num, height_crop_num])
 
                 """add image tokens"""
-                num_queries = math.ceil((image_size // patch_size) / downsample_ratio)
-
                 tokenized_image = (
                     [self.image_token_id] * num_queries + [self.image_token_id]
                 ) * num_queries
@@ -520,9 +522,9 @@ class DeepseekOCRProcessor(ProcessorMixin):
         text: str = None,
         images: List[Image.Image] = None,
         inference_mode: bool = True,
-        image_size: int = 640,
-        base_size: int = 1024,
-        cropping: bool = True,
+        image_size: Optional[int] = None,
+        base_size: Optional[int] = None,
+        cropping: Optional[bool] = None,
         padding: bool = True,
         return_tensors: Literal["np", "mx", "pt"] = "mx",
         **kwargs,
@@ -539,9 +541,9 @@ class DeepseekOCRProcessor(ProcessorMixin):
                 - input_ids (mx.array): [batch_size, N + image tokens]
                 - images (mx.array): [n_images, 3, H, W]
                 - image_id (int): the id of the image token
-                - num_image_tokens (List[int]): the number of image tokens
+                - num_image_tokens (int): estimated non-padding visual features,
+                  excluding row and view separators
         """
-
         # Handle batched inputs (list of prompts with list of images)
         if isinstance(text, list):
             if images is None:

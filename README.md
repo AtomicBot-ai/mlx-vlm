@@ -61,8 +61,11 @@ Some models have detailed documentation with prompt formats, examples, and best 
 
 | Model | Documentation |
 |-------|---------------|
-| Inkling 2 Small | [Docs](mlx_vlm/models/inkling2/README.md) |
+| Amazon Ergo | [Docs](mlx_vlm/models/ergo/README.md) |
+| Nanbeige4.3-3B (text) | [Docs](mlx_vlm/models/nanbeige/README.md) |
+| Inkling 2 Mini and Small | [Docs](mlx_vlm/models/inkling2/README.md) |
 | LFM3 / LFM3-VL | [Docs](mlx_vlm/models/lfm3/README.md) |
+| SenseNova-Loop-9B | [Docs](mlx_vlm/models/sensenova_loop/README.md) |
 | LFM3-Audio | [Docs](mlx_vlm/models/lfm3_audio/README.md) |
 | LFM3-Omni | [Docs](mlx_vlm/models/lfm3_omni/README.md) |
 | DeepSeek-OCR | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/deepseekocr/README.md) |
@@ -79,10 +82,13 @@ Some models have detailed documentation with prompt formats, examples, and best 
 | OXR | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/oxr/README.md) |
 | Phi-4 Multimodal | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/phi4mm/README.md) |
 | MolmoPoint | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/molmo_point/README.md) |
+| Molmo3 | [Docs](mlx_vlm/models/molmo3/README.md) |
 | LocateAnything | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/locateanything/README.md) |
 | Moondream2 | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/moondream2/README.md) |
 | Moondream3 | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/moondream3/README.md) |
+| Granite Embedding Vision R2 | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/granite_embedding_vision/README.md) |
 | EmbeddingGemma 2 | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/embedding_gemma2/README.md) |
+| Mistral Multimodal Embed (Clipstral) | [Docs](mlx_vlm/models/mistral_contrastive/README.md) |
 | Gemma 4 | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/gemma4/README.md) |
 | Muse Spark Open | [Docs](mlx_vlm/models/muse_spark/README.md) |
 | MiniMax M3 / M3.1 Flash | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/minimax_m3_vl/README.md) |
@@ -93,6 +99,7 @@ Some models have detailed documentation with prompt formats, examples, and best 
 | PP-DocLayoutV3 | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/pp_doclayout_v3/README.md) |
 | Granite Vision 3.2 | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/granite_vision/README.md) |
 | Granite Vision (4.0, 4.1) | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/granite4_vision/README.md) |
+| Granite Docling V2 | [Docs](mlx_vlm/models/granite_docling/README.md) · [ibm-granite/granite-docling-v2-2b-mlx](https://huggingface.co/ibm-granite/granite-docling-v2-2b-mlx) · [ibm-granite/granite-docling-v2-500m-mlx](https://huggingface.co/ibm-granite/granite-docling-v2-500m-mlx) |
 | MiniCPM-OCR 1.0 | [Docs](mlx_vlm/models/minicpm_ocr/README.md) |
 | MiniCPM-OCR Jev | [Docs](mlx_vlm/models/minicpm_ocr_jev/README.md) |
 | MiniCPM-V 4.7 | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/minicpmv4_7/README.md) |
@@ -108,6 +115,9 @@ Some models have detailed documentation with prompt formats, examples, and best 
 | Ripple | [Docs](mlx_vlm/models/ricursive/README.md) |
 | Nemotron 3.5 Super VL / Bolt / Nano Omni | [Docs](mlx_vlm/models/nemotron_h_nano_omni/README.md) |
 | Idol (image to 3D Gaussian splats) | [Docs](mlx_vlm/models/idol/README.md) |
+| Depth Pro 2 (image and video depth) | [Docs](mlx_vlm/models/depth_pro_2/README.md) · [S](https://huggingface.co/nativ-community/DepthPro2-S) · [B](https://huggingface.co/nativ-community/DepthPro2-B) · [L](https://huggingface.co/nativ-community/DepthPro2-L) · [H+](https://huggingface.co/nativ-community/DepthPro2-H) |
+| Omoikane (text) | [Docs](mlx_vlm/models/omoikane/README.md) |
+| SmolVLA (robot actions) | [Docs](mlx_vlm/models/smolvla/README.md) |
 
 ## Installation
 
@@ -127,6 +137,26 @@ pip install -U 'mlx-vlm[ui]'
 Quote the package name so that shells which expand square brackets, such as
 `zsh`, do not treat `[ui]` as a glob pattern.
 
+### CUDA 12 on Linux and WSL2
+
+Install the CUDA 12 backend for MLX alongside MLX-VLM. See the [MLX CUDA installation guide](https://ml-explore.github.io/mlx/build/html/install.html#cuda) for platform and driver requirements.
+
+```sh
+python -m pip install -U 'mlx[cuda12]' mlx-vlm
+```
+
+Some GPU kernels, including GLiNER2.5's boundary head, compile on first use. If MLX reports `Can not find locations of CUDA headers`, install CUDA runtime and CCCL headers that match your MLX CUDA backend. For the MLX 0.32.4 CUDA 12 wheel, use the CUDA 12.9 packages:
+
+```sh
+python -m pip install 'nvidia-cuda-runtime-cu12==12.9.*' 'nvidia-cuda-cccl-cu12==12.9.*'
+```
+
+If MLX still cannot find the headers, set `CUDA_HOME` to the CUDA Toolkit directory containing `include/`. If you installed the runtime headers with pip, use their install location:
+
+```sh
+export CUDA_HOME="$(python -c 'from importlib.metadata import distribution; print(distribution("nvidia-cuda-runtime-cu12").locate_file("nvidia/cuda_runtime"))')"
+```
+
 ## Agent Skills
 
 This repo ships an agent-skills bundle under `skills/` for common MLX-VLM workflows — usage, conversion, development, and support. Skills load into a coding agent (Claude Code, Codex, Gemini) so it follows the right project conventions instead of guessing.
@@ -136,6 +166,7 @@ This repo ships an agent-skills bundle under `skills/` for common MLX-VLM workfl
 | `cli-inference` | Run and debug command-line inference (`mlx_vlm.generate`) — text/image/audio inputs and image-generation flags. |
 | `server-inference` | Run and debug the local server across the models, chat, responses, messages, audio, image, cache, and metrics endpoints. |
 | `convert-quantize` | Convert and quantize Hugging Face models to MLX (`mlx_vlm.convert`) — bits/group size, quant modes, RTN/AWQ, mixed recipes. |
+| `training` | Check, start, follow, and stop training runs (`mlx_vlm.train_runs`) — options from `describe`, dataset rows, usage caps. |
 | `add-new-model` | Port a new architecture into `mlx_vlm/models` — config, weight-name mapping, reuse a similar model, add a test class. |
 | `benchmarking` | Produce credible, reproducible perf numbers and fork-vs-main A/B tables for PRs. |
 | `contributing` | Shape a change to pass review — code/config/test placement, pre-commit hooks, and PR expectations. |
@@ -204,12 +235,14 @@ mlx_vlm.generate --model mlx-community/Qwen3.5-2B-4bit \
 
 | Flag | Description |
 |------|-------------|
-| `--enable-thinking` | Activate thinking mode in the chat template |
+| `--enable-thinking` / `--no-enable-thinking` | Enable / disable thinking in the chat template; omit both to use the model's default |
 | `--thinking-budget` | Max tokens allowed inside the thinking block |
 | `--thinking-start-token` | Token that opens a thinking block (default: `<think>`) |
 | `--thinking-end-token` | Token that closes a thinking block (default: `</think>`) |
 
-When the budget is exceeded, the model is forced to emit `\n</think>` and transition to the answer. If `--enable-thinking` is passed but the model's chat template does not support it, the budget is applied only if the model generates the start token on its own.
+For `mlx_vlm.generate` (including `--chat`) and `mlx_vlm.chat`, omitting both thinking flags preserves the model's chat-template default. Use `--no-enable-thinking` to explicitly request a response without thinking when supported by the model. `--thinking-mode` takes precedence for templates that use that setting.
+
+When the budget is exceeded, the model is forced to emit `\n</think>` and transition to the answer. The budget also works with the model's default thinking mode: it starts counting when the prompt leaves a thinking block open or the model generates the start token. Closed thinking blocks in earlier turns do not count toward the budget.
 
 On the server, thinking mode is disabled by default. Start the server with `--enable-thinking` to make thinking mode the default for requests that do not specify it:
 
@@ -239,7 +272,7 @@ Speed up generation by drafting several candidate tokens with a small "drafter" 
 | `--draft-kind` | Drafter family — `dflash` (default), `eagle3`, or `mtp` (native/assistant MTP) |
 | `--draft-block-size` | Override the drafter's configured block size |
 
-See [docs/usage.md](docs/usage.md) for Python API examples including batch generation.
+See [docs/usage.md](docs/usage.md) for Python API examples, including a [standalone batch generation recipe](docs/usage.md#batch-generation).
 
 #### DFlash, DFlash2, and DSpark
 
@@ -598,8 +631,8 @@ Use `--state-file request.txt` for UTF-8 text and `--questions-file questions.js
 for named questions. `mlx_vlm.decide` runs the same command.
 
 Models that read images take a repeatable `--image`, and models that read
-speech take one `--audio` (each a path or URL). The state is optional when
-media are given:
+speech take `--audio` (a path or URL). Jev Tiny accepts a second `--audio` for
+comparisons. The state is optional when media are given:
 
 ```sh
 python -m mlx_vlm decide --model LiquidAI/d1-omni-600M \
@@ -629,6 +662,9 @@ Both interfaces return the shared `predict()` result and preserve model-specific
 scoring. Decider, Laya, [d1-3B](mlx_vlm/models/d1/README.md), and
 [d1-omni-600M](mlx_vlm/models/d1_omni/README.md) support `choice`, `bool`, and
 `score`; the two LiquidAI d1 models also read images, and d1-omni reads speech.
+[Qwen-Audio-3.1-Jev-Tiny](mlx_vlm/models/qwen_audio_jev/README.md) supports
+these three decision types for audio and emits a decision every 160 ms in
+streaming mode.
 Consult each model's README for criteria and calibration details.
 
 ### Server (FastAPI)
@@ -681,6 +717,7 @@ for worker setup, automatic checkpoint transfer, and current limitations.
 - `--tts-model`: Preload a text-to-speech model at server startup
 - `--stt-model`: Preload a speech-to-text model at server startup
 - `--embedding-model`: Preload an embedding model at server startup
+- `--embedding-image-batch-size`: Maximum images per embedding batch (positive integer, default: `16`). Overrides `MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE`.
 - `--decision-model`: Preload a decision model at server startup
 - `--reranker-model`: Preload a supported reranker model at server startup
 - `--model-dir`: Additional model folder or parent containing model folders to include in discovery; repeat for multiple paths. Overrides `MLX_VLM_MODEL_PATHS` (paths separated by `os.pathsep`, `:` on macOS/Linux)
@@ -1447,7 +1484,7 @@ Structured outputs are not currently supported with speculative decoding.
 - `/audio/speech` and `/v1/audio/speech` - OpenAI-compatible text-to-speech endpoint backed by `mlx-audio` TTS models
 - `/audio/transcriptions` and `/v1/audio/transcriptions` - OpenAI-compatible speech-to-text endpoint backed by `mlx-audio` STT models
 - `/audio/translations` and `/v1/audio/translations` - OpenAI-compatible audio translation endpoint for STT models that expose a translation task
-- `/audio/diarizations` and `/v1/audio/diarizations` - Recording-wide speaker turns using MLX-Audio Nemotron diarization
+- `/audio/diarizations` and `/v1/audio/diarizations` - Recording-wide speaker turns or [live speaker sessions](docs/live-diarization.md) using MLX-Audio Nemotron diarization
 - `/audio/speaker_embeddings` and `/v1/audio/speaker_embeddings` - Normalized ECAPA speaker vectors from separate speech windows
 - `/v1/realtime` - WebSocket-based realtime full-duplex speech. See the [Nemotron VoiceChat guide](mlx_vlm/models/nemotron_voicechat/README.md#realtime-websocket-api) for supported models and usage.
 - `/health` - Check server status
@@ -1506,7 +1543,9 @@ curl -X POST "http://localhost:8080/v1/embeddings" \
   }'
 ```
 
-Preload a default with `--embedding-model <repo-or-path>`. Supported architectures: BERT, XLM-RoBERTa, ModernBERT, Qwen3-Embedding, EmbeddingGemma (gemma3), LFM2, SigLIP (text), Qwen3-VL-Embedding, and Llama-Nemotron-VL, plus LLM2Vec bidirectional Llama. ColBERT-style multi-vector models (ColIdefics3, ColQwen2.5, LFM2-ColBERT) are also available for late-interaction use.
+Preload a default with `--embedding-model <repo-or-path>`. Supported architectures: BERT, XLM-RoBERTa, ModernBERT, Qwen3-Embedding, EmbeddingGemma (gemma3), LFM2, SigLIP (text), Qwen3-VL-Embedding, Llama-Nemotron-VL, and Mistral Multimodal Embed (text/image), plus LLM2Vec bidirectional Llama. Granite Embedding Vision R2 supports both single-vector and multi-vector text/image retrieval. ColBERT-style multi-vector models (ColIdefics3, ColQwen2.5, LFM2-ColBERT) are also available for late-interaction use.
+
+For image embeddings, set `--embedding-image-batch-size 8` or `MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE=8` to change the maximum images per batch (default: `16`). Use a positive integer; smaller batches reduce peak memory. You can also update `embedding_image_batch_size` through `PATCH /v1/settings` without reloading the model. Each request keeps the batch size it started processing with, preserves input order, and uses single-image processing for models without independent encoders.
 
 ##### Reranking
 

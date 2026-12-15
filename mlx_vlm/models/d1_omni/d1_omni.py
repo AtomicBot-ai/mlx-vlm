@@ -2,6 +2,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from PIL import Image
 
+from ...batching import batch_indices
 from . import processing  # noqa: F401
 from .audio import Audio, sanitize_audio
 from .config import ModelConfig
@@ -20,18 +21,15 @@ def _batches(rows, indices, budget, shared=False):
     """``indices`` of ``rows`` in batches, longest first: at most ``budget`` padded
     positions, media prefix included, and no row padded past twice its length (its
     text length after a ``shared`` prefix, as only the text runs)."""
-    order = sorted(indices, key=lambda i: _length(rows[i]), reverse=True)
-    width = (lambda i: len(rows[i][1])) if shared else (lambda i: _length(rows[i]))
-    while order:
-        longest, size = _length(rows[order[0]]), 1
-        while (
-            size < len(order)
-            and (size + 1) * longest <= budget
-            and 2 * width(order[size]) >= width(order[0])
-        ):
-            size += 1
-        yield order[:size]
-        order = order[size:]
+    indices = list(indices)
+    prefix = (
+        _length(rows[indices[0]]) - len(rows[indices[0]][1])
+        if shared and indices
+        else 0
+    )
+    lengths = [len(rows[i][1]) if shared else _length(rows[i]) for i in indices]
+    for batch in batch_indices(lengths, budget, prefix_length=prefix):
+        yield [indices[i] for i in batch]
 
 
 def _image(image):

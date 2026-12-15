@@ -318,21 +318,29 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
         patch_size: int = 16,
         temporal_patch_size: int = 2,
         merge_size: int = 2,
-        min_pixels: int = 56 * 56,
-        max_pixels: int = 14 * 14 * 4 * 1280,
+        min_pixels: Optional[int] = None,
+        max_pixels: Optional[int] = None,
         do_rescale: bool = True,
         rescale_factor: float = 1 / 255.0,
         do_normalize: bool = True,
         image_mean: Optional[List[float]] = None,
         image_std: Optional[List[float]] = None,
         do_convert_rgb: bool = True,
+        size: Optional[dict] = None,
         **kwargs,
     ):
         self.patch_size = patch_size
         self.temporal_patch_size = temporal_patch_size
         self.merge_size = merge_size
-        self.min_pixels = min_pixels
-        self.max_pixels = max_pixels
+        size = size or {}
+        self.min_pixels = (
+            min_pixels if min_pixels is not None else size.get("shortest_edge", 56 * 56)
+        )
+        self.max_pixels = (
+            max_pixels
+            if max_pixels is not None
+            else size.get("longest_edge", 14 * 14 * 4 * 1280)
+        )
         self.do_rescale = do_rescale
         self.rescale_factor = rescale_factor
         self.do_normalize = do_normalize
@@ -344,10 +352,20 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
         images = _flatten_images(images)
         return [_to_numpy_image(img) for img in images]
 
+    @staticmethod
+    def _resize_kwargs(options):
+        overrides = {k: options[k] for k in _IMAGE_PROCESSOR_KWARGS if k in options}
+        size = options.get("size")
+        if isinstance(size, dict):
+            overrides.setdefault("min_pixels", size.get("shortest_edge"))
+            overrides.setdefault("max_pixels", size.get("longest_edge"))
+        return overrides
+
     def _resolved_size(
         self,
         height: int,
         width: int,
+        factor: int,
         min_pixels: Optional[int] = None,
         max_pixels: Optional[int] = None,
         resized_height: Optional[int] = None,
@@ -358,7 +376,6 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
         Shared by ``_process_one`` and ``num_image_tokens`` so a token
         estimate cannot drift from the size preprocessing actually uses.
         """
-        factor = self.patch_size * self.merge_size
         if (resized_height is None) != (resized_width is None):
             raise ValueError(
                 "resized_height and resized_width must be provided together."
@@ -385,6 +402,7 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
         resized_h, resized_w = self._resolved_size(
             H,
             W,
+            factor=self.patch_size * self.merge_size,
             min_pixels=min_pixels,
             max_pixels=max_pixels,
             resized_height=resized_height,
@@ -441,9 +459,7 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
             imgs.append(img)
         all_patches = []
         all_thw = []
-        image_kwargs = {
-            name: kwargs[name] for name in _IMAGE_PROCESSOR_KWARGS if name in kwargs
-        }
+        image_kwargs = self._resize_kwargs(kwargs)
         for v in imgs:
             patches, thw = self._process_one(v, **image_kwargs)
             all_patches.append(patches)
@@ -455,6 +471,21 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
 
     def preprocess(self, images, **kwargs):
         return self(images, **kwargs)
+
+    def get_number_of_image_patches(
+        self, height: int, width: int, images_kwargs=None
+    ) -> int:
+        """Return the patch count before spatial merging for Transformers processors."""
+        options = images_kwargs or {}
+        patch_size = options.get("patch_size", self.patch_size)
+        merge_size = options.get("merge_size", self.merge_size)
+        resized_h, resized_w = self._resolved_size(
+            height,
+            width,
+            factor=patch_size * merge_size,
+            **self._resize_kwargs(options),
+        )
+        return (resized_h // patch_size) * (resized_w // patch_size)
 
     def num_image_tokens(
         self,
@@ -473,19 +504,17 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
         ``image_grid_thw.prod() // merge_size**2`` of an actual ``preprocess``
         call for the same image and overrides.
         """
-        resized_h, resized_w = self._resolved_size(
+        patches = self.get_number_of_image_patches(
             height,
             width,
-            min_pixels=min_pixels,
-            max_pixels=max_pixels,
-            resized_height=resized_height,
-            resized_width=resized_width,
+            {
+                "min_pixels": min_pixels,
+                "max_pixels": max_pixels,
+                "resized_height": resized_height,
+                "resized_width": resized_width,
+            },
         )
-        grid_h = resized_h // self.patch_size
-        grid_w = resized_w // self.patch_size
-        # grid_t is always 1 for still images (frames are duplicated along T
-        # to fill temporal_patch_size, not counted as extra tokens).
-        return (grid_h * grid_w) // self.merge_size**2
+        return patches // self.merge_size**2
 
 
 class Qwen3VLVideoProcessor(BaseVideoProcessor):

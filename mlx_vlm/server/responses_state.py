@@ -18,6 +18,10 @@ logger = logging.getLogger("mlx_vlm.server")
 
 RESPONSE_STORE_LIMIT = int(os.environ.get("MLX_VLM_RESPONSE_STORE_LIMIT", "1024"))
 _CONTENT_MARKERS = ("<|START_TEXT|>", "<|END_TEXT|>")
+_REASONING_FIELDS = ("reasoning_content", "reasoning", "thinking")
+_INKLING_ROLE = "<|message_model|>"
+_INKLING_THINKING = "<|content_thinking|>"
+_INKLING_HEADER = re.compile(re.escape(_INKLING_ROLE) + r"[^<]*\Z")
 
 
 def _strip_content_markers(text: str) -> str:
@@ -61,6 +65,10 @@ class ThinkingStreamState:
             thinking_start_token, thinking_end_token
         )
         self.open_markers = tuple(marker for marker, _ in self.open_close_markers)
+        self._inkling = (thinking_start_token, thinking_end_token) == (
+            _INKLING_THINKING,
+            "<|end_message|>",
+        )
         self.close_markers = tuple(marker for _, marker in self.open_close_markers)
         self.in_thinking = bool(enable_thinking)
         self.thinking_done = False
@@ -119,7 +127,8 @@ class ThinkingStreamState:
                 break
 
             if idx:
-                emit = _strip_content_markers(self.buffer[:idx])
+                before = self._before_opener(self.buffer[:idx], marker)
+                emit = _strip_content_markers(before)
                 if emit:
                     content.append(emit)
 
@@ -164,8 +173,10 @@ class ThinkingStreamState:
                 found_marker = marker
         return found_idx, found_marker
 
-    @staticmethod
-    def _split_partial(text: str, markers: Tuple[str, ...]) -> Tuple[str, str]:
+    def _split_partial(self, text: str, markers: Tuple[str, ...]) -> Tuple[str, str]:
+        check_header = self._inkling and not self.thinking_done
+        if check_header:
+            markers += (_INKLING_ROLE,)
         hold = 0
         for marker in markers:
             max_len = min(len(marker) - 1, len(text))
@@ -173,15 +184,25 @@ class ThinkingStreamState:
                 if text.endswith(marker[:length]):
                     hold = max(hold, length)
                     break
-        if hold:
-            return text[:-hold], text[-hold:]
-        return text, ""
+        end = len(text) - hold
+        # Keep the role and optional recipient until the content kind is known.
+        # A tool call needs both, while a thinking message consumes both.
+        if check_header and _INKLING_THINKING.startswith(text[end:]):
+            header = _INKLING_HEADER.search(text, 0, end)
+            if header:
+                end = header.start()
+        return text[:end], text[end:]
+
+    def _before_opener(self, text: str, marker: str) -> str:
+        if self._inkling and marker == _INKLING_THINKING:
+            return _INKLING_HEADER.sub("", text)
+        return text
 
     def _strip_open_marker(self, text: str) -> str:
         for marker in self.open_markers:
             if marker in text:
                 before, after = text.split(marker, 1)
-                return before + after.lstrip("\n")
+                return self._before_opener(before, marker) + after.lstrip("\n")
         return text
 
 
@@ -203,17 +224,14 @@ class ResponseTemplateStreamState:
         for event in events:
             event_type = event.get("type")
             field = event.get("field")
-            if event_type == "region_close" and field in (
-                "reasoning",
-                "reasoning_content",
-            ):
+            if event_type == "region_close" and field in _REASONING_FIELDS:
                 thinking_closed = True
             if event_type != "region_chunk":
                 continue
             chunk = event.get("text")
             if not chunk:
                 continue
-            if field in ("reasoning", "reasoning_content"):
+            if field in _REASONING_FIELDS:
                 reasoning.append(chunk)
             elif field == "content":
                 content.append(chunk)
@@ -241,6 +259,24 @@ def _response_template_prefix(tokenizer, prompt: str) -> str:
     return prompt if template.start_anchor_re.search(prompt) else ""
 
 
+_SPLIT_FIELDS = ("content", *_REASONING_FIELDS)
+_REGION_KEYS = ("open", "open_pattern", "close", "close_pattern", "repeats")
+
+
+def _reasoning_content_template(template: Any) -> Any:
+    """Keep malformed tool fields from breaking reasoning and content parsing."""
+    if not isinstance(template, dict):
+        return template
+    fields = {}
+    for name, field in template.get("fields", {}).items():
+        if name not in _SPLIT_FIELDS:
+            field = {key: field[key] for key in _REGION_KEYS if key in field}
+            # Named capture groups require a transform.
+            field["transform"] = "{content}"
+        fields[name] = field
+    return {**template, "fields": fields}
+
+
 def make_response_stream_state(
     processor,
     enable_thinking: bool = False,
@@ -254,7 +290,8 @@ def make_response_stream_state(
         try:
             return ResponseTemplateStreamState(
                 tokenizer.get_response_parser(
-                    prefix=_response_template_prefix(tokenizer, prompt)
+                    _reasoning_content_template(tokenizer.response_template),
+                    prefix=_response_template_prefix(tokenizer, prompt),
                 )
             )
         except (AttributeError, TypeError, ValueError):
@@ -479,6 +516,48 @@ def _clean_reasoning(reasoning: str, start_marker: str) -> str:
     return reasoning.strip()
 
 
+def _parse_response_template(
+    text: str,
+    processor,
+    *,
+    prompt: str = "",
+) -> Optional[Tuple[Optional[str], str]]:
+    """Return decoded reasoning/content, or None when template parsing falls back."""
+    if not text:
+        return None
+
+    tokenizer = _response_template_tokenizer(processor)
+    if tokenizer is not None and hasattr(tokenizer, "parse_response"):
+        try:
+            parsed = tokenizer.parse_response(
+                text,
+                _reasoning_content_template(tokenizer.response_template),
+                prefix=_response_template_prefix(tokenizer, prompt),
+            )
+            # A turn of tool calls alone is a decoded turn with no content.
+            if isinstance(parsed, dict) and (
+                any(field in parsed for field in _SPLIT_FIELDS)
+                or parsed.get("tool_calls")
+            ):
+                reasoning = (
+                    parsed.get("reasoning_content")
+                    or parsed.get("reasoning")
+                    or parsed.get("thinking")
+                )
+                content = parsed.get("content")
+                if reasoning is None or isinstance(reasoning, str):
+                    if content is None or isinstance(content, str):
+                        return (
+                            reasoning.strip() if reasoning else None,
+                            content.strip() if content else "",
+                        )
+        except (AttributeError, TypeError, ValueError):
+            logger.debug(
+                "Falling back from tokenizer response-template parser", exc_info=True
+            )
+    return None
+
+
 def _split_thinking(
     text: str,
     thinking_start_token: Optional[str] = None,
@@ -491,29 +570,9 @@ def _split_thinking(
     if not text:
         return None, text
 
-    tokenizer = _response_template_tokenizer(processor)
-    if tokenizer is not None and hasattr(tokenizer, "parse_response"):
-        try:
-            parsed = tokenizer.parse_response(
-                text, prefix=_response_template_prefix(tokenizer, prompt)
-            )
-            if isinstance(parsed, dict) and (
-                "content" in parsed
-                or "reasoning" in parsed
-                or "reasoning_content" in parsed
-            ):
-                reasoning = parsed.get("reasoning_content") or parsed.get("reasoning")
-                content = parsed.get("content")
-                if reasoning is None or isinstance(reasoning, str):
-                    if content is None or isinstance(content, str):
-                        return (
-                            reasoning.strip() if reasoning else None,
-                            content.strip() if content else "",
-                        )
-        except (AttributeError, TypeError, ValueError):
-            logger.debug(
-                "Falling back from tokenizer response-template parser", exc_info=True
-            )
+    parsed = _parse_response_template(text, processor, prompt=prompt)
+    if parsed is not None:
+        return parsed
 
     for start_marker, end_marker in ThinkingStreamState._build_open_close_markers(
         thinking_start_token, thinking_end_token
@@ -551,6 +610,7 @@ def parse_assistant_tool_calls(
     starts_in_thinking=False,
     thinking_start_token=None,
     thinking_end_token=None,
+    finish_reason=None,
 ):
     """Parse executable calls from the same content seen by the streaming parser.
 
@@ -564,7 +624,9 @@ def parse_assistant_tool_calls(
         .feed(text, last=True)
         .content
     )
-    return process_tool_calls(content or "", tool_module, tools)
+    result = process_tool_calls(content or "", tool_module, tools)
+    result.raise_if_failed(finish_reason)
+    return result
 
 
 def _response_output_items_from_text(
@@ -581,6 +643,8 @@ def _response_output_items_from_text(
     tool_delta_state=None,
     *,
     prompt: str = "",
+    use_template_content: bool = False,
+    finish_reason: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], str, Optional[str], str]:
     reasoning, content = _split_thinking(
         full_text,
@@ -599,9 +663,10 @@ def _response_output_items_from_text(
             starts_in_thinking=starts_in_thinking,
             thinking_start_token=thinking_start_token,
             thinking_end_token=thinking_end_token,
+            finish_reason=finish_reason,
         )
         if tool_delta_state is not None:
-            tool_delta_state.finish(tc.calls)
+            tool_delta_state.finish(tc.calls, incomplete=finish_reason == "length")
         if tc.calls:
             items = [
                 _tool_call_to_response_item(call, tool_registry) for call in tc.calls
@@ -612,6 +677,9 @@ def _response_output_items_from_text(
                 thinking_start_token,
                 thinking_end_token,
             )
+            # Inkling's extractor consumes whole messages, including spoken text.
+            if use_template_content and not remaining:
+                remaining = content
             return reasoning_items + items, remaining, reasoning, "tool_calls"
     if not content:
         return reasoning_items, content, reasoning, "stop"
@@ -669,6 +737,8 @@ def _normalize_response_input(input_value: Any) -> List[Dict[str, Any]]:
 def _response_call_to_chat_tool_call(item: Dict[str, Any]) -> Dict[str, Any]:
     call_id = item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex}"
     name = item.get("name")
+    if name and item.get("namespace"):
+        name = _namespaced_tool_name(item["namespace"], name)
     arguments = item.get("arguments")
     if item.get("type") == "shell_call":
         name = name or "shell"
@@ -814,6 +884,8 @@ def _append_response_item_to_prompt(
         return
 
     if item_type in ("function_call", "shell_call", "apply_patch_call"):
+        if item.get("status") == "incomplete":
+            return
         chat_messages.append(
             _normalize_tool_message(
                 {
@@ -958,13 +1030,76 @@ def _response_tool_to_chat_tool(tool: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
+class ResponseToolRegistry(dict):
+    """Maps chat tool names to Responses tool types.
+
+    ``namespaces`` maps the chat name of a tool unpacked from a ``namespace``
+    tool back to its ``(namespace, name)`` pair.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.namespaces: Dict[str, Tuple[str, str]] = {}
+
+    def register(
+        self, name: str, tool_type: str, namespace: Optional[str] = None
+    ) -> str:
+        chat_name = _namespaced_tool_name(namespace, name) if namespace else name
+        pair = (namespace, name) if namespace else None
+        # A plain name or either part of a namespace can itself contain "__".
+        if chat_name in self and self.namespaces.get(chat_name) != pair:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Ambiguous tool name {chat_name!r} after expanding namespaces.",
+            )
+        self[chat_name] = tool_type
+        if pair is not None:
+            self.namespaces[chat_name] = pair
+        return chat_name
+
+
+def _namespaced_tool_name(namespace: str, name: str) -> str:
+    return f"{namespace}__{name}"
+
+
+def _response_function_call_name(name: str, registry: Dict[str, str]) -> Dict[str, str]:
+    namespaced = getattr(registry, "namespaces", {}).get(name)
+    if namespaced is None:
+        return {"name": name}
+    namespace, inner_name = namespaced
+    return {"name": inner_name, "namespace": namespace}
+
+
 def _response_tool_registry(
     tools: Optional[List[Any]],
 ) -> Tuple[List[Any], Dict[str, str]]:
     chat_tools = []
-    registry: Dict[str, str] = {}
+    registry = ResponseToolRegistry()
     for tool in tools or []:
         plain = _as_plain_dict(tool)
+        if isinstance(plain, dict) and plain.get("type") == "namespace":
+            namespace = plain.get("name")
+            inner_tools = plain.get("tools")
+            if not isinstance(inner_tools, list):
+                raise HTTPException(
+                    status_code=400, detail="Namespace 'tools' must be an array."
+                )
+            for inner in inner_tools:
+                inner = _as_plain_dict(inner)
+                if (
+                    not namespace
+                    or not isinstance(inner, dict)
+                    or inner.get("type") != "function"
+                ):
+                    continue
+                chat_tool = _response_tool_to_chat_tool(inner)
+                function = dict(chat_tool.get("function") or {})
+                inner_name = function.get("name")
+                if not inner_name:
+                    continue
+                function["name"] = registry.register(inner_name, "function", namespace)
+                chat_tools.append({**chat_tool, "function": function})
+            continue
         chat_tool = _response_tool_to_chat_tool(plain)
         if chat_tool is None:
             continue
@@ -972,7 +1107,7 @@ def _response_tool_registry(
         function = chat_tool.get("function", {})
         name = function.get("name")
         if name:
-            registry[name] = (plain or {}).get("type", "function")
+            registry.register(name, plain.get("type", "function"))
     return chat_tools, registry
 
 
@@ -1015,7 +1150,7 @@ def _tool_call_to_response_item(
         "id": f"fc_{uuid.uuid4().hex}",
         "type": "function_call",
         "call_id": call_id,
-        "name": name,
+        **_response_function_call_name(name, registry),
         "arguments": arguments,
         "status": "completed",
     }

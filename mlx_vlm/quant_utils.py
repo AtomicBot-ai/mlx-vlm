@@ -19,6 +19,33 @@ QUANTIZATION_MODE_DEFAULTS = {
 }
 
 
+def _quantization_path_aliases(
+    path: str, model: Optional[nn.Module] = None
+) -> Tuple[str, ...]:
+    """Return checkpoint quantization keys that may refer to a module path."""
+    aliases = [path]
+    if path.startswith("language_model."):
+        aliases.append(path[len("language_model.") :])
+
+    model_aliases = getattr(model, "quantization_path_aliases", None)
+    if callable(model_aliases):
+        aliases.extend(model_aliases(path))
+
+    return tuple(dict.fromkeys(aliases))
+
+
+def _quantization_for_module_path(
+    quantization: dict, path: str, model: Optional[nn.Module] = None
+) -> Optional[dict]:
+    for alias in _quantization_path_aliases(path, model):
+        value = quantization.get(alias)
+        if isinstance(value, dict):
+            return value
+        if value is False:
+            return {}
+    return None
+
+
 def get_quantization_params(
     group_size: Optional[int],
     bits: Optional[int],
@@ -196,8 +223,13 @@ def quantize_model(
         class_predicate=lambda path, module: requantize.get(path)
         or (hasattr(module, "to_quantized") and wrapped_predicate(path, module)),
     )
-    # support hf model tree #957
-    quantized_config["quantization_config"] = quantized_config["quantization"]
+    # MiniMax reads the expert layout before loading the MLX layer settings.
+    # Only copy layout hints, since a source quant_method triggers reconversion.
+    metadata = quantized_config.get("quantization_config") or {}
+    quantized_config["quantization_config"] = dict(quantized_config["quantization"])
+    for key in ("moe_quant_algo", "moe_quant_format"):
+        if key in metadata:
+            quantized_config["quantization_config"][key] = metadata[key]
 
     bpw = compute_bits_per_weight(model)
     print(f"[INFO] Quantized model with {bpw:.3f} bits per weight.")

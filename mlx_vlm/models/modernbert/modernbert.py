@@ -55,15 +55,32 @@ class ModernBertAttention(nn.Module):
             config.hidden_size, config.hidden_size, bias=config.attention_bias
         )
 
-    def __call__(self, hidden_states, global_mask=None, sliding_mask=None):
+    def __call__(
+        self, hidden_states, global_mask=None, sliding_mask=None, position_ids=None
+    ):
         bs = hidden_states.shape[0]
         qkv = self.Wqkv(hidden_states)
         qkv = mx.reshape(qkv, (bs, -1, 3, self.num_heads, self.head_dim))
         qkv = mx.transpose(qkv, [0, 3, 2, 1, 4])
         q, k, v = mx.split(qkv, 3, axis=2)
         q, k, v = q.squeeze(2), k.squeeze(2), v.squeeze(2)
-        q = self.rotary_emb(q)
-        k = self.rotary_emb(k)
+        if position_ids is None:
+            q = self.rotary_emb(q)
+            k = self.rotary_emb(k)
+        else:
+            freqs = self.rotary_emb.base ** (
+                -mx.arange(0, self.head_dim, 2, dtype=mx.float32) / self.head_dim
+            )
+            angles = position_ids[:, None, :, None] * freqs
+            cos, sin = mx.cos(angles).astype(q.dtype), mx.sin(angles).astype(q.dtype)
+
+            def rotate(x):
+                first, second = mx.split(x, 2, axis=-1)
+                return mx.concatenate(
+                    [first * cos - second * sin, second * cos + first * sin], axis=-1
+                )
+
+            q, k = rotate(q), rotate(k)
         mask = sliding_mask if self.local else global_mask
         out = scaled_dot_product_attention(q, k, v, None, self.scale, mask)
         out = mx.transpose(out, [0, 2, 1, 3])
@@ -86,9 +103,11 @@ class ModernBertEncoderLayer(nn.Module):
         )
         self.mlp = ModernBertMLP(config)
 
-    def __call__(self, hidden_states, global_mask=None, sliding_mask=None):
+    def __call__(
+        self, hidden_states, global_mask=None, sliding_mask=None, position_ids=None
+    ):
         hidden_states = hidden_states + self.attn(
-            self.attn_norm(hidden_states), global_mask, sliding_mask
+            self.attn_norm(hidden_states), global_mask, sliding_mask, position_ids
         )
         hidden_states = hidden_states + self.mlp(self.mlp_norm(hidden_states))
         return hidden_states

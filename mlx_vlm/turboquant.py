@@ -92,7 +92,9 @@ def _mse_score_tiled_kernel(repeat_count: int):
         "        auto token_count = norms_shape[2];",
         "        auto kv_heads = norms_shape[1];",
         "        auto num_tok_tiles = (token_count + TokTileSize - 1) / TokTileSize;",
-        "        auto bh = n / num_tok_tiles;",
+        "        auto query_tiles = (RepeatCount + QueryTileSize - 1) / QueryTileSize;",
+        "        auto bh = n / (num_tok_tiles * query_tiles);",
+        "        auto q_start = ((n / num_tok_tiles) % query_tiles) * QueryTileSize;",
         "        auto tok_tile = n % num_tok_tiles;",
         "        int t_start = tok_tile * TokTileSize;",
         "        int t_end = min(t_start + TokTileSize, (int)token_count);",
@@ -108,7 +110,7 @@ def _mse_score_tiled_kernel(repeat_count: int):
         lines += [
             f"        float qr_{r}[DimsPerLane];",
             f"        for (int i = 0, d = lane; i < DimsPerLane; i++, d += 32)",
-            f"            qr_{r}[i] = (d < Dim) ? static_cast<float>(q_base[{r} * Dim + d]) : 0.0f;",
+            f"            qr_{r}[i] = (d < Dim && q_start + {r} < RepeatCount) ? static_cast<float>(q_base[(q_start + {r}) * Dim + d]) : 0.0f;",
         ]
 
     lines += [
@@ -157,7 +159,7 @@ def _mse_score_tiled_kernel(repeat_count: int):
     ]
     for r in range(repeat_count):
         lines += [
-            f"                out[(bh * RepeatCount + {r}) * token_count + t] = kn * s_{r};",
+            f"                if (q_start + {r} < RepeatCount) out[(bh * RepeatCount + q_start + {r}) * token_count + t] = kn * s_{r};",
         ]
     lines += [
         "            }",
@@ -999,8 +1001,11 @@ def _mse_scores_weighted_rot_sum_repeat_kernel(repeat_count: int):
         "        auto token_count = norms_shape[2];",
         "        auto kv_heads = norms_shape[1];",
         "        auto repeat_count = scores_shape[2];",
-        "        auto b = n / kv_heads;",
-        "        auto h = n % kv_heads;",
+        "        auto query_tiles = (repeat_count + QueryTileSize - 1) / QueryTileSize;",
+        "        auto bh = n / query_tiles;",
+        "        auto q_start = (n % query_tiles) * QueryTileSize;",
+        "        auto b = bh / kv_heads;",
+        "        auto h = bh % kv_heads;",
         "",
         "        auto scores_base = scores + ((b * kv_heads + h) * repeat_count) * token_count;",
         "        auto norms_ptr = norms + (b * kv_heads + h) * token_count;",
@@ -1014,7 +1019,7 @@ def _mse_scores_weighted_rot_sum_repeat_kernel(repeat_count: int):
     ]
     for r in range(repeat_count):
         lines.append(
-            f"        float max_score_{r} = static_cast<float>(max_base[{r}]);"
+            f"        float max_score_{r} = q_start + {r} < repeat_count ? static_cast<float>(max_base[q_start + {r}]) : 0.0f;"
         )
         lines.append(f"        float acc_{r} = 0.0f;")
     lines += [
@@ -1032,7 +1037,7 @@ def _mse_scores_weighted_rot_sum_repeat_kernel(repeat_count: int):
     ]
     for r in range(repeat_count):
         lines.append(
-            f"            float weight_{r} = exp(static_cast<float>(scores_base[{r} * token_count + t]) - max_score_{r});"
+            f"            float weight_{r} = q_start + {r} < repeat_count ? exp(static_cast<float>(scores_base[(q_start + {r}) * token_count + t]) - max_score_{r}) : 0.0f;"
         )
         lines.append(f"            acc_{r} += weight_{r} * norm * code;")
     lines += [
@@ -1047,7 +1052,7 @@ def _mse_scores_weighted_rot_sum_repeat_kernel(repeat_count: int):
     ]
     for r in range(repeat_count):
         lines.append(
-            f"            out[((b * kv_heads + h) * repeat_count + {r}) * Dim + dim_idx] = acc_sum_{r};"
+            f"            if (q_start + {r} < repeat_count) out[((b * kv_heads + h) * repeat_count + q_start + {r}) * Dim + dim_idx] = acc_sum_{r};"
         )
     lines += [
         "        }",
@@ -1081,7 +1086,9 @@ def _metal_mse_score(
     dims_per_lane = (D + 31) // 32
 
     # Tiled kernel: preload queries into registers, loop over token tiles.
-    tiled_kernel = _mse_score_tiled_kernel(R)
+    # Bound register usage independently of GQA ratio and folded prefill rows.
+    query_tile = min(R, 4)
+    tiled_kernel = _mse_score_tiled_kernel(query_tile)
     if tiled_kernel is not None:
         tok_tile_size = 64
         num_tok_tiles = (T + tok_tile_size - 1) // tok_tile_size
@@ -1093,9 +1100,10 @@ def _metal_mse_score(
                 ("Bits", bits),
                 ("PackedWidth", state.indices.shape[-1]),
                 ("RepeatCount", R),
+                ("QueryTileSize", query_tile),
                 ("TokTileSize", tok_tile_size),
             ],
-            grid=(32, 1, B * H * num_tok_tiles),
+            grid=(32, 1, B * H * num_tok_tiles * ((R + query_tile - 1) // query_tile)),
             threadgroup=(32, 1, 1),
             output_shapes=[(B, H, R, T)],
             output_dtypes=[mx.float32],
@@ -1512,7 +1520,8 @@ def _metal_mse_weighted_sum_sum_from_scores(
     if R <= 1:
         return None
 
-    kernel = _mse_scores_weighted_rot_sum_repeat_kernel(R)
+    query_tile = min(R, 4)
+    kernel = _mse_scores_weighted_rot_sum_repeat_kernel(query_tile)
     if kernel is None:
         return None
 
@@ -1530,8 +1539,9 @@ def _metal_mse_weighted_sum_sum_from_scores(
             ("Dim", D),
             ("Bits", bits),
             ("PackedWidth", state.indices.shape[-1]),
+            ("QueryTileSize", query_tile),
         ],
-        grid=(32, D, B * H),
+        grid=(32, D, B * H * ((R + query_tile - 1) // query_tile)),
         threadgroup=(32, 1, 1),
         output_shapes=[(B, H, R, D)],
         output_dtypes=[mx.float32],
@@ -2306,7 +2316,13 @@ def _gen_unrolled_value(bits: int, n_elems: int, bit_off_var: str = "") -> str:
 
 
 @lru_cache(maxsize=None)
-def _fused_mse_decode_kernel(key_bits: int, val_bits: int, dim: int = 256):
+def _fused_mse_decode_kernel(
+    key_bits: int,
+    val_bits: int,
+    dim: int = 256,
+    masked: bool = False,
+    sinks: bool = False,
+):
     """Fused MSE decode: 32 simdgroups × 32 lanes, online softmax + weighted sum."""
     if not _metal_available() or key_bits <= 0 or val_bits <= 0:
         return None
@@ -2336,7 +2352,7 @@ def _fused_mse_decode_kernel(key_bits: int, val_bits: int, dim: int = 256):
 
         auto token_count = key_norms_shape[2];
         auto kv_heads = key_norms_shape[1];
-        auto bh = bqh / RepeatCount;  // map q_head -> kv_head
+        auto bh = bqh / RepeatCount;  // repeat axis may include query rows
 
         auto k_nm = key_norms + bh * token_count;
         auto k_pk = key_packed + bh * token_count * KPackedWidth;
@@ -2375,6 +2391,10 @@ def _fused_mse_decode_kernel(key_bits: int, val_bits: int, dim: int = 256):
             auto kb = (const device uint8_t*)(k_pk + t * KPackedWidth) + k_byte_base;
             U score = {_gen_unrolled_score(key_bits, elems_per_lane, "k_bit_off" if (elems_per_lane * key_bits) % 8 else "")};
             score = simd_sum(score) * kn;
+            {"score += mask[bqh * token_count + t];" if masked else ""}
+            // Masked tokens contribute neither mass nor values. In particular,
+            // avoid exp(-inf - -inf) for entirely masked simdgroups.
+            {"if (score == -INFINITY) continue;" if masked else ""}
 
             // Online softmax
             auto vb = (const device uint8_t*)(v_pk + t * VPackedWidth) + v_byte_base;
@@ -2401,11 +2421,13 @@ def _fused_mse_decode_kernel(key_bits: int, val_bits: int, dim: int = 256):
         // 2. Reduce max and sum across all simdgroups
         U sg_max = max_scores[simd_lid];
         U new_max = simd_max(sg_max);
-        U factor = fast::exp(sg_max - new_max);
+        {"new_max = max(new_max, sink_logits[bqh]);" if sinks else ""}
+        U factor = {"sg_max == -INFINITY ? 0 : " if masked else ""}fast::exp(sg_max - new_max);
         U total_sum = simd_sum(sum_exp_scores[simd_lid] * factor);
+        {"total_sum += fast::exp(sink_logits[bqh] - new_max);" if sinks else ""}
 
         // 3. Rescale this simdgroup's factor for the global max
-        U my_factor = fast::exp(max_score - new_max);
+        U my_factor = {"max_score == -INFINITY ? 0 : " if masked else ""}fast::exp(max_score - new_max);
 
         // 4. Transpose-reduce outputs through shared memory
         for (int i = 0; i < v_per_thread; i++) {{
@@ -2425,7 +2447,7 @@ def _fused_mse_decode_kernel(key_bits: int, val_bits: int, dim: int = 256):
     """
 
     return mx.fast.metal_kernel(
-        name=f"turboquant_fused_mse_sdpa_k{key_bits}_v{val_bits}_d{dim}",
+        name=f"turboquant_fused_mse_sdpa_k{key_bits}_v{val_bits}_d{dim}_m{int(masked)}_s{int(sinks)}",
         input_names=[
             "queries",
             "key_norms",
@@ -2434,7 +2456,9 @@ def _fused_mse_decode_kernel(key_bits: int, val_bits: int, dim: int = 256):
             "val_norms",
             "val_packed",
             "val_codebook",
-        ],
+        ]
+        + (["mask"] if masked else [])
+        + (["sink_logits"] if sinks else []),
         output_names=["out"],
         source=source,
     )
@@ -5413,13 +5437,88 @@ class _TurboQuantAttentionMixin:
                 return mx.where(causal_mask, scores, mx.finfo(scores.dtype).min)
             raise ValueError(f"Unsupported TurboQuant attention mask: {mask}")
 
-        mask_chunk = mask[..., q_start:q_end, k_start:k_end]
-        if mask_chunk.ndim == scores.ndim - 1:
-            mask_chunk = mx.expand_dims(mask_chunk, axis=2)
+        from .models.base import align_attention_mask_to_scores
+
+        query_slice = slice(None) if mask.shape[-2] == 1 else slice(q_start, q_end)
+        mask_chunk = mask[..., query_slice, k_start:k_end]
+        mask_chunk = align_attention_mask_to_scores(mask_chunk, scores)
 
         if mask_chunk.dtype == mx.bool_:
             return mx.where(mask_chunk, scores, mx.finfo(scores.dtype).min)
         return scores + mask_chunk
+
+    def _fused_mse_attention(self, queries, keys, values, scale, mask, sinks):
+        """Packed MSE attention for short contexts, including padded batches."""
+        from .models.base import _attention_sink_logits, align_attention_mask_to_scores
+
+        B, H, L, D = queries.shape
+        if (
+            not isinstance(self.key_codec, _TurboQuantMSECodec)
+            or not isinstance(self.value_codec, _TurboQuantMSECodec)
+            or not isinstance(keys, TurboQuantMSEState)
+            or not isinstance(values, TurboQuantMSEState)
+            or D != self.value_codec.dim
+            or D > 256
+            or not 0
+            < _state_length(keys)
+            <= min(
+                2048,
+                self.decode_key_chunk_size if L == 1 else self.prefill_key_chunk_size,
+            )
+        ):
+            return None
+        T = _state_length(keys)
+        Hkv = keys.norms.shape[1]
+        R = H // Hkv
+        kernel = _fused_mse_decode_kernel(
+            int(self.key_codec.bits),
+            int(self.value_codec.bits),
+            D,
+            masked=mask is not None,
+            sinks=sinks is not None,
+        )
+        if kernel is None:
+            return None
+        q_rot = self.key_codec.prepare_queries(
+            (queries * scale).reshape(B, Hkv, R * L, D)
+        )
+        inputs = [
+            q_rot,
+            keys.norms,
+            keys.indices,
+            self.key_codec.codebook,
+            values.norms,
+            values.indices,
+            self.value_codec.codebook,
+        ]
+        if mask is not None:
+            if isinstance(mask, str):
+                if mask != "causal":
+                    return None
+                mask = mx.arange(T)[None, :] <= mx.arange(T - L, T)[:, None]
+            if mask.dtype == mx.bool_:
+                mask = mx.where(mask, 0.0, -mx.inf)
+            shape = (B, Hkv, R, L, T)
+            # The view is only a shape carrier for shared GQA mask alignment.
+            shape_ref = mx.broadcast_to(mx.array(0), shape)
+            mask = align_attention_mask_to_scores(mask, shape_ref)
+            inputs.append(mx.broadcast_to(mask, shape).astype(mx.float32))
+        if sinks is not None:
+            inputs.append(_attention_sink_logits(sinks, queries).astype(mx.float32))
+        out = kernel(
+            inputs=inputs,
+            template=[
+                ("Dim", D),
+                ("RepeatCount", R * L),
+                ("KPackedWidth", keys.indices.shape[-1]),
+                ("VPackedWidth", values.indices.shape[-1]),
+            ],
+            grid=(B * H * L * 1024, 1, 1),
+            threadgroup=(1024, 1, 1),
+            output_shapes=[(B, H, L, D)],
+            output_dtypes=[mx.float32],
+        )[0]
+        return self.value_codec._rotate_inverse(out).astype(queries.dtype)
 
     def quantized_attention(
         self,
@@ -5428,11 +5527,20 @@ class _TurboQuantAttentionMixin:
         values_state=None,
         scale: float = 1.0,
         mask: Optional[mx.array] = None,
+        sinks: Optional[mx.array] = None,
     ) -> mx.array:
+        from .models.base import _attention_sink_logits
+
         if keys_state is None or values_state is None:
             keys_state, values_state = self._attention_states()
         keys_state = self._unwrap(keys_state)
         values_state = self._unwrap(values_state)
+
+        fused = self._fused_mse_attention(
+            queries, keys_state, values_state, scale, mask, sinks
+        )
+        if fused is not None:
+            return fused
 
         B, n_q_heads, L, D = queries.shape
         n_kv_heads = (
@@ -5441,6 +5549,12 @@ class _TurboQuantAttentionMixin:
             else keys_state.norms.shape[1]
         )
         n_repeats = n_q_heads // n_kv_heads
+        if sinks is not None:
+            sinks = (
+                _attention_sink_logits(sinks, queries)
+                .reshape(B, n_kv_heads, n_repeats, L)
+                .astype(mx.float32)
+            )
 
         grouped_queries = (queries * scale).reshape(
             B,
@@ -5461,7 +5575,12 @@ class _TurboQuantAttentionMixin:
         for q_start in range(0, L, query_block_size):
             q_end = min(L, q_start + query_block_size)
             q_block = grouped_queries[..., q_start:q_end, :]
-            prepared_queries = self.key_codec.prepare_queries(q_block)
+            # Fold the query rows into the repeat axis so existing packed-state
+            # score/value kernels serve prefill as well as single-token decode.
+            query_count = q_end - q_start
+            prepared_queries = self.key_codec.prepare_queries(
+                q_block.reshape(B, n_kv_heads, n_repeats * query_count, 1, D)
+            )
 
             output = mx.zeros(
                 (B, n_kv_heads, n_repeats, q_end - q_start, value_dim),
@@ -5476,6 +5595,11 @@ class _TurboQuantAttentionMixin:
                 -float("inf"),
                 dtype=mx.float32,
             )
+            if sinks is not None:
+                # Initialize online softmax with the zero-value sink, once per
+                # query rather than once per key chunk.
+                max_score = sinks[..., q_start:q_end]
+                normalizer = mx.ones_like(max_score)
 
             for k_start in range(0, total_tokens, key_chunk_size):
                 k_end = min(total_tokens, k_start + key_chunk_size)
@@ -5483,6 +5607,9 @@ class _TurboQuantAttentionMixin:
                 value_chunk = _slice_state_range(values_state, k_start, k_end)
 
                 scores = self.key_codec.score_prepared(prepared_queries, key_chunk)
+                scores = scores.reshape(
+                    B, n_kv_heads, n_repeats, query_count, k_end - k_start
+                )
                 scores = self._apply_attention_mask(
                     scores,
                     mask,
@@ -5493,10 +5620,21 @@ class _TurboQuantAttentionMixin:
                     L,
                     total_tokens,
                 )
+                if sinks is not None:
+                    # A fully masked chunk has zero weight against a finite sink.
+                    scores = mx.maximum(scores, mx.finfo(scores.dtype).min)
 
                 chunk_output, chunk_denom, chunk_max = (
-                    self.value_codec.weighted_sum_stats_from_scores(scores, value_chunk)
+                    self.value_codec.weighted_sum_stats_from_scores(
+                        scores.reshape(
+                            B, n_kv_heads, n_repeats * query_count, 1, k_end - k_start
+                        ),
+                        value_chunk,
+                    )
                 )
+                chunk_output = chunk_output.reshape(output.shape)
+                chunk_denom = chunk_denom.reshape(normalizer.shape)
+                chunk_max = chunk_max.reshape(max_score.shape)
                 new_max = mx.maximum(max_score, chunk_max)
                 prev_scale = mx.exp(max_score - new_max)
                 chunk_scale = mx.exp(chunk_max - new_max)
@@ -5507,10 +5645,10 @@ class _TurboQuantAttentionMixin:
                 )
                 normalizer = normalizer * prev_scale + chunk_denom * chunk_scale
                 max_score = new_max
+                # Bound score/value temporaries to a single key chunk.
                 mx.eval(output, normalizer, max_score)
 
             outputs.append(output / mx.maximum(normalizer[..., None], _EPS))
-            mx.eval(outputs[-1])
 
         output = mx.concatenate(outputs, axis=3)
         output = output.reshape(B, n_q_heads, L, value_dim)

@@ -27,6 +27,7 @@ def check_array_shape(arr):
         return False
 
 
+@mx.compile
 def apply_rotary_pos_emb_vision(tensor, freqs) -> mx.array:
     orig_dtype = tensor.dtype
 
@@ -84,17 +85,9 @@ class PatchEmbed(nn.Module):
         )
 
     def __call__(self, hidden_states: mx.array) -> mx.array:
-        hidden_states = hidden_states.reshape(
-            -1,
-            self.in_channels,
-            self.temporal_patch_size,
-            self.patch_size,
-            self.patch_size,
-        ).moveaxis(1, 4)
-
-        hidden_states = self.proj(hidden_states)
-        hidden_states = hidden_states.reshape(-1, self.hidden_size)
-        return hidden_states
+        # stride == kernel, so the Conv3d is a matmul over the flattened patch.
+        weight = self.proj.weight.moveaxis(4, 1).reshape(self.hidden_size, -1)
+        return hidden_states.reshape(-1, weight.shape[1]) @ weight.T + self.proj.bias
 
 
 class PatchMerger(nn.Module):
@@ -199,6 +192,10 @@ class VisionModel(nn.Module):
             "qwen3_5_moe_vision",
             "qwen4_exp",
             "qwen4_exp_vision",
+            "qwen4",
+            "qwen4_vision",
+            "qwen4_moe",
+            "qwen4_moe_vision",
         ]:
             raise ValueError(f"Unsupported model type: {self.model_type}")
 
@@ -434,7 +431,16 @@ class VisionModel(nn.Module):
                 #   [out_channels, in_channels, kH, KW]
                 # MLX conv2d expects the weight be of shape:
                 #   [out_channels, kH, KW, in_channels]
-                if check_array_shape(v):
+                if v.ndim == 2:
+                    c = self.config
+                    sanitized_weights[k] = v.reshape(
+                        c.hidden_size,
+                        c.in_channels,
+                        c.temporal_patch_size,
+                        c.patch_size,
+                        c.patch_size,
+                    ).transpose(0, 2, 3, 4, 1)
+                elif check_array_shape(v):
                     sanitized_weights[k] = v
                 else:
                     sanitized_weights[k] = v.transpose(0, 2, 3, 4, 1)

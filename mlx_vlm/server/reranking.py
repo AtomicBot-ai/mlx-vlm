@@ -404,9 +404,14 @@ def register_routes(app, deps):
                 model, processor, config = get_cached_model(
                     model_id, model_kind="reranker"
                 )
-                return score_documents(
-                    model, processor, config, query, documents, instruction
-                )
+                try:
+                    return score_documents(
+                        model, processor, config, query, documents, instruction
+                    )
+                finally:
+                    # Variable-length inputs leave buffers that are rarely
+                    # reusable, so the MLX cache would otherwise grow unbounded.
+                    mx.clear_cache()
 
             scores, prompt_tokens = await asyncio.to_thread(_work)
         except ValueError as exc:

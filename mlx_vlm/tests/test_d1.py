@@ -3,13 +3,16 @@ readouts, and a tiny random-weight model end to end. Real checkpoints run when
 D1_PATH (d1-2B) or D1_OMNI_PATH (d1-omni-2B) name a local copy."""
 
 import copy
+import gc
 import io
 import json
 import math
 import os
 import wave
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import mlx.core as mx
 import numpy as np
@@ -133,6 +136,67 @@ def d1_tokenizer(tokenizer, numbers=True):
         1,
     )
     return tok
+
+
+class _CacheTokenizer:
+    __slots__ = ("base", "calls")
+
+    def __init__(self, base):
+        self.base = base
+        self.calls = 0
+
+    @property
+    def all_special_tokens(self):
+        return [f"<{self.base}>"]
+
+    def encode(self, text, add_special_tokens=False):
+        self.calls += 1
+        return [self.base + ord(text.strip())]
+
+
+class _EqualCacheTokenizer(_CacheTokenizer):
+    # Equal and unhashable, but the vocabulary is specific to each instance.
+    def __eq__(self, other):
+        return isinstance(other, _EqualCacheTokenizer)
+
+
+def _exercise_tokenizer_cache(tok):
+    base = tok.base
+    assert prompt.aliases(tok, ["A"]) == [("A", base + ord("A"))]
+    assert prompt.plain(tok, f"<{base}>") == f"<{prompt.BREAK}{base}>"
+    grid = Grid(0, 1, 2)
+    ids = (base + ord("0"), base + ord("1"))
+    assert prompt.number_ids(tok, grid) == ((ids[0],), (ids[1],))
+    assert prompt.readout_table(tok, prompt.Number("", grid, 1))[0] == ids
+
+
+def test_repeated_loads_release_tokenizers_and_keep_live_cache_hits():
+    active = _EqualCacheTokenizer(100)
+    _exercise_tokenizer_cache(active)
+    calls = active.calls
+    retired = []
+    for base in range(200, 220):
+        tok = _EqualCacheTokenizer(base)
+        _exercise_tokenizer_cache(tok)
+        retired.append(weakref.ref(tok))
+        del tok
+    gc.collect()
+    _exercise_tokenizer_cache(active)
+    assert active.calls == calls
+    assert all(ref() is None for ref in retired)
+
+
+def test_reused_tokenizer_id_cannot_return_a_retired_vocabulary(monkeypatch):
+    monkeypatch.setattr(prompt, "id", lambda _: 123, raising=False)
+    old = _EqualCacheTokenizer(10)
+    _exercise_tokenizer_cache(old)
+    del old
+    gc.collect()
+    _exercise_tokenizer_cache(_EqualCacheTokenizer(20))
+
+
+def test_tokenizer_without_weakref_support():
+    _exercise_tokenizer_cache(_CacheTokenizer(30))
 
 
 def test_tokenizer_writes_what_the_readouts_need(tokenizer):
@@ -386,7 +450,8 @@ def test_tiny_model_answers_every_type(tiny_model):
     # each group repeats the state
     assert alone["usage"]["input_tokens"] > out["usage"]["input_tokens"]
     batch = tiny_model.system_one_batch([(TICKET, QUESTIONS), (INVOICE, VALUES)])
-    assert batch[0]["answers"] == tiny_model.system_one(TICKET, QUESTIONS)["answers"]
+    single = tiny_model.system_one(TICKET, QUESTIONS)["answers"]
+    assert_nested_close(batch[0]["answers"], single)
     with pytest.raises(ValueError, match="score_readout"):
         tiny_model.system_one(TICKET, QUESTIONS, score_readout="mode")
     with pytest.raises(ValueError, match="'oops'"):
@@ -439,7 +504,7 @@ def test_tiny_model_refuses_generation(tiny_model):
 def test_decide_cli(tiny_model, monkeypatch, tmp_path, capsys):
     from mlx_vlm import decide
 
-    monkeypatch.setattr(decide, "load", lambda _: (tiny_model, None))
+    monkeypatch.setattr(decide, "load", Mock(return_value=(tiny_model, None)))
     state = tmp_path / "state.json"
     state.write_text(json.dumps({"note": TICKET}))
     refund = json.dumps({"refund": QUESTIONS["refund"]})
@@ -593,7 +658,7 @@ def test_tiny_model_serves_decisions_over_http(tiny_model, monkeypatch):
     import mlx_vlm.server as server
 
     monkeypatch.setattr(server.runtime, "model_cache", server.ModelCacheRegistry())
-    monkeypatch.setattr("mlx_vlm.utils.load", lambda _: (tiny_model, None))
+    monkeypatch.setattr("mlx_vlm.utils.load", Mock(return_value=(tiny_model, None)))
     monkeypatch.setenv("MLX_VLM_PRELOAD_DECISION_MODEL", "d1-2B")
     with TestClient(server.app) as client:
         answered = client.post(
@@ -690,3 +755,151 @@ def test_d1_omni_2b_card_answers():
     assert out["answers"]["beeps"]["number"] == 3.0
     assert out["answers"]["speech"]["noul"] < 0.5
     assert out["usage"]["input_tokens"] == 113
+
+
+def assert_nested_close(actual, expected):
+    if isinstance(expected, dict):
+        assert list(actual) == list(expected)
+        for key in expected:
+            assert_nested_close(actual[key], expected[key])
+    elif isinstance(expected, (list, tuple)):
+        assert len(actual) == len(expected)
+        for a, e in zip(actual, expected):
+            assert_nested_close(a, e)
+    elif isinstance(expected, float):
+        assert actual == pytest.approx(expected, abs=1e-4)
+    else:
+        assert actual == expected
+
+
+@pytest.mark.parametrize("set_size", [None, 1])
+@pytest.mark.parametrize("max_batch_size", [2, 64])
+def test_system_one_batch_matches_single_requests(
+    tiny_model, monkeypatch, set_size, max_batch_size
+):
+    from PIL import Image
+
+    monkeypatch.setattr(tiny_model.engine, "max_batch_size", max_batch_size)
+    requests = [
+        (TICKET, QUESTIONS),
+        (INVOICE, VALUES),
+        ("Short ticket asking for a refund.", {"refund": QUESTIONS["refund"]}),
+        (
+            "Another longer ticket describing a shipping delay and billing problem.",
+            {"team": QUESTIONS["team"], "urgency": QUESTIONS["urgency"]},
+        ),
+        (
+            None,
+            {
+                "count": {
+                    "type": "number",
+                    "instructions": "How many?",
+                    "range": [0, 4],
+                    "step": 1,
+                },
+                "where": {"type": "box", "instructions": "Where?"},
+                "all": {"type": "boxes", "instructions": "Every one.", "max": 2},
+            },
+            [Image.new("RGB", (20, 28), "red")],
+        ),
+    ]
+    batched = tiny_model.system_one_batch(requests, set_size=set_size)
+    singles = [
+        tiny_model.system_one(*request, set_size=set_size) for request in requests
+    ]
+    assert_nested_close(batched, singles)
+    assert tiny_model.system_one_batch([]) == []
+
+
+@pytest.mark.parametrize("token_budget,max_batch_size", [(64, 64), (65536, 2)])
+def test_system_one_batch_bounds_padding_and_restores_order(
+    tiny_model, monkeypatch, token_budget, max_batch_size
+):
+    forward = tiny_model.d1_hidden_batch
+    batches = []
+
+    def record(rows):
+        batches.append([len(row[0]) for row in rows])
+        return forward(rows)
+
+    monkeypatch.setattr(tiny_model, "d1_hidden_batch", record)
+    monkeypatch.setattr(tiny_model.engine, "max_batch_size", max_batch_size)
+    monkeypatch.setattr(tiny_model.engine, "token_budget", token_budget)
+    questions = {"refund": QUESTIONS["refund"]}
+    requests = [
+        (state, questions) for state in (TICKET, "Short.", TICKET * 10, "x", TICKET)
+    ]
+    batched = tiny_model.system_one_batch(requests)
+    assert len(batches) > 1
+    assert sum(map(len, batches)) == len(requests)
+    for lengths in batches:
+        assert len(lengths) <= max_batch_size
+        if len(lengths) > 1:
+            assert ((max(lengths) + 7) // 8) * 8 * len(lengths) <= token_budget
+            assert min(lengths) * 2 >= max(lengths)
+    singles = [tiny_model.system_one(*request) for request in requests]
+    assert_nested_close(batched, singles)
+
+
+@pytest.mark.parametrize("sandwich", [False, True])
+def test_chunked_sliding_attention_matches_dense(tiny_model, monkeypatch, sandwich):
+    from mlx_vlm.models.cache import create_causal_mask
+
+    layer = next(
+        layer
+        for layer in tiny_model.language_model.model.layers
+        if layer.layer_type == "sliding_attention"
+    )
+    monkeypatch.setattr(layer, "use_sandwich_norm", sandwich)
+    window = tiny_model.config.text_config.sliding_window
+    # Cross the 1024-query chunk boundary with a partial final chunk.
+    x = mx.random.normal((2, 1031, tiny_model.config.text_config.hidden_size))
+    dense = layer(x, create_causal_mask(x.shape[1], window_size=window))
+    chunked = layer(x, sliding_window=window)
+    mx.eval(dense, chunked)
+    np.testing.assert_allclose(np.array(chunked), np.array(dense), atol=1e-4, rtol=1e-5)
+
+
+@pytest.mark.parametrize("window", [None, 1, 8, 32])
+def test_shared_chunked_attention(window):
+    from mlx_vlm.models.base import chunked_attention
+    from mlx_vlm.models.cache import create_causal_mask
+
+    q = mx.random.normal((2, 4, 25, 16))
+    k, v = [mx.random.normal((2, 2, 25, 16)) for _ in range(2)]
+    mask = create_causal_mask(25, window_size=window) if window is not None else None
+    dense = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.25, mask=mask)
+    chunked = chunked_attention(q, k, v, 0.25, 7, window_size=window)
+    np.testing.assert_allclose(np.array(chunked), np.array(dense), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("multiple_questions", [False, True])
+def test_padded_hidden_states_match_dense_rows(tiny_model, multiple_questions):
+    from mlx_vlm.models.cache import create_causal_mask
+
+    backbone = tiny_model.language_model.model
+    window = tiny_model.config.text_config.sliding_window
+    rows = []
+    for length in (19, 529):
+        state_len = length // 2
+        question = [-1] * state_len + [1] * (length - state_len)
+        if multiple_questions:
+            question[-5:] = [2] * 5
+        rows.append(([1] * length, state_len, question, ()))
+    batched = tiny_model.d1_hidden_batch(rows)
+    for b, (ids, state_len, question, _) in enumerate(rows):
+        pos, group = mx.arange(len(ids)), mx.array(question)
+        masks = {
+            "full_attention": (pos[:, None] < state_len)
+            | (pos[None, :] < state_len)
+            | (group[:, None] == group[None, :]),
+            "sliding_attention": create_causal_mask(len(ids), window_size=window),
+            "conv": None,
+        }
+        dense = backbone.embed_tokens(mx.array([ids]))
+        for layer in backbone.layers:
+            dense = layer(dense, masks[layer.layer_type])
+        dense = backbone.embedding_norm(dense)[0]
+        np.testing.assert_allclose(
+            np.array(batched[b, : len(ids)]), np.array(dense), atol=1e-4, rtol=1e-4
+        )

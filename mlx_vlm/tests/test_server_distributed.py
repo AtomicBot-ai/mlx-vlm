@@ -802,7 +802,10 @@ def test_worker_rejects_unstaged_paths_before_loading(cluster, monkeypatch):
     native.assert_not_called()
 
 
-def test_worker_uses_native_lazy_loader_before_sharding(cluster, monkeypatch):
+@pytest.mark.parametrize("metal_available", [True, False], ids=["metal", "cpu"])
+def test_worker_uses_native_lazy_loader_before_sharding(
+    cluster, monkeypatch, metal_available
+):
     import mlx.core as mx
 
     path = cluster.model_dir / "snapshot"
@@ -829,6 +832,14 @@ def test_worker_uses_native_lazy_loader_before_sharding(cluster, monkeypatch):
     monkeypatch.setattr(mx, "eval", evaluate)
     monkeypatch.setattr(mx, "clear_cache", lambda: None)
     monkeypatch.setattr(mx.distributed, "all_sum", lambda *a, **k: "barrier")
+    monkeypatch.setattr(mx.metal, "is_available", lambda: metal_available)
+    device_info = Mock(return_value={"max_recommended_working_set_size": 123})
+    set_wired_limit = Mock(side_effect=lambda n: calls.append(f"wire:{n}"))
+    if not metal_available:
+        device_info.side_effect = AssertionError("Metal device info queried on CPU")
+        set_wired_limit.side_effect = AssertionError("Memory wired on CPU")
+    monkeypatch.setattr(mx, "device_info", device_info)
+    monkeypatch.setattr(mx, "set_wired_limit", set_wired_limit)
     worker = DistributedWorker.__new__(DistributedWorker)
     worker.model_dir = cluster.model_dir
     worker.group = object()
@@ -845,7 +856,7 @@ def test_worker_uses_native_lazy_loader_before_sharding(cluster, monkeypatch):
         trust_remote_code=False,
         local_files_only=True,
     )
-    assert calls == [
+    assert calls == (["wire:123"] if metal_available else []) + [
         "load",
         "shard",
         "layer-parameters",
@@ -1921,8 +1932,11 @@ def test_worker_draft_failure_does_not_fall_back_to_ar(monkeypatch):
     assert gen.model is None
 
 
+@pytest.mark.parametrize("consent", [False, True])
 @pytest.mark.parametrize("explicit", [False, True])
-def test_local_generator_resolves_draft_settings_before_loading(monkeypatch, explicit):
+def test_local_generator_resolves_draft_settings_before_loading(
+    monkeypatch, explicit, consent
+):
     from mlx_vlm.speculative import drafters
 
     monkeypatch.setattr(runtime, "distributed_worker", None)
@@ -1938,6 +1952,11 @@ def test_local_generator_resolves_draft_settings_before_loading(monkeypatch, exp
     monkeypatch.setenv("MLX_VLM_DRAFT_MODEL", "env-draft")
     monkeypatch.setenv("MLX_VLM_DRAFT_KIND", "mtp")
     monkeypatch.setenv("MLX_VLM_DRAFT_BLOCK_SIZE", "6")
+    # The server's --trust-remote-code sets this; the drafter gets the same consent.
+    if consent:
+        monkeypatch.setenv("MLX_TRUST_REMOTE_CODE", "true")
+    else:
+        monkeypatch.delenv("MLX_TRUST_REMOTE_CODE", raising=False)
     options = server._app_module._draft_generator_options(None)
     path, kind = ("explicit-draft", "dflash") if explicit else ("env-draft", "mtp")
     assert options["draft_model_path"] == path
@@ -1959,7 +1978,7 @@ def test_local_generator_resolves_draft_settings_before_loading(monkeypatch, exp
     monkeypatch.setenv("MLX_VLM_DRAFT_KIND", "eagle3")
     monkeypatch.setenv("MLX_VLM_DRAFT_BLOCK_SIZE", "99")
     gen._initialize_model()
-    loader.assert_called_once_with(path, kind=kind)
+    loader.assert_called_once_with(path, kind=kind, trust_remote_code=consent)
     validate.assert_called_once_with(target, draft, kind)
     assert gen.draft_model is draft and gen.draft_kind == kind
     assert gen._effective_draft_block_size() == 6

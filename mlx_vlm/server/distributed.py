@@ -1267,6 +1267,12 @@ class DistributedWorker:
             raise ValueError(
                 "Distributed workers load only coordinator-staged checkpoints without adapters"
             )
+        # Wire memory before the shard is materialized. Without it, macOS compresses the
+        # unwired buffers of a large shard while it loads and kills the worker partway
+        # through (generation wires memory only after loading). The worker serves this
+        # model for its lifetime, so the limit is not restored afterwards.
+        if mx.metal.is_available():
+            mx.set_wired_limit(mx.device_info()["max_recommended_working_set_size"])
         # Retain native processor/config handling, including attach_processor.
         model, processor = load(
             str(path),

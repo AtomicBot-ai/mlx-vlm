@@ -16,6 +16,7 @@ VISION_KINDS: Tuple[str, ...] = ("image_generation", "image_edit")
 
 KV_SCHEMES: Tuple[str, ...] = ("uniform", "turboquant")
 DEFAULT_TOKEN_QUEUE_TIMEOUT = 600.0
+DEFAULT_EMBEDDING_IMAGE_BATCH_SIZE = 16
 
 logger = logging.getLogger("mlx_vlm.server")
 
@@ -204,6 +205,14 @@ KNOBS: Tuple[
         "Vision feature cache capacity.",
     ),
     (
+        "embedding_image_batch_size",
+        "int",
+        DEFAULT_EMBEDDING_IMAGE_BATCH_SIZE,
+        (),
+        None,
+        "Maximum images per embedding batch; must be positive.",
+    ),
+    (
         "min_pixels",
         "int_or_none",
         None,
@@ -238,6 +247,7 @@ _IMAGE_PIXEL_LIMITS: Tuple[str, ...] = ("min_pixels", "max_pixels")
 _LIVE_KNOBS: Tuple[str, ...] = (
     "max_kv_size",
     "token_queue_timeout",
+    "embedding_image_batch_size",
     *_IMAGE_PIXEL_LIMITS,
 )
 
@@ -292,6 +302,13 @@ def _env_int(name: str, default: Optional[int]) -> Optional[int]:
     return int(raw) if raw else default
 
 
+def positive_int(raw: Any) -> int:
+    value = int(raw)
+    if isinstance(raw, bool) or (isinstance(raw, float) and raw != value) or value < 1:
+        raise ValueError("expected a positive whole number")
+    return value
+
+
 def _env_token_queue_timeout() -> Optional[float]:
     raw = os.environ.get("MLX_VLM_TOKEN_QUEUE_TIMEOUT", "")
     if raw == "":
@@ -336,6 +353,7 @@ class RuntimeConfig:
     draft_model: Optional[str] = None
     draft_kind: Optional[str] = None
     vision_cache_size: int = 20
+    embedding_image_batch_size: int = DEFAULT_EMBEDDING_IMAGE_BATCH_SIZE
     min_pixels: Optional[int] = None
     max_pixels: Optional[int] = None
 
@@ -395,6 +413,12 @@ class RuntimeConfig:
             draft_model=os.environ.get("MLX_VLM_DRAFT_MODEL") or None,
             draft_kind=os.environ.get("MLX_VLM_DRAFT_KIND") or None,
             vision_cache_size=int(os.environ.get("MLX_VLM_VISION_CACHE_SIZE", "20")),
+            embedding_image_batch_size=positive_int(
+                os.environ.get(
+                    "MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE",
+                    DEFAULT_EMBEDDING_IMAGE_BATCH_SIZE,
+                )
+            ),
             min_pixels=_env_int("MLX_VLM_MIN_PIXELS", None),
             max_pixels=_env_int("MLX_VLM_MAX_PIXELS", None),
         )
@@ -464,6 +488,8 @@ class RuntimeConfig:
                         if name.startswith("apc_")
                         else _coerce(spec["type"], raw, spec.get("allowed"))
                     )
+                    if name == "embedding_image_batch_size":
+                        value = positive_int(raw)
                     if name in _IMAGE_PIXEL_LIMITS and value is not None:
                         if (
                             isinstance(raw, bool)
