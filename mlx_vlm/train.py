@@ -432,6 +432,8 @@ def _reward_functions(task, algorithm):
     """Names of built-in reward callbacks, when the algorithm ships any."""
     from importlib import import_module
 
+    if (task, algorithm) == ("vlm", "ppo"):
+        algorithm = "grpo"
     try:
         module = import_module(f"mlx_vlm.trainer.{task}.{algorithm}.rewards")
     except ImportError:
