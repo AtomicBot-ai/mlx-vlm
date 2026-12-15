@@ -646,12 +646,17 @@ with `--reward-functions first_reward,second_reward`, and weighted with
 
 ### Online PPO
 
-`algorithm="ppo"` (or `PPOTrainingArgs`) reuses the GRPO dataset, sampler,
-reward callbacks, completion scoring, and clipped objective. It adds what makes
-the clipping matter: each buffer of `gradient_accumulation_steps` rollouts is
-scored once by the sampling policy and replayed for `ppo_epochs` (default 2)
-optimizer updates, with ratios taken against those recorded log-probabilities.
-`iters` counts replayed steps, so `--epochs` multiplies by `ppo_epochs`.
+`algorithm="ppo"` (or `PPOTrainingArgs`) uses the GRPO dataset and reward
+callbacks. It records each generated token's log-probability under the sampler.
+Replay applies the same media mask, top-p, min-p, top-k and temperature settings
+to the updated policy before computing the clipped probability ratio.
+Use a positive temperature and allow multiple candidates for a policy gradient.
+
+Each buffer holds up to `gradient_accumulation_steps` rollouts. The trainer
+makes `ppo_epochs` passes (default 2) over the buffer, with one optimizer update
+per pass, including for a short buffer at the end of a dataset epoch.
+`--epochs` counts dataset passes. `--iters` counts microbatches including
+replays and can stop partway through a buffer. Completion counts include replays.
 
 There is no value head. With the default `group_size=1`, rewards are whitened
 across each rank's batch (`batch_size` defaults to 4 and needs at least two

@@ -2,21 +2,31 @@
 
 import mlx.core as mx
 
+from mlx_vlm.sample_utils import (
+    apply_min_p,
+    apply_top_k,
+    apply_top_p,
+    clamp_temperature,
+)
 from mlx_vlm.trainer.common.schedule import total_optimizer_updates
 from mlx_vlm.trainer.vlm.grpo import trainer as grpo
-from mlx_vlm.trainer.vlm.grpo.loss import completion_logps
 
 
-def record_old_logps(model, rollout, args):
-    """Freeze sampling-time scores so replayed epochs see real policy ratios."""
-    for sample in rollout["samples"]:
-        sample["old_logps"] = mx.stop_gradient(
-            completion_logps(
-                model, sample["batch"], sample["start"], args.logit_chunk_size
-            )
-        )
-        mx.eval(sample["old_logps"])
-    return rollout
+def sampling_logits(logps, args):
+    """Match make_sampler's filters and temperature on generation and replay."""
+    support = mx.stop_gradient(logps)
+    if args.temperature == 0:
+        best = mx.argmax(support, axis=-1, keepdims=True)
+        return mx.where(mx.arange(logps.shape[-1]) == best, 0.0, -mx.inf)
+    if args.top_p < 1:
+        support = apply_top_p(support, args.top_p)
+    if args.min_p:
+        support = apply_min_p(support, args.min_p)
+    if args.top_k:
+        support = apply_top_k(support, args.top_k)
+    # Differentiate the retained logits, never the discrete support selection.
+    masked = mx.where(mx.isfinite(support), logps, -mx.inf)
+    return masked * (1 / clamp_temperature(args.temperature))
 
 
 def replay_updates(iters, batches, accumulation, replays):
@@ -38,7 +48,14 @@ def make_task(model, args, processing_class=None, dataset_config=None, **options
         raise ValueError(
             "PPO with group_size=1 whitens rewards per rank; use at least 2 prompts per rank."
         )
-    task = grpo.make_task(model, args, processing_class, dataset_config, **options)
+    task = grpo.make_task(
+        model,
+        args,
+        processing_class,
+        dataset_config,
+        sampling_logits=lambda logps: sampling_logits(logps, args),
+        **options,
+    )
     rollouts = task.batches
 
     def batches(dataset, train=False, seed=None):
@@ -57,7 +74,7 @@ def make_task(model, args, processing_class=None, dataset_config=None, **options
                 size = min(window, count - start)
                 buffer = []
                 for index in range(size):
-                    rollout = record_old_logps(model, next(stream), args)
+                    rollout = next(stream)
                     rollout["flush"] = size < window and index == size - 1
                     if args.ppo_epochs > 1:
                         buffer.append(rollout)

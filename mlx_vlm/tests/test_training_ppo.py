@@ -7,6 +7,7 @@ from unittest.mock import patch
 import mlx.core as mx
 import mlx.optimizers as optim
 import pytest
+from mlx.utils import tree_flatten
 
 from mlx_vlm.tests.test_training_grpo import (
     TinyVLM,
@@ -18,7 +19,6 @@ from mlx_vlm.tests.test_training_grpo import (
 from mlx_vlm.train import parse_args, run
 from mlx_vlm.trainer import PPOTrainingArgs, Trainer
 from mlx_vlm.trainer.losses.grpo import grpo_objective
-from mlx_vlm.trainer.vlm.grpo.loss import completion_logps
 
 
 def settings(tmp_path, **kwargs):
@@ -26,6 +26,8 @@ def settings(tmp_path, **kwargs):
         max_seq_length=16,
         max_completion_length=4,
         batch_size=2,
+        top_k=0,
+        top_p=1.0,
         iters=4,
         steps_per_report=4,
         steps_per_save=4,
@@ -38,8 +40,14 @@ def settings(tmp_path, **kwargs):
 
 def patched_generation():
     generate, calls = sampled_stream()
+
+    def with_scores(*args, **kwargs):
+        # The generator returns normalized scores before sampling filters.
+        for token, _ in generate(*args, **kwargs):
+            yield token, mx.log(mx.array([1 / 7] * 7 + [0.0]))
+
     patcher = patch.object(
-        import_module("mlx_vlm.generate"), "generate_step", side_effect=generate
+        import_module("mlx_vlm.generate"), "generate_step", side_effect=with_scores
     )
     return patcher, calls
 
@@ -76,8 +84,8 @@ def test_rollout_buffer_replays_with_frozen_old_logps(tmp_path):
     assert replayed[0] is not replayed[1]
     assert len(calls) == 4  # 2 rollouts x 2 prompts x group_size 1
     for sample in replayed[0]["samples"]:
-        current = completion_logps(model, sample["batch"], sample["start"])
-        assert mx.allclose(sample["old_logps"], current).item()
+        assert sample["old_logps"].shape == (1, 2)
+        assert mx.allclose(mx.exp(sample["old_logps"]), mx.full((1, 2), 1 / 7)).item()
     # group_size=1 whitens rewards across the batch: yes/no -> +1/-1.
     advantages = [s["advantage"].item() for s in replayed[0]["samples"]]
     assert advantages == pytest.approx([1, -1], abs=1e-3)
@@ -164,6 +172,10 @@ def test_ppo_cli_epochs_count_replayed_rollouts(
             "16",
             "--max-completion-length",
             "4",
+            "--top-k",
+            "0",
+            "--top-p",
+            "1",
             "--output-path",
             str(tmp_path),
         ]
@@ -211,3 +223,78 @@ def test_partial_replay_stays_within_epoch_and_iteration_budget(tmp_path):
     assert len(calls) == 10
     assert metrics["optimizer_step"] == replay_updates(14, 5, 3, 3) == 6
     assert metrics["trained_completions"] == 28
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("temperature,clipped", [(0.8, True), (1.0, False)])
+def test_clipping_uses_the_sampling_distribution(
+    tmp_path, compiled, temperature, clipped
+):
+    model = TinyVLM()
+    model.projection.weight = mx.zeros_like(model.projection.weight)
+
+    def scores(p):
+        # Top-p keeps the first two candidates. The last ID is a media slot
+        # and must stay excluded even when it has the highest model logit.
+        return mx.log(mx.array([p, 0.99 - p] + [0.002] * 5 + [0.0]))
+
+    def generate(*args, **kwargs):
+        yield 0, scores(0.2)
+
+    model.projection.bias = scores(0.2)
+    model.projection.bias[7] = 2.0
+    args = settings(tmp_path, temperature=temperature, top_p=0.95, top_k=3)
+    trainer = Trainer(model, args, processing_class=Tokenizer(), prepared=True)
+    with patch.object(
+        import_module("mlx_vlm.generate"), "generate_step", side_effect=generate
+    ):
+        rollout = next(trainer.task.batches([row(), row()], train=True))
+    sample = rollout["samples"][0]
+    sample["advantage"] = mx.array([1.0])
+    rollout["samples"] = [sample]
+    expected = 1 / (1 + (0.79 / 0.2) ** (1 / temperature))
+    assert mx.exp(sample["old_logps"]).item() == pytest.approx(expected)
+    model.projection.bias = scores(0.238)
+    model.projection.bias[7] = 2.0
+    compute = trainer.task.value_and_grad_factory(model, compiled)
+    (loss, metrics), grads = compute(model, rollout)
+    # The raw ratio is 1.19. With temperature 0.8 the sampler ratio is 1.26.
+    assert loss.item() == pytest.approx(-1.2 if clipped else -1.19)
+    assert metrics["clip_ratio"].item() == int(clipped)
+    grad = grads["projection"]["bias"]
+    assert (grad == 0).all().item() == clipped
+    assert grad[7].item() == 0
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize(
+    "filter_args", [{"top_k": 1}, {"min_p": 0.9}, {"temperature": 0.0}]
+)
+def test_replayed_token_outside_support_has_zero_ratio_and_finite_kl(
+    tmp_path, compiled, filter_args
+):
+    model, reference = TinyVLM(), TinyVLM()
+    for policy in (model, reference):
+        policy.projection.weight = mx.zeros_like(policy.projection.weight)
+        policy.projection.bias = mx.zeros((8,))
+    # Token 0 was sampled before the update. Token 1 is now the only candidate.
+    model.projection.bias[1] = 2.0
+    trainer = Trainer(
+        model,
+        settings(tmp_path, beta=0.1, **filter_args),
+        processing_class=Tokenizer(),
+        reference_model=reference,
+        prepared=True,
+    )
+    sample = {
+        "batch": {"input_ids": mx.array([[1, 0]]), "attention_mask": mx.ones((1, 2))},
+        "start": 0,
+        "advantage": mx.array([1.0]),
+        "old_logps": mx.array([[0.0]]),
+    }
+    compute = trainer.task.value_and_grad_factory(model, compiled)
+    (loss, metrics), grads = compute(model, {"samples": [sample], "reward_metrics": {}})
+    # Only the raw-model KL contributes when the policy ratio is zero.
+    assert metrics["kl"].item() > 0
+    assert loss.item() == pytest.approx(0.1 * metrics["kl"].item())
+    assert all(mx.isfinite(g).all().item() for _, g in tree_flatten(grads))
