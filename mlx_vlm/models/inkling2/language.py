@@ -38,6 +38,10 @@ from ..inkling.language import (
 from ..switch_layers import SwitchGLU
 from .config import TextConfig, validate_sharding
 
+# Bound each dense bias/score tensor, independently of the prefill token budget.
+# Quantized attention can keep several such tensors alive during softmax.
+_ATTENTION_TILE_BYTES = 256 * 1024**2
+
 
 @mx.compile
 def l2_clip(x, threshold, scale=None):
@@ -468,21 +472,6 @@ class Attention(nn.Module):
                 k, v = kv._temporal_order(k), kv._temporal_order(v)
             elif isinstance(kv, BatchRotatingKVCache) and kv.rotated:
                 k, v = mx.roll(k, -kv._idx, axis=2), mx.roll(v, -kv._idx, axis=2)
-        size = kv_sequence_length(k)
-        packed = not isinstance(k, mx.array)
-        # The mask kernel only reads this view's sequence dimension.
-        shape_ref = mx.broadcast_to(q[:1, :1, :1, :1], (1, 1, size, 1)) if packed else k
-        padding = getattr(kv, "left_padding", None)
-        mask = banded_additive_mask(
-            r,
-            self.rel_proj.astype(x.dtype),
-            size - length,
-            size,
-            self.sliding,
-            self.rel_extent,
-            left_padding=padding,
-            shape_ref=shape_ref,
-        )
         # A query-dependent sink is represented by a zero K/V and its own logit.
         # Keep this tiny projection's original width: splitting its 48 output
         # rows changes the prefill GEMM reduction and hence BF16 rounding.
@@ -490,24 +479,7 @@ class Attention(nn.Module):
         if self.sharding_group is not None:
             sinks = sinks[..., self.head_start : self.head_start + self.n_heads]
         sinks = sinks.transpose(0, 2, 1)[..., None]
-        if packed:
-            out = scaled_dot_product_attention(
-                q, k, v, cache=kv, scale=self.head_dim**-0.5, mask=mask, sinks=sinks
-            )
-        else:
-            mask = mx.concatenate([mask, sinks], axis=-1)
-            if isinstance(kv, AttentionSinkKVCache):
-                k, v = kv.with_sink(size)
-            else:
-                k = mx.concatenate(
-                    [k, mx.zeros((b, self.n_kv, 1, self.head_dim), k.dtype)], axis=2
-                )
-                v = mx.concatenate(
-                    [v, mx.zeros((b, self.n_kv, 1, self.head_dim), v.dtype)], axis=2
-                )
-            out = mx.fast.scaled_dot_product_attention(
-                q, k, v, scale=self.head_dim**-0.5, mask=mask
-            )
+        out = self._attention(q, k, v, r, sinks, kv)
         out = out.transpose(0, 2, 1, 3).reshape(b, length, -1)
         out = (
             out.astype(mx.float32)
@@ -518,6 +490,74 @@ class Attention(nn.Module):
         return self._gather_features(
             self._project(self.o_proj, self._gather_features(out))
         )
+
+    def _attention(self, q, k, v, r, sinks, kv):
+        b, heads, length, dim = q.shape
+        size = kv_sequence_length(k)
+        packed = not isinstance(k, mx.array)
+        # The mask kernel only reads this view's sequence dimension.
+        shape_ref = mx.broadcast_to(q[:1, :1, :1, :1], (1, 1, size, 1)) if packed else k
+        padding = getattr(kv, "left_padding", None)
+        proj = self.rel_proj.astype(r.dtype)
+
+        # Update the cache and project the whole chunk once, then evaluate
+        # independent query blocks. Keep every key visible to the original
+        # query positions; splitting the query axis must not move causality.
+        rows = max(1, _ATTENTION_TILE_BYTES // (b * heads * (size + 1) * q.itemsize))
+        step = length if self.training else min(length, rows)
+        if not packed:
+            if isinstance(kv, AttentionSinkKVCache):
+                k, v = kv.with_sink(size)
+            else:
+                k = mx.concatenate(
+                    [k, mx.zeros((b, self.n_kv, 1, dim), k.dtype)], axis=2
+                )
+                v = mx.concatenate(
+                    [v, mx.zeros((b, self.n_kv, 1, dim), v.dtype)], axis=2
+                )
+
+        def attend(start, end):
+            mask = banded_additive_mask(
+                r[:, start:end],
+                proj,
+                size - length + start,
+                size,
+                self.sliding,
+                self.rel_extent,
+                left_padding=padding,
+                shape_ref=shape_ref,
+            )
+            queries = q[:, :, start:end]
+            sink = sinks[:, :, start:end]
+            if packed:
+                return scaled_dot_product_attention(
+                    queries,
+                    k,
+                    v,
+                    cache=kv,
+                    scale=self.head_dim**-0.5,
+                    mask=mask,
+                    sinks=sink,
+                )
+            return mx.fast.scaled_dot_product_attention(
+                queries,
+                k,
+                v,
+                scale=self.head_dim**-0.5,
+                mask=mx.concatenate([mask, sink], axis=-1),
+            )
+
+        if step == length:
+            return attend(0, length)
+        # Without evaluation, MLX's lazy graph can retain all tiles and recreate
+        # the full prefill peak. Training keeps the original unsplit path.
+        mx.eval(q, k, v, r, sinks, proj)
+        outputs = []
+        for start in range(0, length, step):
+            out = attend(start, min(start + step, length))
+            mx.eval(out)
+            outputs.append(out)
+        return mx.concatenate(outputs, axis=2)
 
 
 class SoftcappedSwiGLU(nn.Module):

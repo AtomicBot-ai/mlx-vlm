@@ -101,7 +101,7 @@ _mask_kernel = mx.fast.metal_kernel(
 _MASK_V2_SRC = r"""
     // Shape-generic variant of the banded mask: every runtime dimension comes
     // from injected shapes (B/LQ/H from rel, S from the unread shape-carrier
-    // input), and the query offset is S - LQ. Only the per-layer constants
+    // input), with a runtime query offset. Only the per-layer constants
     // (dtype, band geometry) are template args, so exactly one pipeline is
     // compiled per layer kind instead of one per (LQ, S) pair.
     const int B  = rel_shape[0];
@@ -113,7 +113,7 @@ _MASK_V2_SRC = r"""
     uint bh = thread_position_in_grid.z;   // b * H + h
     if ((int)i >= LQ || (int)j >= S || (int)bh >= B * H) return;
     uint b = bh / H, h = bh % H;
-    int dist = ((int)i + (S - LQ)) - (int)j;     // backward distance
+    int dist = ((int)i + q_offset) - (int)j;  // backward distance
     T val;
     if (dist < 0) {
         val = (T)(-1e30f);                                   // causal
@@ -135,7 +135,7 @@ _MASK_V2_SRC = r"""
 """
 _mask_v2_kernel = mx.fast.metal_kernel(
     name="inkling_banded_mask_v2",
-    input_names=["rel", "proj", "kshape"],
+    input_names=["rel", "proj", "kshape", "q_offset"],
     output_names=["out"],
     source=_MASK_V2_SRC,
     ensure_row_contiguous=False,
@@ -160,12 +160,11 @@ def banded_additive_mask(
         shape_ref is not None
         and shape_ref.ndim >= 3
         and shape_ref.shape[2] == S
-        and q_offset == S - LQ
         and mx.default_device() == mx.gpu
         and mx.metal.is_available()
     ):
         mask = _mask_v2_kernel(
-            inputs=[rel, proj, shape_ref],
+            inputs=[rel, proj, shape_ref, mx.array(q_offset, mx.int32)],
             template=[
                 ("T", dtype),
                 ("D_REL", d_rel),

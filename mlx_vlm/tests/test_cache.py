@@ -4340,6 +4340,58 @@ def test_maybe_quantize_kv_cache_policy(mixed):
             assert (entry.key_bits, entry.value_bits) == (3.0, 4.0)
 
 
+@pytest.mark.parametrize("container", [CacheList, list, tuple])
+@pytest.mark.parametrize("bits", [4, 8])
+def test_uniform_quantizes_nested_cache_preserving_other_state(container, bits):
+    global_kv = C.AttentionSinkKVCache()
+    window = C.AttentionSinkKVCache(4)
+    rotating = RotatingKVCache(max_size=4)
+    conv = ArraysCache(1)
+    conv[0] = mx.ones((1, 3, 64))
+    keys = mx.random.normal((1, 2, 8, 64)).astype(mx.bfloat16)
+    for entry in (global_kv, window, rotating):
+        entry.update_and_fetch(keys, keys)
+    leaves = [global_kv, window, rotating, conv]
+    nested = CacheList(*leaves) if container is CacheList else container(leaves)
+    prompt_cache = [CacheList(nested)]
+    options = dict(quantized_kv_start=9, kv_group_size=64, kv_bits=bits)
+    maybe_quantize_kv_cache(prompt_cache, **options)
+    assert prompt_cache[0][0][0] is global_kv
+    keys = keys[:, :, :1]
+    expected_k, expected_v = global_kv.update_and_fetch(keys, keys)
+    maybe_quantize_kv_cache(prompt_cache, **options)
+    converted = prompt_cache[0][0][0]
+    assert isinstance(converted, C.QuantizedKVCache)
+    assert (converted.offset, converted.bits, converted.group_size) == (9, bits, 64)
+    for expected, packed in zip((expected_k, expected_v), converted.state):
+        reference = mx.quantize(expected, group_size=64, bits=bits)
+        assert all(mx.array_equal(a, b).item() for a, b in zip(packed, reference))
+    maybe_quantize_kv_cache(prompt_cache, **options)
+    assert prompt_cache[0][0][0] is converted
+    for index, original in enumerate(leaves[1:], 1):
+        assert prompt_cache[0][0][index] is original
+    assert mx.array_equal(conv[0], mx.ones((1, 3, 64))).item()
+    assert window.size() == 4
+    assert window.max_size == 4
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_uniform_uses_specialized_cache_converter(nested):
+    kv = QSAKVCache()
+    keys = mx.ones((1, 2, 4, 64))
+    kv.update_and_fetch(keys, keys)
+    kv.update_indexer(mx.ones((1, 4, 16)), mx.arange(4)[None])
+    prompt_cache = [CacheList(kv, ArraysCache(1)) if nested else kv]
+    maybe_quantize_kv_cache(
+        prompt_cache, quantized_kv_start=0, kv_group_size=64, kv_bits=8
+    )
+    actual = prompt_cache[0][0] if nested else prompt_cache[0]
+    assert isinstance(actual, QSAQuantizedKVCache)
+    assert actual.index_keys is kv.index_keys
+    assert actual.index_position_ids is kv.index_position_ids
+    assert actual.offset == 4
+
+
 def _turbo_quant_config(**overrides):
     config = {"bits": 3.5, "group_size": 64, "scheme": "turboquant"}
     config.update(overrides)

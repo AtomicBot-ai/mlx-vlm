@@ -217,13 +217,16 @@ def test_inkling2_mini_attention_uses_head_kernel_only_in_inference(monkeypatch)
     [(None, "uniform"), (4, "uniform"), (8, "uniform"), (3.5, "turboquant")],
 )
 @pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+@pytest.mark.parametrize("tiled", [False, True])
 def test_inkling2_quantized_attention_padded_prefill_decode_and_extract(
-    bits, scheme, dtype, monkeypatch
+    bits, scheme, dtype, tiled, monkeypatch
 ):
     from mlx_vlm.models import cache as C
     from mlx_vlm.models.inkling2.language import Attention
     from mlx_vlm.turboquant import BatchTurboQuantKVCache, TurboQuantKVCache
 
+    if tiled:
+        monkeypatch.setattr("mlx_vlm.models.inkling2.language._ATTENTION_TILE_BYTES", 1)
     mx.random.seed(194)
     cfg = Inkling2TextConfig(
         hidden_size=128,
@@ -287,6 +290,172 @@ def test_inkling2_quantized_attention_padded_prefill_decode_and_extract(
     actual = attention(inputs[:1, 7:], cache=extracted)
     expected = attention(inputs[:1, 7:], cache=references[0])
     assert mx.allclose(actual, expected, atol=tolerance, rtol=tolerance).item()
+
+
+@pytest.mark.parametrize("bits", [None, 4, 8])
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+@pytest.mark.parametrize("sliding", [0, 7])
+def test_inkling2_attention_tiles_preserve_bias_sinks_and_padding(
+    bits, dtype, sliding, monkeypatch
+):
+    from mlx_vlm.models import cache as C
+    from mlx_vlm.models.base import scaled_dot_product_attention
+    from mlx_vlm.models.inkling2 import language
+
+    mx.random.seed(95)
+    batch, heads, kv_heads, length, size, dim = 2, 4, 2, 11, 29, 64
+    cfg = Inkling2TextConfig(
+        hidden_size=128,
+        num_attention_heads=heads,
+        num_key_value_heads=kv_heads,
+        head_dim=dim,
+        swa_num_attention_heads=heads,
+        swa_num_key_value_heads=kv_heads,
+        swa_head_dim=dim,
+        local_layer_ids=[0] if sliding else [],
+        sliding_window_size=sliding or 7,
+        d_rel=4,
+        rel_extent=7,
+    )
+    attention = language.Attention(cfg, 0)
+    attention.eval()
+    attention.rel_proj = mx.random.normal((4, 7)).astype(dtype)
+    q = mx.random.normal((batch, heads, length, dim)).astype(dtype)
+    r = mx.random.normal((batch, length, heads, 4)).astype(dtype)
+    sinks = (mx.random.normal((batch, heads, length, 1)) * 3).astype(dtype)
+    kv = (
+        C.BatchKVCache([20, 0])
+        if bits is None
+        else C.BatchQuantizedKVCache([20, 0], bits=bits)
+    )
+    k, v = kv.update_and_fetch(
+        *[
+            mx.random.normal((batch, kv_heads, size, dim)).astype(dtype)
+            for _ in range(2)
+        ]
+    )
+    # Independent, unsplit reference, including a row whose first queries have
+    # only their sink visible. Use the original mask kernel for this reference.
+    mask = lang.banded_additive_mask(
+        r,
+        attention.rel_proj,
+        size - length,
+        size,
+        sliding,
+        7,
+        left_padding=kv.left_padding,
+    )
+    if bits is None:
+        zeros = mx.zeros((batch, kv_heads, 1, dim), dtype)
+        expected = mx.fast.scaled_dot_product_attention(
+            q,
+            mx.concatenate([k, zeros], axis=2),
+            mx.concatenate([v, zeros], axis=2),
+            scale=dim**-0.5,
+            mask=mx.concatenate([mask, sinks], axis=-1),
+        )
+    else:
+        # The uniform helper scales its query array in place.
+        expected = scaled_dot_product_attention(q * 1, k, v, kv, dim**-0.5, mask, sinks)
+    mx.eval(expected)
+    budget = batch * heads * (size + 1) * q.itemsize * 3
+    monkeypatch.setattr(language, "_ATTENTION_TILE_BYTES", budget)
+    original = language.banded_additive_mask
+    shapes = []
+
+    def bounded_mask(*args, **kwargs):
+        result = original(*args, **kwargs)
+        shapes.append(result.shape)
+        assert result.nbytes <= budget
+        return result
+
+    monkeypatch.setattr(language, "banded_additive_mask", bounded_mask)
+    actual = attention._attention(q, k, v, r, sinks, kv)
+    mx.eval(actual)
+    assert [shape[2] for shape in shapes] == [3, 3, 3, 2]
+    assert kv.offset.tolist() == [9, 29]
+    tolerance = 8e-3 if dtype == mx.bfloat16 else 2e-5
+    assert mx.allclose(actual, expected, atol=tolerance, rtol=tolerance).item()
+
+
+def test_inkling2_loop_quantized_prefill_continues_through_decode(monkeypatch):
+    from mlx_vlm.generate.common import maybe_quantize_kv_cache
+    from mlx_vlm.models import cache as C
+    from mlx_vlm.models.inkling2 import language
+
+    cfg = Inkling2TextConfig(
+        hidden_size=128,
+        num_hidden_layers=4,
+        vocab_size=64,
+        unpadded_vocab_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        swa_num_attention_heads=4,
+        swa_num_key_value_heads=2,
+        swa_head_dim=64,
+        local_layer_ids=[0, 2],
+        sliding_window_size=4,
+        d_rel=4,
+        rel_extent=4,
+        intermediate_size=64,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        n_layers_per_attn_res_block=1,
+        loop_config=dict(core_start=1, core_end=3, num_passes=3, gate_rank=8),
+    )
+    model = language.LanguageModel(cfg)
+    model.eval()
+    cache = model.make_cache()
+    monkeypatch.setattr(language, "_ATTENTION_TILE_BYTES", 1024)
+    conv = [entry[1] for entry in cache]
+    for tokens in ([1, 2, 3, 4], [5, 6, 7, 8, 9], [10], [11]):
+        out = model(mx.array([tokens]), cache=cache)
+        mx.eval(out.logits)
+        assert mx.all(mx.isfinite(out.logits)).item()
+        maybe_quantize_kv_cache(
+            cache, quantized_kv_start=4, kv_group_size=64, kv_bits=8
+        )
+        for i, layer in enumerate(cfg.layer_indices):
+            assert cache[i][1] is conv[i]
+            if cfg.layer_is_sliding(layer):
+                assert isinstance(cache[i][0], C.AttentionSinkKVCache)
+                assert cache[i][0].size() == 4
+            else:
+                assert isinstance(cache[i][0], C.QuantizedKVCache)
+    assert all(entry[0].offset == 11 for entry in cache)
+
+
+def test_inkling2_attention_training_keeps_differentiable_path(monkeypatch):
+    from mlx_vlm.models.inkling2 import language
+
+    monkeypatch.setattr(language, "_ATTENTION_TILE_BYTES", 1)
+    with mx.stream(mx.cpu):
+        cfg = Inkling2TextConfig(
+            hidden_size=16,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=8,
+            local_layer_ids=[],
+            d_rel=4,
+            rel_extent=4,
+        )
+        attention = language.Attention(cfg, 0)
+        attention.train()
+        q = mx.random.normal((1, 2, 5, 8))
+        k = mx.random.normal((1, 1, 9, 8))
+        r = mx.random.normal((1, 5, 2, 4))
+        sinks = mx.zeros((1, 2, 5, 1))
+        grad = mx.grad(
+            lambda query: attention._attention(query, k, k, r, sinks, None).sum()
+        )(q)
+        mx.eval(grad)
+        assert mx.all(mx.isfinite(grad)).item()
+        assert mx.any(grad != 0).item()
+        expected = attention._attention(q, k, k, r, sinks, None)
+        attention.eval()
+        actual = attention._attention(q, k, k, r, sinks, None)
+        assert mx.allclose(actual, expected, atol=1e-5, rtol=1e-5).item()
 
 
 def _experts(mode):

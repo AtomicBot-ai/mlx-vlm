@@ -24,6 +24,13 @@ mlx_vlm.generate --model thinkingmachines/Inkling-2-Mini \
 For text-only generation, omit `--image`. To use Mini's bundled drafter,
 add `--draft-model thinkingmachines/Inkling-2-Mini`.
 
+For long contexts, `--kv-bits 8` quantizes the global attention caches, including
+each repeated layer visit. Sliding-window caches and convolution state retain
+their original precision. Large inference attention blocks are split internally
+to bound temporary bias and score tensors without truncating context. The
+`--prefill-step-size` option still controls the model's input chunk size; lowering
+it can further reduce memory used by projections and experts.
+
 Tool calling works through `mlx_vlm.server`: send `tools` with a request and
 the model's `invoke_tool_json` messages come back as structured tool calls.
 
