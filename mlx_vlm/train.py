@@ -69,6 +69,7 @@ def registered_tasks():
 
 def build_parser(task="vlm", algorithm=None):
     """Generate training flags from the same dataclasses notebooks use."""
+    requested = algorithm
     algorithm, (_, config_type) = task_spec(task, algorithm)
     tasks = registered_tasks()
     parser = argparse.ArgumentParser(description=f"MLX {task}/{algorithm} training")
@@ -79,7 +80,8 @@ def build_parser(task="vlm", algorithm=None):
         choices=tuple(
             dict.fromkeys(name for names in tasks.values() for name in names)
         ),
-        default=algorithm,
+        # A loaded ASR model names its own objective unless one is requested.
+        default=requested if task == "asr" else algorithm,
     )
     parser.add_argument(
         "--describe",
@@ -770,6 +772,12 @@ def restore_trainer_state(trainer, path, progress=None):
 
 def _load_model(task, path, trust_remote_code=False):
     """Keep upstream loaders here so future mlx-omni integration changes one place."""
+    if task == "asr":
+        from mlx_audio.stt import load
+
+        from .trainer.asr.models import normalize_model
+
+        return normalize_model(load(path)), None
     from mlx_vlm import load
 
     return load(path, trust_remote_code=trust_remote_code)
@@ -908,7 +916,7 @@ def run(args, settings, training_callback=None):
     if len(train_rows) == 0:
         raise ValueError(f"Dataset has no non-empty {args.train_split!r} split.")
     head = None
-    if settings.mtp_loss_weight:
+    if getattr(settings, "mtp_loss_weight", 0):
         if not args.mtp_model:
             raise ValueError("--mtp-loss-weight requires --mtp-model.")
         from .speculative.drafters import load_drafter

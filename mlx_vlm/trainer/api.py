@@ -21,6 +21,9 @@ TASKS = {
     ("vlm", "dpo"): ("vlm.dpo.trainer", DPOTrainingArgs),
     ("vlm", "orpo"): ("vlm.orpo.runtime", ORPOTrainingArgs),
     ("vlm", "grpo"): ("vlm.grpo.trainer", GRPOTrainingArgs),
+    # Speech models prepare their own examples and name their objective.
+    ("asr", "sft"): ("asr.runtime", CoreTrainingArgs),
+    ("asr", "ctc"): ("asr.runtime", CoreTrainingArgs),
 }
 
 
@@ -38,7 +41,8 @@ def task_spec(task: str, algorithm: str | None = None):
 class Trainer:
     """Train/evaluate loaded MLX models from raw rows or prepared datasets.
 
-    Provide ``processing_class`` for VLMs, and a separate frozen
+    Provide ``processing_class`` for VLMs (``task="asr"`` models preprocess
+    audio themselves and pick the objective), and a separate frozen
     ``reference_model`` for DPO or GRPO with KL regularization. GRPO accepts
     batched ``reward_funcs`` and optional ``reward_weights``. Configure adapters/dtype on the model before
     construction. ``prepared=True`` skips preprocessing for the low-level API.
@@ -77,6 +81,16 @@ class Trainer:
                     algorithm = "orpo"
                 elif isinstance(args, GRPOTrainingArgs):
                     algorithm = "grpo"
+            if task == "asr":
+                from mlx_vlm.trainer.asr.models import normalize_model
+
+                model = normalize_model(model)
+                if algorithm not in (None, model.training_objective):
+                    raise ValueError(
+                        f"This model trains with {model.training_objective!r}, "
+                        f"not {algorithm!r}."
+                    )
+                algorithm = model.training_objective
             algorithm, (module_name, config_type) = task_spec(task, algorithm)
             args = args or config_type()
             # SFT also accepts the shared VLM config (formerly VLMTrainingArgs).
@@ -86,7 +100,7 @@ class Trainer:
             args.validate()
             if algorithm == "uft" and args.train_on_completions:
                 raise ValueError("UFT trains on full sequences; use algorithm='sft'.")
-            if not prepared and processing_class is None:
+            if task == "vlm" and not prepared and processing_class is None:
                 raise ValueError(f"{task} raw datasets require processing_class.")
             options = {}
             if algorithm in {"dpo", "grpo"}:
