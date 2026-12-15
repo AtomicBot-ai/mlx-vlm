@@ -24,6 +24,7 @@ from mlx_vlm.trainer.asr.models import (
     sft_example,
 )
 from mlx_vlm.trainer.asr.runtime import ASRDataset, audio_file
+from mlx_vlm.trainer.common.model import prepare_model_for_training
 from mlx_vlm.trainer.datasets.loading import RawSplit
 from mlx_vlm.trainer.losses.ctc import ctc_loss
 
@@ -621,7 +622,7 @@ def test_every_family_has_a_random_model():
 
 
 @pytest.mark.parametrize("family", sorted(CASES))
-def test_family_is_causal_reaches_the_encoder_and_trains(family, tmp_path):
+def test_family_is_causal_reaches_the_encoder_and_trains_with_lora(family, tmp_path):
     pytest.importorskip("mlx_audio")
     mx.random.seed(0)
     case = CASES[family]()
@@ -654,6 +655,8 @@ def test_family_is_causal_reaches_the_encoder_and_trains(family, tmp_path):
             {**case.inputs, **sft_example(prompt, transcript)}
             for transcript in ([5, 6, 2], [6, 5, 5, 2])
         ]
+    # Train through the CLI's default LoRA setup.
+    model = prepare_model_for_training(model, train_type="lora")
     model.train()
     trainer = Trainer(
         model,
