@@ -1873,6 +1873,48 @@ def test_video_prefix_reuse_requires_matching_timing(
     assert mx.array_equal(changed.logprobs, run([0.75], 8).logprobs)
 
 
+def test_inkling_audio_prefix_reuse_with_text_only_suffix(mock_processor, monkeypatch):
+    from mlx_vlm.models import inkling
+    from mlx_vlm.tests.test_models import build_config, model_case
+
+    monkeypatch.setattr(
+        dispatch_module, "wired_limit", lambda *args: contextlib.nullcontext()
+    )
+    config = build_config(inkling, model_case("inkling")["config"])
+    config.audio_token_id = 51
+    model = inkling.Model(config)
+    audio = {
+        "audio_input_ids": mx.zeros((1, 3, config.audio_config.n_mel_bins), mx.int32),
+        "audio_input_ids_mask": mx.array([[True, True, False]]),
+    }
+
+    def follow_up(keep_audio):
+        state = PromptCacheState()
+
+        def run(ids, **kwargs):
+            return list(
+                dispatch_module.stream_generate(
+                    model,
+                    mock_processor,
+                    prompt="",
+                    max_tokens=1,
+                    temperature=0,
+                    input_ids=mx.array([ids]),
+                    prompt_cache_state=state,
+                    **kwargs,
+                )
+            )[-1]
+
+        run([1, 51, 51, 2, 3], **audio)
+        prefix = state.token_ids
+        result = run(prefix + [12], **(audio if keep_audio else {}))
+        assert result.cached_tokens == len(prefix)
+        return result.logprobs
+
+    # The processor can still supply audio for the already cached prefix.
+    assert mx.array_equal(follow_up(True), follow_up(False)).item()
+
+
 def test_cached_prefix_rope_keeps_legacy_signature_working():
     seen = {}
     position_ids = mx.array([[0, 1, 2]], dtype=mx.int32)

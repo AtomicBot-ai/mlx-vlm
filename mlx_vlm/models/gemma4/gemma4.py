@@ -3,7 +3,7 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from ..base import InputEmbeddingsFeatures
+from ..base import InputEmbeddingsFeatures, masked_scatter_mlx
 from ..switch_layers import (
     move_expert_projection,
     split_expert_projection,
@@ -13,15 +13,6 @@ from .audio import AudioEncoder
 from .config import ModelConfig
 from .language import LanguageModel, RMSNormNoScale
 from .vision import VisionModel
-
-
-def masked_scatter(input_tensor, mask, source):
-    mask_flat = mask.flatten().astype(mx.int32)
-    indices = mx.cumsum(mask_flat) - 1
-    aligned = source.flatten()[indices % source.size]
-    return mx.where(mask_flat, aligned, input_tensor.flatten()).reshape(
-        input_tensor.shape
-    )
 
 
 class MultimodalEmbedder(nn.Module):
@@ -125,10 +116,9 @@ class Model(nn.Module):
                     mx.eval(features)
                     vision_cache.put(cache_key, features)
 
-            mask_expanded = mx.broadcast_to(
-                mx.expand_dims(input_ids == token_id, -1), inputs_embeds.shape
+            return masked_scatter_mlx(
+                inputs_embeds, input_ids == token_id, features, cycle_features=True
             )
-            return masked_scatter(inputs_embeds, mask_expanded, features)
 
         def _encode_vision(pixels, position_ids=None):
             return self.embed_vision(self.vision_tower(pixels, position_ids))

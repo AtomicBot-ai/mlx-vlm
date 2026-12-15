@@ -4602,6 +4602,18 @@ NUMPY_MASKED_SCATTER_MODULES = [
 ]
 
 
+MLX_MASKED_SCATTER_MODULES = [
+    "mlx_vlm.models.diffusion_gemma.language",
+    "mlx_vlm.models.gemma3n.gemma3n",
+    "mlx_vlm.models.gemma4.gemma4",
+    "mlx_vlm.models.gemma4_unified.gemma4_unified",
+    "mlx_vlm.models.inkling.inkling",
+    "mlx_vlm.models.inkling2.inkling2",
+    "mlx_vlm.models.mage_vl.mage_vl",
+    "mlx_vlm.models.muse_glimmer.muse_glimmer",
+]
+
+
 def test_models_share_masked_scatter():
     from mlx_vlm.models.base import masked_scatter, masked_scatter_mlx
 
@@ -4609,9 +4621,9 @@ def test_models_share_masked_scatter():
         module = importlib.import_module(module_name)
         assert module.masked_scatter is masked_scatter, module_name
 
-    for family in ("mage_vl", "muse_glimmer"):
-        module = importlib.import_module(f"mlx_vlm.models.{family}.{family}")
-        assert module.masked_scatter_mlx is masked_scatter_mlx, family
+    for module_name in MLX_MASKED_SCATTER_MODULES:
+        module = importlib.import_module(module_name)
+        assert module.masked_scatter_mlx is masked_scatter_mlx, module_name
 
 
 @pytest.mark.parametrize(
@@ -4655,7 +4667,7 @@ def test_shared_masked_scatter_matches_flat_scatter(shape, image_runs, dtype):
     )
 
 
-@pytest.mark.parametrize("indexing", ["numpy", "mlx", "mlx-truncated"])
+@pytest.mark.parametrize("indexing", ["numpy", "mlx", "mlx-truncated", "mlx-cycle"])
 def test_shared_masked_scatter_accepts_more_than_int32_elements(indexing):
     from mlx_vlm.models.base import masked_scatter, masked_scatter_mlx
 
@@ -4677,6 +4689,7 @@ def test_shared_masked_scatter_accepts_more_than_int32_elements(indexing):
             token_mask[..., 0],
             features,
             allow_truncation=indexing == "mlx-truncated",
+            cycle_features=indexing == "mlx-cycle",
         )
 
     assert merged.shape == embeds.shape
@@ -4744,3 +4757,73 @@ def test_mlx_masked_scatter_grad_after_truncation():
     )
     assert grad_embeds.tolist() == [[[1, 1], [0, 0], [1, 1]]]
     assert grad_features.tolist() == [[1, 1], [0, 0], [0, 0], [0, 0]]
+
+
+def test_gemma4_masked_scatter_compiled_grad():
+    from mlx_vlm.models import gemma4
+    from mlx_vlm.tests.test_models import build_config, model_case
+
+    config = build_config(gemma4, model_case("gemma4")["config"])
+    config.image_token_id = 51
+    model = gemma4.Model(config)
+
+    def loss(ids, features):
+        output = model.get_input_embeddings(
+            ids, pixel_values=mx.zeros((1, 3, 48, 48)), cached_image_features=features
+        )
+        return output.inputs_embeds.sum()
+
+    grad = mx.compile(mx.grad(loss, argnums=1))
+    features = mx.ones((1, 2, config.text_config.hidden_size))
+    # Reuse the compiled graph with different masks. Repeated rows accumulate
+    # gradients and unused rows receive none.
+    for ids, counts in [([51, 1, 51, 51], [2, 1]), ([1, 51, 2, 3], [1, 0])]:
+        actual = grad(mx.array([ids]), features)
+        assert mx.all(actual == mx.array(counts)[None, :, None]).item()
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+def test_gemma4_masked_scatter_matches_flat_cycle(dtype):
+    from mlx_vlm.models.base import masked_scatter_mlx
+
+    def reference(embeds, mask, source):
+        flat_mask = mask.reshape(-1).astype(np.int32)
+        indices = np.cumsum(flat_mask) - 1
+        aligned = source.reshape(-1)[indices % source.size]
+        return np.where(flat_mask.astype(bool), aligned, embeds.reshape(-1)).reshape(
+            embeds.shape
+        )
+
+    rng = np.random.default_rng(0)
+    cases = [
+        ((1, 8, 5), [(0, 2), (5, 8)], 0),  # token count == feature rows
+        ((2, 7, 3), [(1, 4)], 2),  # fewer tokens than feature rows
+        ((1, 6, 4), [(0, 2), (3, 6)], -1),  # more tokens than rows: rows cycle
+        ((2, 5, 6), [(0, 5)], 0),  # every token is special
+        ((2, 5, 6), [(1, 4)], -4),  # cycle across the batch boundary
+        ((1, 4, 2), [], 2),  # no placeholders
+    ]
+    for shape, runs, delta in cases:
+        embeds = rng.normal(size=shape).astype(np.float32)
+        token_mask = np.zeros(shape[:2], dtype=bool)
+        for start, end in runs:
+            token_mask[:, start:end] = True
+        mask = np.broadcast_to(token_mask[..., None], shape)
+        features = rng.normal(size=(int(token_mask.sum()) + delta, shape[-1])).astype(
+            np.float32
+        )
+        expected = reference(embeds, mask, features)
+
+        merged = masked_scatter_mlx(
+            mx.array(embeds, dtype=dtype),
+            mx.array(token_mask),
+            mx.array(features, dtype=dtype),
+            cycle_features=True,
+        )
+
+        assert merged.shape == shape
+        assert merged.dtype == dtype
+        np.testing.assert_array_equal(
+            np.array(merged.astype(mx.float32)),
+            np.array(mx.array(expected, dtype=dtype).astype(mx.float32)),
+        )
