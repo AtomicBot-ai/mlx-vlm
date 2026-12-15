@@ -442,6 +442,52 @@ Full chosen/rejected chat histories are supported too. Custom column names can
 be passed through `dataset_config`, for example
 `{"prompt_feature": "question", "chosen_feature": "good", "rejected_feature": "bad"}`.
 
+## Speech recognition (ASR)
+
+`--task asr` trains mlx-audio speech-to-text models on rows with an audio path
+(relative to the split folder), a transcript and an optional language:
+
+```json
+{"audio": "clips/0001.wav", "text": "Hello there.", "language": "en"}
+```
+
+```bash
+python -m mlx_vlm.train --task asr --model mlx-community/whisper-tiny-asr-fp16 --data speech
+```
+
+Use `--data` for Hub repositories with JSONL splits and relative audio paths.
+This example uses the model's own audio loader and resampler.
+
+```bash
+python -m mlx_vlm.train --task asr --model mlx-community/parakeet-tdt_ctc-110m \
+  --data Goekdeniz-Guelmez/mlx-omni-lora-stt-tts-demo
+```
+
+For Hugging Face datasets with an `Audio` column, use `--dataset`. Some
+dataset builders require PyTorch and TorchCodec to create that column.
+Split Whisper and Qwen2-Audio recordings into clips of at most 30 seconds
+and give each clip its corresponding transcript.
+
+The model picks its objective. Decoders (Whisper, Qwen3-ASR, Voxtral, Canary,
+Granite Speech and others) use next-token cross-entropy on transcript tokens
+only. Frame classifiers (Parakeet CTC, MMS, SenseVoice, Granite Speech 5 CTC)
+use CTC. Empty CTC transcripts supervise blank frames. Each utterance runs
+separately, with only the padding required by its model. Frozen BatchNorm
+layers keep their running statistics during adapter training.
+
+With `--compile`, Qwen3-ASR runs a frozen audio encoder before the compiled
+decoder training step. When the audio encoder is trainable, Qwen3-ASR
+compiles just the loss so the encoder can read sequence lengths on the host.
+Fun-ASR-Nano, GLM-ASR, MOSS and VibeVoice-ASR also compile just the loss.
+Gradients still flow through all trainable layers.
+
+For Python adapter training, use `model = prepare_model_for_training(load(model_id))` with
+`load` from `mlx_audio.stt`. Pass the returned module to
+`Trainer(model, args, task="asr", ...)`. No processor is
+needed, and `dataset_config={"language": "de"}` sets the default language.
+A model of another family can define `training_objective`, `prepare_example`
+and `forward_logits` itself (see `mlx_vlm/trainer/asr/models.py`).
+
 ## Saving and continuing training
 
 Checkpoints contain trainable weights and `adapter_config.json`, including

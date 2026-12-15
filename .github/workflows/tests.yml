@@ -106,6 +106,7 @@ jobs:
             # Run the training API first so its compilation starts early.
             tests: >-
               tests/test_training_api.py
+              tests/test_training_asr.py
               tests/test_cache.py
               tests/test_model_ops.py
               tests/test_moe_offload.py
