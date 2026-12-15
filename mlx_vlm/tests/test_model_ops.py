@@ -4592,8 +4592,11 @@ def test_indexed_sparse_attention_offsets_past_int32_max():
 NUMPY_MASKED_SCATTER_MODULES = [
     "mlx_vlm.models.cohere_compass.cohere_compass",
     "mlx_vlm.models.gemma3.gemma3",
+    "mlx_vlm.models.gemma3n.gemma3n",
     "mlx_vlm.models.idefics2.idefics2",
     "mlx_vlm.models.idefics3.idefics3",
+    "mlx_vlm.models.inkling.inkling",
+    "mlx_vlm.models.inkling2.inkling2",
     "mlx_vlm.models.lfm2_vl.lfm2_vl",
     "mlx_vlm.models.minimax_m3_vl.minimax_m3_vl",
     "mlx_vlm.models.nemotron_h_nano_omni.nemotron_h_nano_omni",
@@ -4744,3 +4747,55 @@ def test_mlx_masked_scatter_grad_after_truncation():
     )
     assert grad_embeds.tolist() == [[[1, 1], [0, 0], [1, 1]]]
     assert grad_features.tolist() == [[1, 1], [0, 0], [0, 0], [0, 0]]
+
+
+def test_gemma4_masked_scatter_matches_flat_cycle():
+    from mlx_vlm.models.gemma4.gemma4 import masked_scatter
+
+    def reference(embeds, mask, source):
+        flat_mask = mask.reshape(-1).astype(np.int32)
+        indices = np.cumsum(flat_mask) - 1
+        aligned = source.reshape(-1)[indices % source.size]
+        return np.where(flat_mask.astype(bool), aligned, embeds.reshape(-1)).reshape(
+            embeds.shape
+        )
+
+    rng = np.random.default_rng(0)
+    cases = [
+        ((1, 8, 5), [(0, 2), (5, 8)], 0),  # token count == feature rows
+        ((2, 7, 3), [(1, 4)], 2),  # fewer tokens than feature rows
+        ((1, 6, 4), [(0, 2), (3, 6)], -1),  # more tokens than rows: rows cycle
+        ((2, 5, 6), [(0, 5)], 0),  # every token is special
+    ]
+    for shape, runs, delta in cases:
+        embeds = rng.normal(size=shape).astype(np.float32)
+        token_mask = np.zeros(shape[:2], dtype=bool)
+        for start, end in runs:
+            token_mask[:, start:end] = True
+        mask = np.broadcast_to(token_mask[..., None], shape)
+        features = rng.normal(size=(int(token_mask.sum()) + delta, shape[-1])).astype(
+            np.float32
+        )
+        expected = reference(embeds, mask, features)
+
+        merged = masked_scatter(
+            mx.array(embeds, dtype=mx.bfloat16),
+            mx.array(mask),
+            mx.array(features, dtype=mx.bfloat16),
+        )
+
+        assert merged.shape == shape
+        np.testing.assert_array_equal(
+            np.array(merged.astype(mx.float32)),
+            np.array(mx.array(expected, dtype=mx.bfloat16).astype(mx.float32)),
+        )
+
+    # An all-False mask leaves the embeddings untouched.
+    embeds = rng.normal(size=(1, 4, 2)).astype(np.float32)
+    mask = np.zeros((1, 4, 2), dtype=bool)
+    merged = masked_scatter(
+        mx.array(embeds),
+        mx.array(mask),
+        mx.array(rng.normal(size=(2, 2)).astype(np.float32)),
+    )
+    np.testing.assert_array_equal(np.array(merged), embeds)

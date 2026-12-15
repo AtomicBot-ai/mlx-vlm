@@ -3,8 +3,8 @@ import re
 import mlx.core as mx
 import mlx.nn as nn
 
-from ..base import InputEmbeddingsFeatures
-from ..inkling.inkling import _split_gate_up, _to_mlx_conv, masked_scatter
+from ..base import InputEmbeddingsFeatures, masked_scatter
+from ..inkling.inkling import _split_gate_up, _to_mlx_conv
 from .config import ModelConfig
 from .language import LanguageModel
 from .vision import VisionModel

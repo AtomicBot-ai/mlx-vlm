@@ -2,6 +2,7 @@ from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 
 from ..base import InputEmbeddingsFeatures
 from ..switch_layers import (
@@ -16,12 +17,25 @@ from .vision import VisionModel
 
 
 def masked_scatter(input_tensor, mask, source):
-    mask_flat = mask.flatten().astype(mx.int32)
-    indices = mx.cumsum(mask_flat) - 1
-    aligned = source.flatten()[indices % source.size]
-    return mx.where(mask_flat, aligned, input_tensor.flatten()).reshape(
-        input_tensor.shape
-    )
+    """Scatter feature rows into masked token positions, cycling rows if needed.
+
+    ``mask`` is a token-level mask broadcast over the hidden axis.  Scattering
+    rows of the ``(-1, hidden)`` view keeps the hidden axis out of MLX's int32
+    shape space; the old element-wise flatten overflowed on long contexts.
+    Feature rows wrap around when there are more masked tokens than rows,
+    matching the previous ``indices % source.size`` behaviour.
+    """
+    shape = input_tensor.shape
+    hidden = shape[-1]
+    rows = input_tensor.reshape(-1, hidden)
+    token_mask = mask[..., 0].reshape(-1)
+    positions = mx.array(np.where(token_mask)[0], mx.uint32)
+    feature_rows = source.reshape(-1, hidden)
+    if positions.size:
+        rows[positions] = feature_rows[
+            mx.arange(positions.size, dtype=mx.uint32) % feature_rows.shape[0]
+        ]
+    return rows.reshape(shape)
 
 
 class MultimodalEmbedder(nn.Module):

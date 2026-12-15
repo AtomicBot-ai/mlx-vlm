@@ -4,26 +4,11 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from ..base import InputEmbeddingsFeatures
+from ..base import InputEmbeddingsFeatures, masked_scatter
 from .audio import AudioModel
 from .config import ModelConfig
 from .language import LanguageModel, fuse_qkvr, shared_experts_to_dense
 from .vision import VisionModel
-
-
-def masked_scatter(input_tensor, mask, source):
-    """MLX port of torch.Tensor.masked_scatter: fill mask==True slots with source in order."""
-    mask = mask.astype(mx.bool_)
-    if not mask.any():
-        return input_tensor
-    shape = input_tensor.shape
-    flat = input_tensor.flatten()
-    mask_flat = mask.flatten()
-    source_flat = source.flatten()
-    positions = mx.cumsum(mask_flat.astype(mx.int32)) - 1
-    positions = mx.clip(positions, 0, source_flat.size - 1)
-    selected = source_flat[positions]
-    return mx.where(mask_flat, selected, flat).reshape(shape)
 
 
 def _split_gate_up(v):
