@@ -154,7 +154,8 @@ def prepare_rollout(model, tokenizer, rows, args, reward_funcs, reward_weights):
         [rows[i]["prompt"] for i in indices],
         texts,
         [rows[i]["answer"] for i in indices],
-        indices,
+        # One completion per prompt (PPO) normalizes across the batch instead.
+        indices if args.group_size > 1 else [0] * len(indices),
         metadata=[rows[i].get("metadata", {}) for i in indices],
         reward_weights=reward_weights,
         epsilon=args.advantage_epsilon,
@@ -231,6 +232,7 @@ def make_task(
             ref,
             mx.ones_like(logps, dtype=mx.bool_),
             sample["advantage"],
+            old_logps=sample.get("old_logps"),
             beta=args.beta,
             epsilon=args.epsilon,
             epsilon_high=args.epsilon_high,

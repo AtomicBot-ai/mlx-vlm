@@ -1,4 +1,4 @@
-"""Modality-independent GRPO/GSPO policy objectives over token log-probabilities."""
+"""Modality-independent GRPO/GSPO/PPO policy objectives over token log-probabilities."""
 
 import mlx.core as mx
 
@@ -10,6 +10,7 @@ def grpo_objective(
     mask,
     advantages,
     *,
+    old_logps=None,
     beta=0.0,
     epsilon=1e-4,
     epsilon_high=None,
@@ -19,8 +20,10 @@ def grpo_objective(
 ):
     logps = mx.where(mask, logps.astype(mx.float32), 0)
     ref_logps = mx.where(mask, mx.stop_gradient(ref_logps.astype(mx.float32)), 0)
-    # The fixed reference is NOT the generating policy. Each rollout is used once.
-    log_ratio = logps - mx.stop_gradient(logps)
+    # The fixed reference is NOT the generating policy. Without old_logps each
+    # rollout is used once (ratio 1); PPO passes rollout-time scores for reuse.
+    old = logps if old_logps is None else mx.where(mask, old_logps, 0)
+    log_ratio = logps - mx.stop_gradient(old.astype(mx.float32))
     if importance_sampling_level == "sequence":
         log_ratio = log_ratio.sum(axis=1, keepdims=True) / mx.maximum(
             mask.sum(axis=1, keepdims=True), 1

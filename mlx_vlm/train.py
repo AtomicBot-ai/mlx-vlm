@@ -47,7 +47,7 @@ def build_parser(task="vlm", algorithm=None):
     parser.add_argument(
         "--algorithm",
         "--train-mode",
-        choices=("sft", "uft", "orpo", "dpo", "grpo"),
+        choices=("sft", "uft", "orpo", "dpo", "grpo", "ppo"),
         default=algorithm,
     )
     parser.add_argument("-c", "--config")
@@ -164,9 +164,9 @@ def build_parser(task="vlm", algorithm=None):
         "--output-path", help="Output file or folder; alias for --adapter-file."
     )
     parser.add_argument(
-        "--reference-model", help="Frozen DPO/GRPO reference; defaults to --model."
+        "--reference-model", help="Frozen DPO/GRPO/PPO reference; defaults to --model."
     )
-    if algorithm == "grpo":
+    if algorithm in {"grpo", "ppo"}:
         parser.add_argument(
             "--reward-functions",
             default="accuracy_reward",
@@ -237,8 +237,8 @@ def parse_args(argv=None, *, task="vlm"):
         )
     if not isinstance(args.dataset_config, dict):
         parser.error("--dataset-config must be a JSON object.")
-    if args.reference_model and args.algorithm not in {"dpo", "grpo"}:
-        parser.error("--reference-model is only used by DPO or GRPO.")
+    if args.reference_model and args.algorithm not in {"dpo", "grpo", "ppo"}:
+        parser.error("--reference-model is only used by DPO, GRPO or PPO.")
     if args.optimizer not in {"adam", "adamw", "sgd", "muon"}:
         parser.error("optimizer must be adam, adamw, sgd, or muon.")
     if (
@@ -271,7 +271,7 @@ def parse_args(argv=None, *, task="vlm"):
             "beta1, beta2, optimizer_eps and bias_correction need adam or adamw."
         )
     try:
-        config = resolve_schedule_config(
+        schedule = resolve_schedule_config(
             args.lr_schedule,
             learning_rate=args.learning_rate,
             total_updates=10**9,
@@ -279,8 +279,8 @@ def parse_args(argv=None, *, task="vlm"):
             warmup_init=args.warmup_init,
             min_learning_rate=args.min_learning_rate,
         )
-        if config is not None:
-            build_schedule(config)
+        if schedule is not None:
+            build_schedule(schedule)
     except (ValueError, TypeError) as error:
         parser.error(str(error))
     _, (_, config_type) = task_spec(args.task, args.algorithm)
@@ -401,7 +401,7 @@ def run(args, settings, training_callback=None):
     mx.random.seed(args.seed)
     model, processor = _load_model(args.task, args.model)
     reference = None
-    if args.algorithm == "dpo" or (args.algorithm == "grpo" and settings.beta):
+    if args.algorithm == "dpo" or (args.algorithm in {"grpo", "ppo"} and settings.beta):
         reference, _ = _load_model(args.task, args.reference_model or args.model)
     raw = _load_dataset(args)
     if isinstance(raw, Mapping):
@@ -432,7 +432,7 @@ def run(args, settings, training_callback=None):
     if head is not None:
         attach_mtp_head(model, head, checkpoint_path=args.resume_adapter_file)
     reward_options = {}
-    if args.algorithm == "grpo":
+    if args.algorithm in {"grpo", "ppo"}:
         from .trainer.vlm.grpo import rewards
 
         if args.reward_functions_file:
@@ -470,8 +470,8 @@ def run(args, settings, training_callback=None):
     )
     if args.epochs is not None:
         signature = getattr(trainer.train_dataset, "media_signature", None)
-        if args.algorithm == "grpo":
-            # GRPO scores rows independently and accepts mixed text/image batches.
+        if args.algorithm in {"grpo", "ppo"}:
+            # GRPO/PPO score rows independently and accept mixed text/image batches.
             signature = None
         counts = Counter(
             signature(i) if signature else () for i in range(len(train_rows))
@@ -479,7 +479,8 @@ def run(args, settings, training_callback=None):
         batches = sum(count // settings.batch_size for count in counts.values())
         if not batches:
             raise ValueError("No complete batches fit the dataset; reduce batch_size.")
-        trainer.args.iters = args.epochs * batches
+        # PPO replays each rollout ppo_epochs times.
+        trainer.args.iters = args.epochs * batches * getattr(settings, "ppo_epochs", 1)
         # Rebuild so schedules see the final epoch-derived update count.
         trainer.optimizer = build_optimizer(
             args, trainer.args.iters, settings.gradient_accumulation_steps

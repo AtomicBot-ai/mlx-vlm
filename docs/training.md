@@ -8,7 +8,7 @@ python -m pip install -e '.[train]'
 
 The CLI is `python -m mlx_vlm.train` (or the installed `mlx_vlm.train`
 command). It uses the same `Trainer`, argument dataclasses, preprocessing,
-callbacks, and MLX engine as the Python API. VLM SFT, ORPO, DPO, and GRPO are supported.
+callbacks, and MLX engine as the Python API. VLM SFT, ORPO, DPO, GRPO, and PPO are supported.
 
 ## Notebook and Python API
 
@@ -103,7 +103,7 @@ python -m mlx_vlm.train \
 `--mtp-model` must contain floating-point native MTP weights. The base can be
 quantized; optional training-time base quantization leaves the MTP head in
 floating point. Select the algorithm with `--algorithm sft`, `dpo`, `orpo`,
-or `grpo`.
+`grpo`, or `ppo`.
 
 In Python, attach a fresh, unbound head **after** preparing the base model:
 
@@ -501,6 +501,29 @@ Custom callbacks can be defined in `--reward-functions-file rewards.py`, selecte
 with `--reward-functions first_reward,second_reward`, and weighted with
 `--reward-weights '[0.8, 0.2]'`. The CLI loads a separate base reference when
 `--beta` is positive; override it with `--reference-model` if needed.
+
+### Online PPO
+
+`algorithm="ppo"` (or `PPOTrainingArgs`) reuses the GRPO dataset, sampler,
+reward callbacks, completion scoring, and clipped objective. It adds what makes
+the clipping matter: each buffer of `gradient_accumulation_steps` rollouts is
+scored once by the sampling policy and replayed for `ppo_epochs` (default 2)
+optimizer updates, with ratios taken against those recorded log-probabilities.
+`iters` counts replayed steps, so `--epochs` multiplies by `ppo_epochs`.
+
+There is no value head. With the default `group_size=1`, rewards are whitened
+across each rank's batch (`batch_size` defaults to 4 and needs at least two
+prompts per rank); `group_size>1` keeps GRPO's per-prompt baseline. Defaults
+otherwise follow PPO: `epsilon=0.2` and token-mean `grpo_loss_type="bnpo"`.
+`beta>0` adds the same KL penalty against a frozen reference model.
+
+```sh
+python -m mlx_vlm.train \
+  --algorithm ppo --model mlx-community/Qwen3.5-2B-4bit \
+  --data ./vision_grpo_data --batch-size 4 --ppo-epochs 2 \
+  --max-completion-length 128 --max-seq-length 4096 \
+  --reward-functions accuracy_reward --output-path adapters/ppo
+```
 
 ### Quantization-aware full training
 
