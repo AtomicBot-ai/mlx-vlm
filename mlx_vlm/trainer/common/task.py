@@ -33,6 +33,8 @@ class TrainingTask:
     state: list[Any] = field(default_factory=list)
     # Online objectives can synchronize bounded gradient chunks before updating.
     value_and_grad_factory: Callable | None = None
+    # An online task may need to update before the next replay of a short buffer.
+    flush_gradients: Callable | None = None
 
     def objective(self, model, batch):
         extra = self.loss_args(batch) if self.loss_args is not None else ()

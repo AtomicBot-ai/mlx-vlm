@@ -838,7 +838,7 @@ def _bundles_mtp_head(checkpoint_path):
     return any(key.startswith("mtp_head.") for key in mx.load(str(path)))
 
 
-def build_optimizer(args, iters, accumulation_steps=1):
+def build_optimizer(args, iters, accumulation_steps=1, *, batches_per_epoch=None):
     """Create the optimizer; schedules count updates, not microsteps."""
     import mlx.optimizers as optim
 
@@ -858,7 +858,14 @@ def build_optimizer(args, iters, accumulation_steps=1):
     if args.optimizer in OPTIMIZER_OPTIONS["weight_decay"]:
         options["weight_decay"] = args.weight_decay
     learning_rate = args.learning_rate
-    updates = total_optimizer_updates(iters, accumulation_steps)
+    if batches_per_epoch is not None and args.algorithm == "ppo":
+        from .trainer.vlm.ppo.trainer import replay_updates
+
+        updates = replay_updates(
+            iters, batches_per_epoch, accumulation_steps, args.ppo_epochs
+        )
+    else:
+        updates = total_optimizer_updates(iters, accumulation_steps)
     config = resolve_schedule_config(
         _named_schedule(
             args.lr_schedule,
@@ -958,9 +965,14 @@ def run(args, settings, training_callback=None):
             "reward_funcs": reward_funcs,
             "reward_weights": args.reward_weights,
         }
-    optimizer = build_optimizer(
-        args, settings.iters, settings.gradient_accumulation_steps
-    )
+    optimizer = None
+    if args.epochs is None:
+        optimizer = build_optimizer(
+            args,
+            settings.iters,
+            settings.gradient_accumulation_steps,
+            batches_per_epoch=len(train_rows) // settings.batch_size,
+        )
     trainer = Trainer(
         model,
         settings,
@@ -989,9 +1001,11 @@ def run(args, settings, training_callback=None):
             raise ValueError("No complete batches fit the dataset; reduce batch_size.")
         # PPO replays each rollout ppo_epochs times.
         trainer.args.iters = args.epochs * batches * getattr(settings, "ppo_epochs", 1)
-        # Rebuild so schedules see the final epoch-derived update count.
         trainer.optimizer = build_optimizer(
-            args, trainer.args.iters, settings.gradient_accumulation_steps
+            args,
+            trainer.args.iters,
+            settings.gradient_accumulation_steps,
+            batches_per_epoch=batches,
         )
     if max_iters and trainer.args.iters > max_iters:
         raise ValueError(f"iters {trainer.args.iters} is over the cap of {max_iters}.")

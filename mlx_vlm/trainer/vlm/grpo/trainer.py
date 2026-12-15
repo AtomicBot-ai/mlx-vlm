@@ -314,6 +314,7 @@ def make_task(
                 # Release this completion's graph before building the next one.
                 mx.eval(loss, metrics, gradients)
             metrics.update(rollout["reward_metrics"])
+            metrics["num_completions"] = mx.array(len(samples))
             metrics["weight"] = mx.array(
                 total_tokens if args.grpo_loss_type == "bnpo" else len(samples)
             )

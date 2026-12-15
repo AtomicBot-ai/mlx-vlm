@@ -69,7 +69,7 @@ def test_rollout_buffer_replays_with_frozen_old_logps(tmp_path):
     patcher, calls = patched_generation()
     with patcher:
         trainer = Trainer(model, args, processing_class=Tokenizer(), prepared=True)
-        stream = trainer.task.batches([row(), row()], train=True, seed=0)
+        stream = trainer.task.batches([row()] * 4, train=True, seed=0)
         replayed = [next(stream) for _ in range(4)]
     # Two rollouts fill one update; both are replayed once more before sampling.
     assert replayed[0] is replayed[2] and replayed[1] is replayed[3]
@@ -104,6 +104,11 @@ def test_trainer_infers_ppo_updates_and_evaluates(tmp_path, compiled):
         assert len(calls) == 4
         validation = trainer.evaluate()
     assert metrics["optimizer_step"] == 4
+    assert metrics["trained_completions"] == 8
+    assert metrics["trained_tokens"] == 16
+    assert metrics["completions_per_second"] == pytest.approx(
+        metrics["tokens_per_second"] / 2
+    )
     assert not mx.array_equal(before, model.projection.weight).item()
     assert "train_clip_ratio" in metrics
     assert validation["val_reward_mean"] == 0.5
@@ -124,7 +129,19 @@ def test_invalid_ppo_settings_fail_early(tmp_path):
     replace(settings(tmp_path), batch_size=1, group_size=2).validate()
 
 
-def test_ppo_cli_epochs_count_replayed_rollouts(tmp_path):
+@pytest.mark.parametrize(
+    "batches,epochs,accumulation,replays,updates",
+    [
+        (1, 1, 1, 3, 3),
+        (1, 1, 2, 2, 2),
+        (1, 2, 2, 1, 2),
+        (3, 1, 2, 2, 4),
+        (3, 2, 2, 2, 8),
+    ],
+)
+def test_ppo_cli_epochs_count_replayed_rollouts(
+    tmp_path, batches, epochs, accumulation, replays, updates
+):
     args, config = parse_args(
         [
             "--algorithm",
@@ -132,11 +149,17 @@ def test_ppo_cli_epochs_count_replayed_rollouts(tmp_path):
             "--model",
             "tiny",
             "--epochs",
-            "1",
+            str(epochs),
             "--batch-size",
             "2",
             "--ppo-epochs",
-            "3",
+            str(replays),
+            "--gradient-accumulation-steps",
+            str(accumulation),
+            "--lr-schedule",
+            "linear_schedule",
+            "--learning-rate",
+            "0.001",
             "--max-seq-length",
             "16",
             "--max-completion-length",
@@ -146,13 +169,13 @@ def test_ppo_cli_epochs_count_replayed_rollouts(tmp_path):
         ]
     )
     assert isinstance(config, PPOTrainingArgs) and config.epsilon == 0.2
-    patcher, _ = patched_generation()
+    patcher, calls = patched_generation()
     with (
         patch("mlx_vlm.train._load_model", return_value=(TinyVLM(), Tokenizer())),
         patch("mlx_vlm.train._configure_model", side_effect=lambda model, args: model),
         patch(
             "mlx_vlm.train._load_dataset",
-            return_value=[{"prompt": "q", "answer": "yes"}] * 2,
+            return_value=[{"prompt": "q", "answer": "yes"}] * (2 * batches),
         ),
         patch(
             "mlx_vlm.trainer.vlm.cross_entropy.dataset._load_vlm_helpers",
@@ -161,5 +184,30 @@ def test_ppo_cli_epochs_count_replayed_rollouts(tmp_path):
         patcher,
     ):
         metrics = run(args, config)
-    assert metrics["iteration"] == 3
+    assert len(calls) == 2 * batches * epochs
+    assert metrics["iteration"] == batches * epochs * replays
+    assert metrics["optimizer_step"] == updates
+    assert metrics["learning_rate"] == pytest.approx(0.001 / updates)
     assert metrics["train_reward_mean"] == 0.5
+
+
+def test_partial_replay_stays_within_epoch_and_iteration_budget(tmp_path):
+    from mlx_vlm.trainer.vlm.ppo.trainer import replay_updates
+
+    # Five batches, three per update, three passes per buffer. Stop partway
+    # through the third pass of the two-batch tail.
+    args = settings(tmp_path, iters=14, gradient_accumulation_steps=3, ppo_epochs=3)
+    patcher, calls = patched_generation()
+    with patcher:
+        trainer = Trainer(
+            TinyVLM(),
+            args,
+            processing_class=Tokenizer(),
+            prepared=True,
+            optimizer=optim.SGD(learning_rate=1e-4),
+            train_dataset=[row()] * 10,
+        )
+        metrics = trainer.train()
+    assert len(calls) == 10
+    assert metrics["optimizer_step"] == replay_updates(14, 5, 3, 3) == 6
+    assert metrics["trained_completions"] == 28
