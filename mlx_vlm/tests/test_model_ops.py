@@ -4595,6 +4595,7 @@ def test_indexed_sparse_attention_offsets_past_int32_max():
 
 
 NUMPY_MASKED_SCATTER_MODULES = [
+    "mlx_vlm.models.clef.clef",
     "mlx_vlm.models.cohere_compass.cohere_compass",
     "mlx_vlm.models.gemma3.gemma3",
     "mlx_vlm.models.idefics2.idefics2",
@@ -4602,7 +4603,10 @@ NUMPY_MASKED_SCATTER_MODULES = [
     "mlx_vlm.models.lfm2_vl.lfm2_vl",
     "mlx_vlm.models.minimax_m3_vl.minimax_m3_vl",
     "mlx_vlm.models.nemotron_h_nano_omni.nemotron_h_nano_omni",
+    "mlx_vlm.models.qwen3_5.qwen3_5",
     "mlx_vlm.models.qwen3_omni_moe.thinker",
+    "mlx_vlm.models.qwen3_vl.qwen3_vl",
+    "mlx_vlm.models.qwen3_vl_moe.qwen3_vl_moe",
     "mlx_vlm.models.step3p7.step3p7",
 ]
 
