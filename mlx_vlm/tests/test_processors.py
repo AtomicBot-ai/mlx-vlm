@@ -229,6 +229,40 @@ def test_spm_leading_space_matches_native_decoder(trim_space):
         assert "".join(streamed) + streamer.finalize() == expected, pieces
 
 
+@pytest.mark.parametrize("trim_space", [True, False], ids=["trim-space", "keep-space"])
+@pytest.mark.parametrize(
+    "pieces",
+    [
+        ["▁hello", "▁world", "<0xF0>"],
+        ["▁hello", "<0xFF>"],
+        ["<0xF0>"],
+    ],
+    ids=["incomplete-utf8-at-end", "invalid-utf8-at-end", "only-byte-token"],
+)
+def test_spm_last_segment_keeps_final_replacement(trim_space, pieces):
+    vocab = {piece: i for i, piece in enumerate(dict.fromkeys(pieces))}
+    backend = Tokenizer(WordLevel(vocab))
+    steps = [decoders.Replace("▁", " "), decoders.ByteFallback(), decoders.Fuse()]
+    if trim_space:
+        steps.append(decoders.Strip(" ", 1, 0))
+    backend.decoder = decoders.Sequence(steps)
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, clean_up_tokenization_spaces=False
+    )
+    detokenizer = SPMStreamingDetokenizer(tokenizer, trim_space=trim_space)
+    tokens = tokenizer.convert_tokens_to_ids(pieces)
+
+    segments = []
+    for token in tokens:
+        detokenizer.add_token(token)
+        segments.append(detokenizer.last_segment)
+    detokenizer.finalize()
+    segments.append(detokenizer.last_segment)
+
+    assert "".join(segments) == detokenizer.text
+    assert "".join(segments) == tokenizer.decode(tokens)
+
+
 def test_last_segment_basic():
     vocab = {"▁hello": 0, "▁world": 1}
     tokenizer = MockTokenizer(vocab)
@@ -715,6 +749,33 @@ def test_tokenizer_chat_template_owns_special_tokens(name):
     processor.tokenizer.chat_template = "{{ bos_token }}{{ messages[0].content }}"
 
     assert not should_add_special_tokens(name, processor)
+
+
+def test_nanbeige_generation_does_not_duplicate_chat_start():
+    from tokenizers.processors import TemplateProcessing
+
+    from mlx_vlm.generate.dispatch import _prepare_generation_inputs
+
+    backend = Tokenizer(WordLevel({"<unk>": 0, "<|im_start|>": 1, "hello": 2}))
+    backend.pre_tokenizer = Whitespace()
+    backend.post_processor = TemplateProcessing(
+        single="<|im_start|> $A", special_tokens=[("<|im_start|>", 1)]
+    )
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        bos_token="<|im_start|>",
+        unk_token="<unk>",
+        pad_token="<unk>",
+    )
+    tokenizer.chat_template = "{{ bos_token }}{{ messages[0].content }}"
+    messages = [{"role": "user", "content": "hello"}]
+    prompt = tokenizer.apply_chat_template(messages, tokenize=False)
+    model = NS(config=NS(model_type="nanbeige"))
+    ids, _, _, _ = _prepare_generation_inputs(
+        model, tokenizer, prompt, None, None, None, {}
+    )
+    assert ids.tolist() == [tokenizer.apply_chat_template(messages, return_dict=False)]
+    assert ids.tolist() == [[1, 2]]
 
 
 @pytest.mark.parametrize(
@@ -3432,6 +3493,84 @@ def test_apply_chat_template_maps_enable_thinking_for_thinking_mode_templates(
 class TestModelSpecificPromptContracts:
     """Guard model-specific multimodal message formats from regressions."""
 
+    @pytest.mark.parametrize("num_images", [0, 1])
+    @pytest.mark.parametrize("entry_point", ["chat_ui", "apply_chat_template"])
+    def test_dots_ocr_renders_history_verbatim(self, entry_point, num_images):
+        from mlx_vlm.prompt_utils import get_message_json
+
+        tokenizer = fast_tokenizer(
+            chat_template=(
+                "{% for m in messages %}{% if m.role == 'user' %}"
+                "{% for part in m.content %}"
+                "{{ '<|imgpad|>' if part.type == 'image' else part.text }}"
+                "{% endfor %}{% else %}{{ '<|' + m.role + '|>' + m.content }}"
+                "{% endif %}{% endfor %}"
+            )
+        )
+        history = [
+            {"role": "system", "content": " Read verbatim.\n"},
+            {"role": "user", "content": "Read this."},
+            {"role": "assistant", "content": "    line one\n"},
+            {"role": "user", "content": "Continue."},
+        ]
+        if entry_point == "chat_ui":
+            messages = [
+                get_message_json(
+                    "dots_ocr",
+                    msg["content"],
+                    role=msg["role"],
+                    num_images=num_images if i == len(history) - 1 else 0,
+                )
+                for i, msg in enumerate(history)
+            ]
+            rendered = get_chat_template(
+                tokenizer, messages, add_generation_prompt=True
+            )
+        else:
+            rendered = apply_chat_template(
+                tokenizer, {"model_type": "dots_ocr"}, history, num_images=num_images
+            )
+        image = "<|imgpad|>" if num_images else ""
+        assert rendered == (
+            "<|system|> Read verbatim.\nRead this.<|assistant|>    line one\n"
+            f"{image}Continue."
+        )
+
+    def test_dots_ocr_preserves_tool_result_parts(self):
+        tool = {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": [{"type": "image"}, {"type": "text", "text": "Page one"}],
+        }
+        history = [tool, {"role": "user", "content": "Read it."}]
+        config = {"model_type": "dots_ocr"}
+        result = apply_chat_template(
+            None, config, history, num_images=1, return_messages=True
+        )
+        assert result[0] == tool
+        assert [part["type"] for part in result[1]["content"]] == ["text"]
+
+        template = "{% for part in messages[0].content %}{{ part.type }} {% endfor %}"
+        assert (
+            apply_chat_template(
+                fast_tokenizer(), config, history, num_images=1, chat_template=template
+            )
+            == "image text "
+        )
+
+    @pytest.mark.parametrize("single_message", [False, True])
+    def test_dots_ocr_preserves_assistant_tool_call_text(self, single_message):
+        message = _assistant_tool_call(
+            [{"type": "output_text", "text": "    reading\n"}]
+        )
+        result = apply_chat_template(
+            None,
+            {"model_type": "dots_ocr"},
+            message if single_message else [message],
+            return_messages=True,
+        )
+        assert result == [{**message, "content": "    reading\n"}]
+
     def test_ernie4_5_vl_uses_image_url_before_text(self):
         from mlx_vlm.prompt_utils import apply_chat_template
 
@@ -4714,6 +4853,212 @@ def test_prepare_inputs_image_limits_are_per_request(name):
         )
     assert processor.image_processor.min_pixels == 1024
     assert processor.image_processor.max_pixels == 1048576
+
+
+@pytest.fixture
+def tiny_paddleocr_vl():
+    from mlx_vlm.models.paddleocr_vl.processing_paddleocr_vl import ImageProcessor
+    from mlx_vlm.tests.test_models import model_case
+
+    marker = "<|IMAGE_PLACEHOLDER|>"
+    tokens = ["[UNK]", "[PAD]", "[START]", marker, "OCR", ":"]
+    tokenizer = fast_tokenizer(tokens)
+    tokenizer.add_tokens(["[START]", marker], special_tokens=True)
+    tokenizer.chat_template = (
+        "{% for part in messages[0].content %}"
+        "{% if part.type == 'image' %}[START]<|IMAGE_PLACEHOLDER|>"
+        "{% else %}{{ part.text }}{% endif %}{% endfor %}"
+    )
+    module, config = regression_config(
+        model_case("TestGetInputEmbeddings.paddleocr_vl_input_embeddings"),
+        {
+            "vision_start_token_id": tokens.index("[START]"),
+            "image_token_id": tokens.index(marker),
+            "text_config": {
+                "hidden_size": 1024,  # PaddleOCR vision projector output width
+                "vocab_size": len(tokens),
+                "rope_scaling": {"type": "default", "mrope_section": [1, 1, 2]},
+            },
+        },
+    )
+    mx.random.seed(17)
+    model = module.Model(config)
+    processor = module.PaddleOCRVLProcessor(
+        image_processor=ImageProcessor(min_pixels=28 * 28), tokenizer=tokenizer
+    )
+    processor.detokenizer = NaiveStreamingDetokenizer(tokenizer)
+    tokenizer.stopping_criteria = StoppingCriteria([])
+    return model, processor
+
+
+@pytest.mark.parametrize("size", [(56, 28), (112, 112)])
+def test_paddleocr_vl_batch_generate_same_size_one_prompt_per_image(
+    tiny_paddleocr_vl, size
+):
+    from mlx_vlm.generate import batch_generate
+
+    model, processor = tiny_paddleocr_vl
+
+    def transcribe(images):
+        return batch_generate(
+            model,
+            processor,
+            images=images,
+            prompts=["OCR:"] * len(images),
+            max_tokens=2,
+            manage_wired_limit=False,
+        ).texts
+
+    images = [Image.new("RGB", size, color) for color in ("red", "blue")]
+    assert transcribe(images) == [transcribe([image])[0] for image in images]
+
+
+def test_paddleocr_vl_batch_carries_per_row_image_positions(tiny_paddleocr_vl):
+    model, processor = tiny_paddleocr_vl
+    inputs = prepare_inputs(
+        processor,
+        images=[Image.new("RGB", size) for size in [(56, 28), (56, 56)]],
+        prompts=["[START]<|IMAGE_PLACEHOLDER|>OCR:"] * 2,
+    )
+    features = model.get_input_embeddings(
+        inputs["input_ids"],
+        inputs["pixel_values"],
+        mask=inputs["attention_mask"],
+        image_grid_thw=inputs["image_grid_thw"],
+    )
+    # The two grids merge to 1x2 and 2x2. Only the latter compresses positions.
+    assert features.rope_deltas.tolist() == [[0], [-2]]
+    for i, expected in enumerate(
+        [
+            [[1, 1], [1, 1], [1, 2]],
+            [[1, 1, 1, 1], [1, 1, 2, 2], [1, 2, 1, 2]],
+        ]
+    ):
+        image_tokens = inputs["input_ids"][i] == model.config.image_token_id
+        positions = np.asarray(features.position_ids[:, i])
+        np.testing.assert_array_equal(positions[:, np.asarray(image_tokens)], expected)
+
+
+def test_paddleocr_vl_image_positions_only_follow_cached_continuations(
+    tiny_paddleocr_vl,
+):
+    from mlx_vlm.models.cache import KVCache
+
+    model, processor = tiny_paddleocr_vl
+    inputs = prepare_inputs(
+        processor,
+        images=[Image.new("RGB", (112, 112), "blue")],
+        prompts=["[START]<|IMAGE_PLACEHOLDER|>OCR:"],
+    )
+    ids = inputs["input_ids"]
+    media = {key: inputs[key] for key in ("pixel_values", "image_grid_thw")}
+    text = mx.array([[4, 5, 4, 5, 4, 5]])
+    fresh = model(text).logits
+    full = model(ids, **media).logits
+    np.testing.assert_allclose(model(text).logits, fresh, atol=1e-5)
+
+    cache = [KVCache() for _ in model.layers]
+    model(ids[:, :-2], cache=cache, **media)
+    continuation = model(ids[:, -2:], cache=cache).logits
+    np.testing.assert_allclose(continuation, full[:, -2:], atol=1e-5)
+
+
+@pytest.mark.parametrize("suffix_length, step", [(1, 1), (2, 1), (2, None)])
+def test_paddleocr_vl_generate_step_resumes_image_cache(
+    tiny_paddleocr_vl, suffix_length, step
+):
+    from mlx_vlm.generate import generate_step
+    from mlx_vlm.models.cache import make_prompt_cache
+
+    model, processor = tiny_paddleocr_vl
+    inputs = prepare_inputs(
+        processor,
+        images=[Image.new("RGB", (112, 112), "blue")],
+        prompts=["[START]<|IMAGE_PLACEHOLDER|>OCR:"],
+    )
+    ids = inputs["input_ids"]
+    media = {key: inputs[key] for key in ("pixel_values", "image_grid_thw")}
+    positions, deltas = model.language_model.get_rope_index(
+        ids, media["image_grid_thw"]
+    )
+
+    def resume(**metadata):
+        cache = make_prompt_cache(model.language_model)
+        model(ids[:, :-suffix_length], cache=cache, **media)
+        # A separate prompt must not replace the image cache's RoPE delta.
+        model(mx.array([[4, 5]]))
+        output = list(
+            generate_step(
+                ids[:, -suffix_length:],
+                model,
+                None,
+                None,
+                prompt_cache=cache,
+                prefill_step_size=step,
+                max_tokens=2,
+                **metadata,
+            )
+        )
+        return mx.stack([logprobs for _, logprobs in output])
+
+    expected = resume(position_ids=positions, rope_deltas=deltas)
+    np.testing.assert_allclose(resume(), expected, atol=1e-5)
+
+
+@pytest.mark.parametrize("sizes", [[(56, 28)], [(56, 28)] * 2, [(56, 28), (28, 84)]])
+def test_paddleocr_vl_still_image_patches_and_tokens(sizes):
+    from mlx_vlm.models.paddleocr_vl.processing_paddleocr_vl import (
+        ImageProcessor,
+        PaddleOCRVLProcessor,
+    )
+
+    tok = ProcessorTokenizer(tokens={"<image>": 100, "|": 9})
+    image_processor = ImageProcessor(
+        min_pixels=28 * 28, do_rescale=False, do_normalize=False
+    )
+    with _ignore_types(PaddleOCRVLProcessor):
+        processor = PaddleOCRVLProcessor(image_processor=image_processor, tokenizer=tok)
+
+    rng = np.random.default_rng(42)
+    images, grids, patches, expected_ids = [], [], [], []
+    for width, height in sizes:
+        pixels = rng.integers(256, size=(height, width, 3), dtype=np.uint8)
+        images.append(Image.fromarray(pixels))
+        grid_h, grid_w = height // 14, width // 14
+        grids.append((1, grid_h, grid_w))
+        for y in range(0, height, 14):
+            for x in range(0, width, 14):
+                patches.append(pixels[y : y + 14, x : x + 14].transpose(2, 0, 1))
+        if expected_ids:
+            expected_ids.append(9)
+        expected_ids.extend([100] * (grid_h * grid_w // 4))
+
+    inputs = processor(images=images, text="|".join([tok.image_token] * len(images)))
+    np.testing.assert_array_equal(inputs["image_grid_thw"], grids)
+    np.testing.assert_array_equal(inputs["pixel_values"], np.stack(patches)[None])
+    np.testing.assert_array_equal(inputs["input_ids"], [expected_ids])
+
+
+@pytest.mark.parametrize(
+    ("text", "count"), [("<image>", 1), (["<image>", "<image><image>"], 3), ("OCR:", 0)]
+)
+def test_paddleocr_vl_rejects_image_placeholder_mismatch(text, count):
+    from mlx_vlm.models.paddleocr_vl.processing_paddleocr_vl import (
+        ImageProcessor,
+        PaddleOCRVLProcessor,
+    )
+
+    tok = ProcessorTokenizer(tokens={"<image>": 100})
+    with _ignore_types(PaddleOCRVLProcessor):
+        processor = PaddleOCRVLProcessor(
+            image_processor=ImageProcessor(min_pixels=28 * 28), tokenizer=tok
+        )
+
+    image = Image.new("RGB", (28, 28))
+    with pytest.raises(
+        ValueError, match=f"Found {count} image placeholders for 2 images"
+    ):
+        processor(images=[image, image], text=text)
 
 
 def test_paddleocr_vl_image_limits_reach_image_processor():

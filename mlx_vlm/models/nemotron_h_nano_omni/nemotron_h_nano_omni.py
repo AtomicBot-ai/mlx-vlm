@@ -4,7 +4,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from ..base import InputEmbeddingsFeatures, LanguageModelOutput
+from ..base import InputEmbeddingsFeatures, LanguageModelOutput, masked_scatter
 from .audio import (
     SoundEncoder,
     SoundFeatureExtractor,
@@ -37,20 +37,6 @@ class VisionProjection(nn.Module):
         for layer in self.layers:
             x = layer(x)
         return x
-
-
-def masked_scatter(
-    final_embedding: mx.array,
-    mask: mx.array,
-    source: mx.array,
-):
-    final_shape = final_embedding.shape
-    final_flat = mx.flatten(final_embedding)
-    source_flat = mx.flatten(source)
-    mask_flat = mx.flatten(mask)
-    positions = mx.array(np.where(mask_flat)[0], mx.uint32)
-    final_flat[positions] = source_flat
-    return final_flat.reshape(final_shape)
 
 
 def compute_retention_mask(video_embeds: mx.array, pruning_rate: float) -> mx.array:

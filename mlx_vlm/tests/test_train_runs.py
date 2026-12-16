@@ -73,6 +73,9 @@ def test_describe_lists_every_registered_algorithm_and_its_options():
         assert {"model", "iters", "batch_size", "learning_rate"} <= names
     grpo = report["tasks"]["vlm"]["algorithms"]["grpo"]
     assert "accuracy_reward" in grpo["reward_functions"]
+    ppo = report["tasks"]["vlm"]["algorithms"]["ppo"]
+    assert ppo["reward_functions"] == grpo["reward_functions"]
+    assert "ppo_epochs" in {o["name"] for o in ppo["options"]}
     options = {o["name"]: o for o in grpo["options"]}
     assert options["iters"]["type"] == "int" and options["iters"]["group"] == "training"
     assert options["grad_clip"]["type"] == "float"  # Optional[float] unwrapped
@@ -90,30 +93,30 @@ def test_new_algorithm_and_modality_appear_without_cli_changes():
 
     extra = {
         ("vlm", "echo"): ("vlm.echo.runtime", EchoConfig),
-        ("asr", "ctc"): ("asr.ctc.runtime", EchoConfig),
+        ("tts", "flow"): ("tts.flow.runtime", EchoConfig),
     }
     with patch.dict(TASKS, extra):
         report = describe()
         echo = report["tasks"]["vlm"]["algorithms"]["echo"]
         assert echo["description"] == "Settings for an imaginary echo objective."
         assert "echo_strength" in {o["name"] for o in echo["options"]}
-        assert "ctc" in report["tasks"]["asr"]["algorithms"]
+        assert "flow" in report["tasks"]["tts"]["algorithms"]
         assert report["tasks"]["vlm"]["default_algorithm"] == "sft"
-        assert report["tasks"]["asr"]["default_algorithm"] == "ctc"  # no sft there
+        assert report["tasks"]["tts"]["default_algorithm"] == "flow"  # no sft there
         args, settings = parse_args(
             [
                 "--task",
-                "asr",
+                "tts",
                 "--algorithm",
-                "ctc",
+                "flow",
                 "--model",
                 "m",
                 "--echo-strength",
                 "2",
             ]
         )
-        assert args.task == "asr" and settings.echo_strength == 2.0
-    assert "asr" not in describe()["tasks"]
+        assert args.task == "tts" and settings.echo_strength == 2.0
+    assert "tts" not in describe()["tasks"]
 
 
 def test_dry_run_validates_without_loading_anything(capsys):

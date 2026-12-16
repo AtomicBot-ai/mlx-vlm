@@ -3,11 +3,13 @@ readouts, and a tiny random-weight model end to end. Real checkpoints run when
 D1_PATH (d1-2B) or D1_OMNI_PATH (d1-omni-2B) name a local copy."""
 
 import copy
+import gc
 import io
 import json
 import math
 import os
 import wave
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -134,6 +136,67 @@ def d1_tokenizer(tokenizer, numbers=True):
         1,
     )
     return tok
+
+
+class _CacheTokenizer:
+    __slots__ = ("base", "calls")
+
+    def __init__(self, base):
+        self.base = base
+        self.calls = 0
+
+    @property
+    def all_special_tokens(self):
+        return [f"<{self.base}>"]
+
+    def encode(self, text, add_special_tokens=False):
+        self.calls += 1
+        return [self.base + ord(text.strip())]
+
+
+class _EqualCacheTokenizer(_CacheTokenizer):
+    # Equal and unhashable, but the vocabulary is specific to each instance.
+    def __eq__(self, other):
+        return isinstance(other, _EqualCacheTokenizer)
+
+
+def _exercise_tokenizer_cache(tok):
+    base = tok.base
+    assert prompt.aliases(tok, ["A"]) == [("A", base + ord("A"))]
+    assert prompt.plain(tok, f"<{base}>") == f"<{prompt.BREAK}{base}>"
+    grid = Grid(0, 1, 2)
+    ids = (base + ord("0"), base + ord("1"))
+    assert prompt.number_ids(tok, grid) == ((ids[0],), (ids[1],))
+    assert prompt.readout_table(tok, prompt.Number("", grid, 1))[0] == ids
+
+
+def test_repeated_loads_release_tokenizers_and_keep_live_cache_hits():
+    active = _EqualCacheTokenizer(100)
+    _exercise_tokenizer_cache(active)
+    calls = active.calls
+    retired = []
+    for base in range(200, 220):
+        tok = _EqualCacheTokenizer(base)
+        _exercise_tokenizer_cache(tok)
+        retired.append(weakref.ref(tok))
+        del tok
+    gc.collect()
+    _exercise_tokenizer_cache(active)
+    assert active.calls == calls
+    assert all(ref() is None for ref in retired)
+
+
+def test_reused_tokenizer_id_cannot_return_a_retired_vocabulary(monkeypatch):
+    monkeypatch.setattr(prompt, "id", lambda _: 123, raising=False)
+    old = _EqualCacheTokenizer(10)
+    _exercise_tokenizer_cache(old)
+    del old
+    gc.collect()
+    _exercise_tokenizer_cache(_EqualCacheTokenizer(20))
+
+
+def test_tokenizer_without_weakref_support():
+    _exercise_tokenizer_cache(_CacheTokenizer(30))
 
 
 def test_tokenizer_writes_what_the_readouts_need(tokenizer):

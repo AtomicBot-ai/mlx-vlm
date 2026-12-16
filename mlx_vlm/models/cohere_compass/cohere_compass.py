@@ -2,23 +2,13 @@ from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
-import numpy as np
 
-from ..base import InputEmbeddingsFeatures
+from ..base import InputEmbeddingsFeatures, masked_scatter
 from . import processing_cohere_compass  # noqa: F401
 from .config import ModelConfig
 from .language import DeepstackVisualFeatures, LanguageModel
 from .processing_cohere_compass import CohereCompassImageProcessor
 from .vision import VisionModel
-
-
-def masked_scatter(inputs_embeds, image_mask, image_features):
-    shape = inputs_embeds.shape
-    flat_embeds = inputs_embeds.reshape(-1)
-    flat_mask = image_mask.reshape(-1)
-    positions = mx.array(np.where(flat_mask)[0], dtype=mx.uint32)
-    flat_embeds[positions] = image_features.reshape(-1)
-    return flat_embeds.reshape(shape)
 
 
 class Model(nn.Module):
@@ -61,13 +51,14 @@ class Model(nn.Module):
             )
 
         image_mask = input_ids == self.config.image_token_id
-        image_mask = mx.broadcast_to(image_mask[..., None], inputs_embeds.shape)
-        if int(image_mask.sum().item()) != image_features.size:
+        n_image_tokens = image_mask.sum().item()
+        if n_image_tokens * inputs_embeds.shape[-1] != image_features.size:
             raise ValueError(
                 "Image features and image tokens do not match: "
-                f"tokens: {int(image_mask.sum().item()) // inputs_embeds.shape[-1]}, "
+                f"tokens: {n_image_tokens}, "
                 f"features: {image_features.shape[0]}"
             )
+        image_mask = mx.broadcast_to(image_mask[..., None], inputs_embeds.shape)
         inputs_embeds = masked_scatter(inputs_embeds, image_mask, image_features)
         visual_pos_masks = image_mask[..., 0]
         if deepstack_visual_embeds is not None:

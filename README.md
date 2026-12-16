@@ -62,6 +62,7 @@ Some models have detailed documentation with prompt formats, examples, and best 
 | Model | Documentation |
 |-------|---------------|
 | Amazon Ergo | [Docs](mlx_vlm/models/ergo/README.md) |
+| Nanbeige4.3-3B (text) | [Docs](mlx_vlm/models/nanbeige/README.md) |
 | Inkling 2 Mini and Small | [Docs](mlx_vlm/models/inkling2/README.md) |
 | LFM3 / LFM3-VL | [Docs](mlx_vlm/models/lfm3/README.md) |
 | SenseNova-Loop-9B | [Docs](mlx_vlm/models/sensenova_loop/README.md) |
@@ -116,6 +117,7 @@ Some models have detailed documentation with prompt formats, examples, and best 
 | Idol (image to 3D Gaussian splats) | [Docs](mlx_vlm/models/idol/README.md) |
 | Depth Pro 2 (image and video depth) | [Docs](mlx_vlm/models/depth_pro_2/README.md) · [S](https://huggingface.co/nativ-community/DepthPro2-S) · [B](https://huggingface.co/nativ-community/DepthPro2-B) · [L](https://huggingface.co/nativ-community/DepthPro2-L) · [H+](https://huggingface.co/nativ-community/DepthPro2-H) |
 | Omoikane (text) | [Docs](mlx_vlm/models/omoikane/README.md) |
+| SmolVLA (robot actions) | [Docs](mlx_vlm/models/smolvla/README.md) |
 
 ## Installation
 
@@ -1482,7 +1484,7 @@ Structured outputs are not currently supported with speculative decoding.
 - `/audio/speech` and `/v1/audio/speech` - OpenAI-compatible text-to-speech endpoint backed by `mlx-audio` TTS models
 - `/audio/transcriptions` and `/v1/audio/transcriptions` - OpenAI-compatible speech-to-text endpoint backed by `mlx-audio` STT models
 - `/audio/translations` and `/v1/audio/translations` - OpenAI-compatible audio translation endpoint for STT models that expose a translation task
-- `/audio/diarizations` and `/v1/audio/diarizations` - Recording-wide speaker turns using MLX-Audio Nemotron diarization
+- `/audio/diarizations` and `/v1/audio/diarizations` - Recording-wide speaker turns or [live speaker sessions](docs/live-diarization.md) using MLX-Audio Nemotron diarization
 - `/audio/speaker_embeddings` and `/v1/audio/speaker_embeddings` - Normalized ECAPA speaker vectors from separate speech windows
 - `/v1/realtime` - WebSocket-based realtime full-duplex speech. See the [Nemotron VoiceChat guide](mlx_vlm/models/nemotron_voicechat/README.md#realtime-websocket-api) for supported models and usage.
 - `/health` - Check server status
@@ -2050,7 +2052,7 @@ See [docs/usage.md](https://github.com/Neywa-Labs/mlx-vlm/blob/main/docs/usage.m
 
 # Fine-tuning
 
-MLX-VLM supports VLM SFT, ORPO, DPO, and GRPO with LoRA, QLoRA, DoRA, or full
+MLX-VLM supports VLM SFT, ORPO, DPO, GRPO, and PPO with LoRA, QLoRA, DoRA, or full
 fine-tuning. Fine-tuning (and the
 eval scripts) need the training extra, which is not installed by default:
 

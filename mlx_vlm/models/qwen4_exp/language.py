@@ -1354,10 +1354,16 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             self.ngram_embedding = QuantizedMMapNGramEmbedding(
                 manifest, cache_rows=config.ple_storage.get("cache_rows")
             )
-            if self.ngram_embedding.row_count != padded_vocab_size:
+            # Per-head tables end at the last prime-sized vocabulary. Native
+            # equal-sized shards include padding after that final head.
+            if self.ngram_embedding.row_count not in (
+                total_vocab_size,
+                padded_vocab_size,
+            ):
                 raise ValueError(
                     "external PLE row count does not match model configuration: "
-                    f"{self.ngram_embedding.row_count} != {padded_vocab_size}"
+                    f"got {self.ngram_embedding.row_count}, expected {total_vocab_size} "
+                    f"or {padded_vocab_size} padded rows"
                 )
             row_width = embedding_dim // self.ngram_heads
             if self.ngram_embedding.row_width != row_width:
@@ -2080,15 +2086,17 @@ class LanguageModel(Qwen3_5LanguageModel):
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
     def __call__(self, inputs, inputs_embeds=None, mask=None, cache=None, **kwargs):
-        return_hidden = bool(kwargs.get("return_hidden", False))
-        if return_hidden and kwargs.get("capture_layer_ids") is None:
+        mtp_hidden = kwargs.get("return_hidden", False) and not kwargs.get(
+            "capture_layer_ids"
+        )
+        if mtp_hidden:
             # Force Qwen4ExpModel to capture its final pre-mixer HC state.  The
             # inherited wrapper also appends the mixed output; keep only the
             # first entry so MTP always sees [B, L, hc_count * hidden_size].
             kwargs["capture_layer_ids"] = []
         output = super().__call__(inputs, inputs_embeds, mask, cache, **kwargs)
-        if return_hidden and output.hidden_states:
-            output.hidden_states = [output.hidden_states[0]]
+        if mtp_hidden and output.hidden_states:
+            output.hidden_states = output.hidden_states[:1]
         return output
 
     def _batch_invariant_decode(

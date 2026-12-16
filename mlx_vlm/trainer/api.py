@@ -11,6 +11,7 @@ from mlx_vlm.trainer.vlm.config import SFTTrainConfig, VLMTrainConfig
 from mlx_vlm.trainer.vlm.dpo.config import DPOTrainingArgs
 from mlx_vlm.trainer.vlm.grpo.config import GRPOTrainingArgs
 from mlx_vlm.trainer.vlm.orpo.config import ORPOTrainingArgs
+from mlx_vlm.trainer.vlm.ppo.config import PPOTrainingArgs
 
 # Explicit supported combinations, without importing optional modality libraries.
 TASKS = {
@@ -21,6 +22,10 @@ TASKS = {
     ("vlm", "dpo"): ("vlm.dpo.trainer", DPOTrainingArgs),
     ("vlm", "orpo"): ("vlm.orpo.runtime", ORPOTrainingArgs),
     ("vlm", "grpo"): ("vlm.grpo.trainer", GRPOTrainingArgs),
+    ("vlm", "ppo"): ("vlm.ppo.trainer", PPOTrainingArgs),
+    # Speech models prepare their own examples and name their objective.
+    ("asr", "sft"): ("asr.runtime", CoreTrainingArgs),
+    ("asr", "ctc"): ("asr.runtime", CoreTrainingArgs),
 }
 
 
@@ -38,8 +43,9 @@ def task_spec(task: str, algorithm: str | None = None):
 class Trainer:
     """Train/evaluate loaded MLX models from raw rows or prepared datasets.
 
-    Provide ``processing_class`` for VLMs, and a separate frozen
-    ``reference_model`` for DPO or GRPO with KL regularization. GRPO accepts
+    Provide ``processing_class`` for VLMs (``task="asr"`` models preprocess
+    audio themselves and pick the objective), and a separate frozen
+    ``reference_model`` for DPO or GRPO/PPO with KL regularization. GRPO/PPO accept
     batched ``reward_funcs`` and optional ``reward_weights``. Configure adapters/dtype on the model before
     construction. ``prepared=True`` skips preprocessing for the low-level API.
     A custom ``TrainingTask`` extends this API without editing the engine.
@@ -75,8 +81,20 @@ class Trainer:
                     algorithm = "dpo"
                 elif isinstance(args, ORPOTrainingArgs):
                     algorithm = "orpo"
+                elif isinstance(args, PPOTrainingArgs):
+                    algorithm = "ppo"
                 elif isinstance(args, GRPOTrainingArgs):
                     algorithm = "grpo"
+            if task == "asr":
+                from mlx_vlm.trainer.asr.models import normalize_model
+
+                model = normalize_model(model)
+                if algorithm not in (None, model.training_objective):
+                    raise ValueError(
+                        f"This model trains with {model.training_objective!r}, "
+                        f"not {algorithm!r}."
+                    )
+                algorithm = model.training_objective
             algorithm, (module_name, config_type) = task_spec(task, algorithm)
             args = args or config_type()
             # SFT also accepts the shared VLM config (formerly VLMTrainingArgs).
@@ -86,17 +104,17 @@ class Trainer:
             args.validate()
             if algorithm == "uft" and args.train_on_completions:
                 raise ValueError("UFT trains on full sequences; use algorithm='sft'.")
-            if not prepared and processing_class is None:
+            if task == "vlm" and not prepared and processing_class is None:
                 raise ValueError(f"{task} raw datasets require processing_class.")
             options = {}
-            if algorithm in {"dpo", "grpo"}:
+            if algorithm in {"dpo", "grpo", "ppo"}:
                 options["reference_model"] = reference_model
             elif reference_model is not None:
-                raise ValueError("reference_model is only used by DPO or GRPO.")
-            if algorithm == "grpo":
+                raise ValueError("reference_model is only used by DPO, GRPO or PPO.")
+            if algorithm in {"grpo", "ppo"}:
                 options.update(reward_funcs=reward_funcs, reward_weights=reward_weights)
             elif reward_funcs is not None or reward_weights is not None:
-                raise ValueError("Reward callbacks are only used by GRPO.")
+                raise ValueError("Reward callbacks are only used by GRPO or PPO.")
             if task == "vlm" and processing_class is not None:
                 tokenizer = getattr(processing_class, "tokenizer", processing_class)
                 pad_id = getattr(tokenizer, "pad_token_id", None)

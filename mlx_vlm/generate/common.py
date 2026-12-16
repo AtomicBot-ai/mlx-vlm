@@ -257,15 +257,32 @@ def maybe_quantize_kv_cache(
             prompt_cache[index] = quantize_entry(layer_cache)
         return
 
-    for index, layer_cache in enumerate(prompt_cache):
-        if (
-            hasattr(layer_cache, "to_quantized")
-            and layer_cache.offset >= quantized_kv_start
-        ):
-            prompt_cache[index] = layer_cache.to_quantized(
+    def quantize_uniform(entry):
+        # Hybrid models wrap attention and recurrent state in CacheList. Visit
+        # the attention leaves without replacing bounded windows. Model-specific
+        # to_quantized methods remain responsible for their auxiliary state.
+        if isinstance(entry, (cache.RotatingKVCache, cache.BatchRotatingKVCache)):
+            return entry
+        if isinstance(entry, cache.AttentionSinkKVCache) and entry.max_size is not None:
+            return entry
+        if isinstance(entry, cache.CacheList):
+            entry.caches = tuple(quantize_uniform(sub) for sub in entry.caches)
+            return entry
+        if isinstance(entry, list):
+            for i, sub in enumerate(entry):
+                entry[i] = quantize_uniform(sub)
+            return entry
+        if isinstance(entry, tuple):
+            return tuple(quantize_uniform(sub) for sub in entry)
+        if hasattr(entry, "to_quantized") and entry.offset >= quantized_kv_start:
+            return entry.to_quantized(
                 group_size=kv_group_size,
                 bits=int(kv_bits),
             )
+        return entry
+
+    for index, layer_cache in enumerate(prompt_cache):
+        prompt_cache[index] = quantize_uniform(layer_cache)
 
 
 @contextlib.contextmanager

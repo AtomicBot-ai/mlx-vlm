@@ -11,8 +11,9 @@ from __future__ import annotations
 import json
 import math
 import re
+import weakref
 from dataclasses import dataclass
-from functools import cached_property, lru_cache
+from functools import cached_property, lru_cache, wraps
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -210,11 +211,50 @@ _FALLBACK_POOL = (
 )
 
 
-@lru_cache(maxsize=4096)
-def _aliases_cached(
-    tokenizer_key: int, codes: tuple[str, ...]
-) -> tuple[tuple[str, int], ...]:
-    tokenizer = _TOKENIZERS[tokenizer_key]
+class _TokenizerKey:
+    """Weak identity key, even for unhashable or value-equal tokenizers."""
+
+    __slots__ = ("ref", "identity")
+
+    def __init__(self, tokenizer):
+        self.ref = weakref.ref(tokenizer)
+        self.identity = id(tokenizer)
+
+    def __hash__(self):
+        return self.identity
+
+    def __eq__(self, other):
+        if not isinstance(other, _TokenizerKey):
+            return NotImplemented
+        # A recycled address must never hit a dead tokenizer's cache entry.
+        tokenizer = self.ref()
+        return self is other or (tokenizer is not None and tokenizer is other.ref())
+
+
+def _tokenizer_cache(maxsize):
+    """Bound cached results without keeping their tokenizers alive."""
+
+    def decorate(fn):
+        @lru_cache(maxsize=maxsize)
+        def cached(key, *args):
+            return fn(key.ref(), *args)
+
+        @wraps(fn)
+        def lookup(tokenizer, *args):
+            # Keep the caller's strong reference for the entire lookup.
+            try:
+                key = _TokenizerKey(tokenizer)
+            except TypeError:  # Some tokenizers do not support weak references.
+                return fn(tokenizer, *args)
+            return cached(key, *args)
+
+        return lookup
+
+    return decorate
+
+
+@_tokenizer_cache(maxsize=4096)
+def _aliases_cached(tokenizer, codes: tuple[str, ...]) -> tuple[tuple[str, int], ...]:
     used: set[int] = set()
     out: list[tuple[str, int]] = []
 
@@ -234,20 +274,15 @@ def _aliases_cached(
     return tuple(out)
 
 
-_TOKENIZERS: dict[int, object] = {}
-
-
 def aliases(tokenizer, labels: Sequence[str]) -> list[tuple[str, int]]:
     """Every label's distinct single-token code: [(code, token_id)]. Memoised on the codes, which are positional unless
     the labels are letters, so every ordering of one option list shares an entry."""
-    _TOKENIZERS.setdefault(id(tokenizer), tokenizer)
     codes = tuple(option_codes(labels, getattr(tokenizer, "d1_codes", 1)))
-    return list(_aliases_cached(id(tokenizer), codes))
+    return list(_aliases_cached(tokenizer, codes))
 
 
-@lru_cache(maxsize=8192)
-def _ids_cached(tokenizer_key: int, texts: tuple[str, ...]) -> tuple[int, ...]:
-    tokenizer = _TOKENIZERS[tokenizer_key]
+@_tokenizer_cache(maxsize=8192)
+def _ids_cached(tokenizer, texts: tuple[str, ...]) -> tuple[int, ...]:
     out, seen = [], set()
     for t in texts:
         enc = tokenizer.encode(t, add_special_tokens=False)
@@ -258,8 +293,7 @@ def _ids_cached(tokenizer_key: int, texts: tuple[str, ...]) -> tuple[int, ...]:
 
 
 def _ids(tokenizer, texts: Sequence[str]) -> list[int]:
-    _TOKENIZERS.setdefault(id(tokenizer), tokenizer)
-    return list(_ids_cached(id(tokenizer), tuple(texts)))
+    return list(_ids_cached(tokenizer, tuple(texts)))
 
 
 QUESTION_TYPES = ("noul", "choice", "score", "text", "number", "date", "box", "boxes")
@@ -471,10 +505,7 @@ def readout_table(
     repeats its first form, which leaves its best as it is), and the tokens as an array. Cached: a box edge scores
     1,000 numbers."""
     if isinstance(q, Number):
-        _TOKENIZERS.setdefault(id(tokenizer), tokenizer)
-        return _number_table(
-            id(tokenizer), q.grid.low, q.grid.high, q.grid.size, q.scale
-        )
+        return _number_table(tokenizer, q.grid.low, q.grid.high, q.grid.size, q.scale)
     return _table(tuple(map(tuple, readout_ids(tokenizer, q))))
 
 
@@ -492,17 +523,15 @@ def _table(
     )
 
 
-@lru_cache(maxsize=256)
-def _number_table(tokenizer_key: int, low: float, high: float, size: int, scale: int):
+@_tokenizer_cache(maxsize=256)
+def _number_table(tokenizer, low: float, high: float, size: int, scale: int):
     from .grid import Grid
 
     return _table(
         tuple(
             map(
                 tuple,
-                readout_ids(
-                    _TOKENIZERS[tokenizer_key], Number("", Grid(low, high, size), scale)
-                ),
+                readout_ids(tokenizer, Number("", Grid(low, high, size), scale)),
             )
         )
     )
@@ -584,10 +613,9 @@ def state_block(state: Any, style: str = DEFAULT_STATE_STYLE) -> str:
 BREAK = "\u200b"
 
 
-@lru_cache(maxsize=64)
-def _specials_cached(tokenizer_key: int) -> re.Pattern | None:
-    tok = _TOKENIZERS[tokenizer_key]
-    tok = getattr(tok, "tokenizer", tok)  # a processor's own
+@_tokenizer_cache(maxsize=64)
+def _specials_cached(tokenizer) -> re.Pattern | None:
+    tok = getattr(tokenizer, "tokenizer", tokenizer)  # a processor's own
     names = set(getattr(tok, "all_special_tokens", ()))
     names |= {
         t.content
@@ -612,9 +640,8 @@ def plain_offsets(tokenizer, text: str) -> tuple[str, list[int]]:
 
 
 def _plain(tokenizer, text: str, offsets: bool) -> tuple[str, list[int] | None]:
-    _TOKENIZERS.setdefault(id(tokenizer), tokenizer)
     boundaries = list(range(len(text) + 1)) if offsets else None
-    pattern = _specials_cached(id(tokenizer))
+    pattern = _specials_cached(tokenizer)
     if pattern is None:
         return text, boundaries
     n = 1
@@ -873,14 +900,11 @@ def marked_suffix(
 def number_ids(tokenizer, grid, scale: int = 1) -> tuple[tuple[int, ...], ...] | None:
     """Each grid value times `scale` as the tokenizer writes it, plain and after a space, one token a form: None when
     a value is no integer or takes more than one token (a tokenizer of digits)."""
-    _TOKENIZERS.setdefault(id(tokenizer), tokenizer)
-    return _number_ids_cached(id(tokenizer), grid.low, grid.high, grid.size, scale)
+    return _number_ids_cached(tokenizer, grid.low, grid.high, grid.size, scale)
 
 
-@lru_cache(maxsize=256)
-def _number_ids_cached(
-    tokenizer_key: int, low: float, high: float, size: int, scale: int
-):
+@_tokenizer_cache(maxsize=256)
+def _number_ids_cached(tokenizer, low: float, high: float, size: int, scale: int):
     from .grid import Grid
 
     groups = []
@@ -888,12 +912,8 @@ def _number_ids_cached(
         n = round(value * scale)
         if not math.isclose(n, value * scale, abs_tol=1e-6):
             return None
-        group = _ids_cached(tokenizer_key, (str(n), f" {n}"))
-        if (
-            not group
-            or len(_TOKENIZERS[tokenizer_key].encode(str(n), add_special_tokens=False))
-            != 1
-        ):
+        group = _ids_cached(tokenizer, (str(n), f" {n}"))
+        if not group or len(tokenizer.encode(str(n), add_special_tokens=False)) != 1:
             return None
         groups.append(group)
     return tuple(groups)

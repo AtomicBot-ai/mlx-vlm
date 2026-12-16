@@ -4,7 +4,9 @@ import mlx.core as mx
 
 from ....fp8 import make_quantization_config
 from ....models.qwen4_exp.fp8 import convert_qwen4_exp_fp8_weights
+from ....models.qwen4_moe.config import TextConfig as Qwen4MoeTextConfig
 from ..mtp_split import MTPSplitter
+from .config import QWEN4_MOE_MODEL_TYPES
 from .qwen4_exp_mtp import MTP_EXPERT_PROJECTIONS, MTP_PREFIXES, Qwen4ExpMTPDraftModel
 
 
@@ -29,6 +31,14 @@ class Qwen4ExpMTPSplitter(MTPSplitter):
     tie_word_embeddings_default = False
     depth_field = "mtp_num_hidden_layers"
     block_size_extra = 1
+
+    def read_text_config(self, source_config: dict) -> dict:
+        text = super().read_text_config(source_config)
+        model_type = text.get("model_type") or source_config.get("model_type")
+        if model_type in QWEN4_MOE_MODEL_TYPES:
+            # Keep checkpoint metadata such as quantization alongside the MoE defaults.
+            text.update(Qwen4MoeTextConfig.from_dict(text).to_dict())
+        return text
 
     def select_keys(self, key: str, text_config: dict) -> bool:
         del text_config
