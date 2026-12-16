@@ -181,7 +181,8 @@ def prepare_model_for_training(
         verbose: Print trainable parameter counts.
 
     Returns:
-        The same model, modified in place and in training mode.
+        The trainable module, modified in place and in training mode.
+        For mlx-audio inference wrappers this is the underlying model.
     """
     if train_type not in {"lora", "dora", "full"}:
         raise ValueError("train_type must be 'lora', 'dora', or 'full'.")
@@ -200,6 +201,12 @@ def prepare_model_for_training(
 
     import mlx.nn as nn
 
+    if not isinstance(model, nn.Module) and type(model).__module__.startswith(
+        "mlx_audio.stt."
+    ):
+        from mlx_vlm.trainer.asr.models import normalize_model
+
+        model = normalize_model(model)
     if not isinstance(model, nn.Module):
         raise TypeError("Pass the loaded MLX model, not its tokenizer or processor.")
     if any(

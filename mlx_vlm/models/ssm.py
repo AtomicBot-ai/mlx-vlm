@@ -214,6 +214,8 @@ def ssm_update(
         or state is None
         or mx.default_device() != mx.gpu
         or not mx.metal.is_available()
+        # The kernel splits the state dimension evenly over 32 SIMD lanes.
+        or B.shape[-1] % 32 != 0
     ):
         return ssm_attn(
             hidden_states,

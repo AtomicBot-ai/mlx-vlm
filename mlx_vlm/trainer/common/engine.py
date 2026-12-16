@@ -194,6 +194,9 @@ def train(
         start = time.perf_counter()
         microsteps = accumulation.microsteps + 1
         update = microsteps == args.gradient_accumulation_steps
+        flush = iteration == args.iters or (
+            task.flush_gradients is not None and task.flush_gradients(batch)
+        )
         loss, batch_metrics, accumulation.gradients = step(
             batch, accumulation.gradients, update, *extra
         )
@@ -203,7 +206,7 @@ def train(
         del loss, batch_metrics, batch, extra
         mx.eval(state, accumulator.state(), accumulation.gradients)
         report_steps += 1
-        if iteration == args.iters:
+        if flush:
             partial_steps = apply_final_accumulated_gradients(
                 model,
                 optimizer,
@@ -224,7 +227,8 @@ def train(
                 raise ValueError(
                     "Training batches contain no supervised tokens or examples."
                 )
-            trained += int(total_weight)
+            units = values.get(f"num_{task.unit}", total_weight)
+            trained += int(units)
             compute_total += elapsed
             data_total += data_elapsed
             duration = max(elapsed, 1e-8)
@@ -243,7 +247,7 @@ def train(
                 "iterations_per_second": report_steps / duration,
                 "optimizer_steps_per_second": (optimizer_step - reported_updates)
                 / duration,
-                f"{task.unit}_per_second": total_weight / duration,
+                f"{task.unit}_per_second": units / duration,
                 f"trained_{task.unit}": trained,
                 "step_time": elapsed / report_steps,
                 "data_time_per_step": data_elapsed / report_steps,

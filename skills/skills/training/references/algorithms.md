@@ -9,6 +9,7 @@
 | `orpo` | `prompt`, `chosen`, `rejected` | Learns the chosen answer while pushing away the rejected one. No second model. | About baseline |
 | `dpo` | `prompt`, `chosen`, `rejected` | Compares against a frozen copy of the model, which keeps it close to its original behaviour. | Loads the model twice |
 | `grpo` | `prompt`, `answer`, and a reward function | The model writes several answers per step and is rewarded for better ones. | Slowest: generates every step |
+| `ppo` | `prompt`, `answer`, and a reward function | Reuses sampled answers for multiple clipped policy updates. | Stores a buffer of rollouts |
 
 ## Choosing
 
@@ -25,6 +26,7 @@ Read the defaults and help in `describe` for the chosen algorithm.
 - `dpo`: `beta` (how strongly preferences are enforced), `loss_type`, `delta`, and `reference_model` (defaults to the model itself).
 - `orpo`: `beta` and `eps`.
 - `grpo`: `group_size` (answers written per prompt), `max_completion_length` (must be below `max_seq_length`), `temperature`, `top_p`, `top_k`, `reward_functions`, `reward_weights`, and `reward_functions_file` for custom rewards. `describe` lists the built-in reward functions as `reward_functions`.
+- `ppo` uses the GRPO reward and sampling options. Each buffer is trained for `ppo_epochs` passes (default 2). With `group_size` set to 1, use at least two prompts per rank so the trainer can normalize rewards across the batch.
 
 ## Notes on `grpo`
 

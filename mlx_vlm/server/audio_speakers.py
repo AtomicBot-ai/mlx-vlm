@@ -7,6 +7,7 @@ import json
 import math
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass
 from typing import BinaryIO
 
@@ -14,10 +15,16 @@ import mlx.core as mx
 import numpy as np
 from fastapi import HTTPException, Request
 
+from .audio_speaker_sessions import (
+    MAX_CHUNK_SECONDS,
+    MAX_STREAM_SECONDS,
+    SAMPLE_RATE,
+    LiveOptions,
+)
+
 DIARIZATION_MODEL = "nativ-community/Nemotron-3-Diarization"
 EMBEDDING_MODEL = "nativ-community/SpeechBrain-ECAPA-VoxCeleb-20M"
 EMBEDDING_DIMENSION = 192
-SAMPLE_RATE = 16000
 READ_SAMPLES = 30 * SAMPLE_RATE
 MAX_WINDOWS = 3
 MAX_SECONDS = 30
@@ -29,6 +36,7 @@ class SpeakerTaskPayload:
     sample_count: int
     revision: str | None
     windows: list[tuple[int, int]] | None = None
+    live_options: LiveOptions | None = None
 
     def close(self):
         self.audio.close()
@@ -115,8 +123,31 @@ async def parse_speaker_request(
             # PCM uploads allow long recordings to stay on disk; no JSON array
             # or base64 copy of a multi-hour meeting is retained in memory.
             input_format = form.get("input_format", "audio")
+            live_options = None
+            if any(
+                key in form for key in ("stream_id", "sample_offset", "stream_cancel")
+            ):
+                if kind != "diarization" or model_key != "model":
+                    raise ValueError("Live sessions require the diarization endpoint")
+                key = form.get("stream_id")
+                if not isinstance(key, str):
+                    raise ValueError("stream_id must be a UUID")
+                key = str(uuid.UUID(key))
+                offset = int(form.get("sample_offset", "0"))
+                cancel = form.get("stream_cancel", "false")
+                if offset < 0 or offset > MAX_STREAM_SECONDS * SAMPLE_RATE:
+                    raise ValueError("Invalid live audio offset")
+                if cancel not in ("true", "false"):
+                    raise ValueError("stream_cancel must be true or false")
+                live_options = LiveOptions(key, offset, cancel == "true")
             maximum = (
-                (8 * 3600 if kind == "diarization" else MAX_SECONDS) * SAMPLE_RATE * 4
+                (
+                    MAX_CHUNK_SECONDS
+                    if live_options
+                    else MAX_STREAM_SECONDS if kind == "diarization" else MAX_SECONDS
+                )
+                * SAMPLE_RATE
+                * 4
             )
             size = 0
             while data := await upload.read(1024 * 1024):
@@ -163,13 +194,22 @@ async def parse_speaker_request(
                 raise ValueError("input_format must be audio or pcm_f32le")
             if size < 512 * 4 or size % 4:
                 raise ValueError("Invalid audio buffer")
+            if (
+                live_options
+                and not live_options.cancel
+                and live_options.sample_offset + size // 4
+                > MAX_STREAM_SECONDS * SAMPLE_RATE
+            ):
+                raise ValueError("Live session exceeds the duration limit")
             windows = None
             if kind == "speaker_embedding":
                 windows = validate_windows(
                     json.loads(form.get("windows", "[]")), size // 4
                 )
             audio.seek(0)
-            return model, SpeakerTaskPayload(audio, size // 4, revision, windows)
+            return model, SpeakerTaskPayload(
+                audio, size // 4, revision, windows, live_options
+            )
     except BaseException as exc:
         audio.close()
         if isinstance(exc, (ValueError, TypeError)):
@@ -187,7 +227,7 @@ def load_speaker_model(model_id: str, kind: str, revision: str | None):
     return EcapaSpeakerEmbeddingExtractor.from_pretrained(model_id, revision=revision)
 
 
-def run_request(request, get_cached_model):
+def run_request(request, get_cached_model, live_sessions=None):
     payload = request.payload
     try:
         # Validate all samples before loading, so malformed late blocks never
@@ -202,6 +242,28 @@ def run_request(request, get_cached_model):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     request.check_cancelled()
+    if payload.live_options is not None:
+        if live_sessions is None:
+            raise RuntimeError("Live diarization requires the shared audio worker")
+        model = None
+        if not payload.live_options.cancel:
+            model, _, _ = get_cached_model(
+                request.model_name,
+                model_kind="audio_diarization",
+                revision=payload.revision,
+            )
+        request.check_cancelled()
+        request.mark_ready()
+        result = live_sessions.run(request, model, payload.live_options)
+        try:
+            request.check_cancelled()
+            request.emit_data(
+                {"model": request.model_name, "revision": payload.revision, **result}
+            )
+        except BaseException:
+            live_sessions.streams.pop(payload.live_options.stream_id, None)
+            raise
+        return
     model, _, _ = get_cached_model(
         request.model_name,
         model_kind=f"audio_{request.kind}",

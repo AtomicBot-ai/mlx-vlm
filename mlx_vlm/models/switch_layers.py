@@ -231,6 +231,8 @@ class SwiGLU(nn.Module):
 
 
 class SwitchGLU(nn.Module):
+    tokenwise_decode = True
+
     def __init__(
         self,
         input_dims: int,
@@ -456,6 +458,18 @@ class MoE(nn.Module):
         return output
 
 
+def _pad_for_sorted_qmm(rows, local, num_experts):
+    """Pad with zero rows up to where gather_qmm takes its sorted kernel: 16
+    routes and four per expert (gather_qmm_rhs in MLX's quantized.cpp). The
+    caller drops the padded outputs."""
+    pad = max(16, 4 * num_experts) - len(local)
+    if pad <= 0:
+        return rows, local
+    local = np.concatenate([local, np.full(pad, num_experts - 1, dtype=local.dtype)])
+    rows = mx.concatenate([rows, mx.zeros((pad, *rows.shape[1:]), rows.dtype)])
+    return rows, local
+
+
 class OffloadedSwitchGLU(nn.Module):
     """Drop-in for ``SwitchGLU``/``InklingSwitchGLU``: computes only the
     router-selected experts, paged from an on-disk :class:`ExpertStore`
@@ -489,9 +503,13 @@ class OffloadedSwitchGLU(nn.Module):
         gate_bias: Optional[mx.array] = None,
         up_bias: Optional[mx.array] = None,
         down_bias: Optional[mx.array] = None,
+        tokenwise_decode: bool = True,
+        sort_threshold: int = 64,
     ):
         super().__init__()
         self.store, self.layer_id = store, layer_id
+        self.tokenwise_decode = tokenwise_decode
+        self.sort_threshold = sort_threshold
         self.gate_quant, self.up_quant, self.down_quant = (
             gate_quant,
             up_quant,
@@ -501,7 +519,9 @@ class OffloadedSwitchGLU(nn.Module):
         self.gate_scale, self.out_scale = gate_scale, out_scale
         self.gate_bias, self.up_bias, self.down_bias = gate_bias, up_bias, down_bias
 
-    def _apply_selected(self, x, experts, local_indices, selected):
+    def _apply_selected(
+        self, x, experts, local_indices, selected, sorted_mm=False, sorted_qmm=False
+    ):
         """Batch a bounded set of experts into three gathered projections."""
         experts = [int(j) for j in experts]
         routed_experts = mx.array(experts)[local_indices]
@@ -520,6 +540,7 @@ class OffloadedSwitchGLU(nn.Module):
                     value.astype(compute_dtype),
                     weight.astype(compute_dtype).swapaxes(-1, -2),
                     rhs_indices=local_indices,
+                    sorted_indices=sorted_mm,
                 ).astype(dtype)
             else:
                 group_size, bits, mode = quant
@@ -545,6 +566,30 @@ class OffloadedSwitchGLU(nn.Module):
                     if fused_scale
                     else None
                 )
+                q_scales = mx.stack([t[1] for t in tensors])
+                q_biases = (
+                    mx.stack([t[2] for t in tensors])
+                    if tensors[0][2] is not None
+                    else None
+                )
+                pad = -value.shape[-1] % 64
+                if (
+                    sorted_qmm
+                    and pad
+                    and mx.metal.is_available()
+                    and mx.default_device() == mx.gpu
+                ):
+                    # Metal's sorted NAX kernel reduces 64 columns at a time.
+                    # An incomplete tile can yield NaNs for the last expert in
+                    # a stack. Extend the dot product with explicit zero groups.
+                    def pad_columns(array, count):
+                        return mx.pad(array, [(0, 0), (0, 0), (0, count)])
+
+                    value = pad_columns(value, pad)
+                    weight = pad_columns(weight, pad * bits // 32)
+                    q_scales = pad_columns(q_scales, pad // group_size)
+                    if q_biases is not None:
+                        q_biases = pad_columns(q_biases, pad // group_size)
                 output = mx.gather_qmm(
                     (
                         value.astype(mx.float32)
@@ -552,18 +597,15 @@ class OffloadedSwitchGLU(nn.Module):
                         else value
                     ),
                     weight,
-                    mx.stack([t[1] for t in tensors]),
-                    (
-                        mx.stack([t[2] for t in tensors])
-                        if tensors[0][2] is not None
-                        else None
-                    ),
+                    q_scales,
+                    q_biases,
                     rhs_indices=local_indices,
                     transpose=True,
                     group_size=group_size,
                     bits=bits,
                     mode=mode,
                     global_scale=global_scale,
+                    sorted_indices=sorted_qmm,
                 )
                 if has_global_scale and not fused_scale:
                     # Global factors can be scalars or one value per output row.
@@ -598,33 +640,62 @@ class OffloadedSwitchGLU(nn.Module):
     def __call__(self, x, indices) -> mx.array:
         lead, D = x.shape[:-1], x.shape[-1]
         K = indices.shape[-1]
+        if indices.size == 0:
+            return mx.zeros((*lead, K, D), x.dtype)
+
+        # Select the resident reduction geometry. Short SwitchGLU decode blocks
+        # choose kernels per position, but independent rows can share one load
+        # and one grouped projection as long as they use those same kernels.
+        routes = indices.size
+        if (
+            self.tokenwise_decode
+            and not self.training
+            and x.ndim == 3
+            and 1 < x.shape[1] <= DECODE_BLOCK_SIZE
+        ):
+            routes = x.shape[0] * K
+        sorted_mm = routes >= self.sort_threshold
+        sorted_qmm = sorted_mm and routes >= max(16, 4 * self.store.num_experts)
+
         xf = x.reshape(-1, D)
-        idx = np.asarray(indices).reshape(-1, K)
-        N = xf.shape[0]
-        out = mx.zeros((N, K, D), dtype=x.dtype)
-        uniq = np.unique(idx)
-        # A large prefill chunk routes over most of num_experts regardless of
-        # top-k -- per-expert caching buys nothing there (everything gets
-        # touched anyway) and its LRU/eviction bookkeeping just thrashes.
-        # Bulk-load the whole layer once instead; decode's later selective
-        # get() calls are unaffected (see ExpertStore.get_all).
+        idx = np.asarray(indices).reshape(-1)
+        uniq, counts = np.unique(idx, return_counts=True)
+        # Fetch the union once. Keep the decode cache when each position
+        # can touch at most half the layer, even if their union is larger.
         selected = (
             self.store.get_all(self.layer_id, uniq)
-            if len(uniq) * 2 > self.store.num_experts
+            if min(len(uniq), routes) * 2 > self.store.num_experts
             else self.store.get_many(self.layer_id, uniq)
         )
-        if N == 1:
-            local = mx.array(np.searchsorted(uniq, idx[0]), dtype=mx.uint32)
+        if xf.shape[0] == 1 and not sorted_mm:
+            local = mx.array(np.searchsorted(uniq, idx), dtype=mx.uint32)
             return self._apply_selected(xf, uniq, local, selected).reshape(*lead, K, D)
-        # Prefill touches many experts. Bound temporary stacked weights to eight
-        # experts rather than materializing an entire layer's batched weights.
+
+        # Gather and scatter each group directly at its original route slots.
+        # This avoids full-size sorted input and concatenated output buffers.
+        pad_qmm = sorted_qmm and any(t[1] is not None for t in selected[int(uniq[0])])
+        order = np.argsort(idx, kind="stable")
+        out = mx.zeros((idx.size, D), dtype=x.dtype)
+        offset = 0
         for start in range(0, len(uniq), 8):
             group = uniq[start : start + 8]
-            tok, slot = np.where(np.isin(idx, group))
-            local = mx.array(np.searchsorted(group, idx[tok, slot]), dtype=mx.uint32)
-            xr = xf[mx.array(tok)][:, None, :]
-            d = self._apply_selected(xr, group, local, selected)
-            out = out.at[mx.array(tok), mx.array(slot)].add(d)
+            group_counts = counts[start : start + 8]
+            size = int(group_counts.sum())
+            slots = order[offset : offset + size]
+            offset += size
+            local = np.repeat(np.arange(len(group), dtype=np.uint32), group_counts)
+            rows = xf[mx.array(slots // K, dtype=mx.uint32)][:, None, :]
+            if pad_qmm:
+                rows, local = _pad_for_sorted_qmm(rows, local, len(group))
+            y = self._apply_selected(
+                rows,
+                group,
+                mx.array(local, dtype=mx.uint32),
+                selected,
+                sorted_mm,
+                sorted_qmm,
+            )
+            out[mx.array(slots, dtype=mx.uint32)] = y[:size]
         return out.reshape(*lead, K, D)
 
 

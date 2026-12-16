@@ -51,22 +51,26 @@ def make_prompt_cache(
     """
     Construct the model's cache for use in generation.
 
-    This function will defer the cache construction to the model if it has a
-    ``make_cache`` method, otherwise it will make a default KV cache.
+    Models with a custom ``make_cache`` own their cache layout unless they
+    explicitly support the standard rotating cache and a limit was requested.
 
     Args:
         model (nn.Module): The language model.
-        max_kv_size (Optional[int]): If provided and the model does not have a
-            ``make_cache`` method, a ``RotatingKVCache`` is used with a maximum
-            size of ``max_kv_size``
+        max_kv_size (Optional[int]): Maximum size for rotating caches.
     """
-    if hasattr(model, "make_cache"):
+    if hasattr(model, "make_cache") and not (
+        max_kv_size is not None
+        and getattr(model, "supports_rotating_kv_cache", False) is True
+    ):
         return model.make_cache()
 
     num_layers = len(model.layers)
     if max_kv_size is not None:
+        if max_kv_size < 1:
+            raise ValueError("max_kv_size must be positive")
+        keep = min(4, max_kv_size - 1)
         return [
-            RotatingKVCache(max_size=max_kv_size, keep=4) for _ in range(num_layers)
+            RotatingKVCache(max_size=max_kv_size, keep=keep) for _ in range(num_layers)
         ]
     else:
         return [KVCache() for _ in range(num_layers)]

@@ -20,6 +20,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+import weakref
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict
 from fnmatch import fnmatchcase
@@ -1833,6 +1834,162 @@ def regression_model(case):
     return model
 
 
+@pytest.mark.parametrize("skip_norm", [False, True])
+@pytest.mark.parametrize("loops,loss_weights", [(1, None), (2, None), (1, [0.2, 0.3])])
+def test_nanbeige_loop_cache_and_chunked_prefill(skip_norm, loops, loss_weights):
+    module, config = regression_config(
+        model_case("nanbeige"),
+        {
+            "num_loops": loops,
+            "loop_loss_weights": loss_weights,
+            "skip_loop_final_norm": skip_norm,
+        },
+    )
+    mx.random.seed(17)
+    model = module.Model(config)
+    resolved, kind = get_model_and_args(asdict(config))
+    assert resolved.Model is type(model) and kind == "nanbeige"
+    passes = len(loss_weights) + 1 if loss_weights else loops
+    language = model.language_model
+    decoder = language.model
+    count = passes * len(decoder.layers)
+    assert len(model.layers) == count
+    assert all(
+        layer is decoder.layers[i % len(decoder.layers)]
+        for i, layer in enumerate(model.layers)
+    )
+    ids = mx.array([[1, 2, 3, 4, 5, 6]])
+    # Unroll the physical blocks independently of the looped forward. Normalize
+    # the final output once, and optionally the input to each subsequent pass.
+    h = decoder.embed_tokens(ids)
+    for visit in range(passes):
+        if visit and not skip_norm:
+            h = decoder.norm(h)
+        for layer in decoder.layers:
+            h = layer(h, mask="causal")
+    expected = language.lm_head(decoder.norm(h))
+    np.testing.assert_allclose(
+        np.array(model(ids).logits), np.array(expected), atol=2e-5
+    )
+    for chunks in ((1, 1, 1, 1, 1, 1), (2, 3, 1)):
+        cache = make_prompt_cache(model)
+        assert len(cache) == len({id(c) for c in cache}) == count
+        offset, outputs = 0, []
+        for size in chunks:
+            outputs.append(model(ids[:, offset : offset + size], cache=cache).logits)
+            offset += size
+        np.testing.assert_allclose(
+            np.array(mx.concatenate(outputs, axis=1)),
+            np.array(expected),
+            atol=2e-5,
+            rtol=2e-5,
+        )
+        assert all(c.offset == ids.shape[1] for c in cache)
+        if passes > 1:
+            assert not mx.allclose(
+                cache[0].keys, cache[len(decoder.layers)].keys
+            ).item()
+    with pytest.raises(ValueError, match="cache entries"):
+        model(ids, cache=[KVCache()])
+
+
+def test_nanbeige_explicit_padding_mask():
+    model = regression_model(model_case("nanbeige"))
+    ids = mx.array([[0, 0, 1, 2], [3, 4, 5, 6]])
+    mask = (ids != 0).astype(mx.int32)
+    expected = model(ids[:1, 2:]).logits
+    cache = model.make_cache()
+    for prompt_cache in (None, cache):
+        actual = model(ids, mask=mask, cache=prompt_cache).logits
+        assert mx.allclose(actual[:1, 2:], expected, atol=2e-5).item()
+        assert mx.allclose(actual[1:], model(ids[1:]).logits, atol=2e-5).item()
+    # Decode no longer receives the prompt mask.
+    decoded = model(mx.array([[7], [8]]), cache=cache).logits
+    solo = model(mx.array([[1, 2, 7]])).logits
+    assert mx.allclose(decoded[:1], solo[:, -1:], atol=2e-5).item()
+
+
+@pytest.mark.parametrize("step,bits", [(None, None), (1, None), (3, None), (3, 8)])
+def test_nanbeige_padded_generation(step, bits):
+    from mlx_vlm.generate.ar import generate_step
+
+    model = regression_model(model_case("nanbeige"))
+
+    def tokens(ids):
+        return [
+            token
+            for token, _ in generate_step(
+                ids,
+                model,
+                None,
+                ids != 0,
+                temperature=0,
+                max_tokens=3,
+                prefill_step_size=step,
+                kv_bits=bits,
+                kv_group_size=32,
+                kv_quant_scheme="uniform",
+                quantized_kv_start=0,
+            )
+        ]
+
+    assert tokens(mx.array([[0, 0, 1, 2]])) == tokens(mx.array([[1, 2]]))
+
+
+@pytest.mark.parametrize("limit,pad", [(8, 0), (8, 2), (4, 0)])
+def test_nanbeige_bounded_prompt_cache(limit, pad):
+    model = regression_model(model_case("nanbeige"))
+    ids = mx.arange(1, 22)[None]
+    valid = mx.arange(21)[None] >= pad
+    outputs = []
+    for owner, schedule in ((model, [1] * 21), (model.language_model, [12, 7, 1, 1])):
+        cache = make_prompt_cache(owner, max_kv_size=limit)
+        assert len(cache) == len({id(c) for c in cache}) == 4
+        chunks = []
+        start = 0
+        for length in schedule:
+            mask = valid[:, start : start + length] if start < pad else None
+            chunks.append(
+                owner(ids[:, start : start + length], mask=mask, cache=cache).logits
+            )
+            start += length
+        assert all(c.size() == c.state[0].shape[2] == limit for c in cache)
+        outputs.append(mx.concatenate(chunks, axis=1))
+    assert mx.allclose(outputs[0][:, pad:], outputs[1][:, pad:], atol=2e-5).item()
+
+
+def test_nanbeige_checkpoint_roundtrip_and_speculative_cache(tmp_path):
+    module, config = regression_config(model_case("nanbeige"))
+    model = module.Model(config)
+    parameters = dict(tree_flatten(model.parameters()))
+    source = {k.removeprefix("language_model."): v for k, v in parameters.items()}
+    assert set(model.sanitize(source)) == set(parameters)
+    assert set(model.sanitize(parameters)) == set(parameters)
+    # Only the physical layers are serialized, despite twice as many visits.
+    assert not any("layers.2." in k for k in parameters)
+    (tmp_path / "config.json").write_text(json.dumps(asdict(config)))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), source)
+    restored = load_model(tmp_path)
+    ids = mx.array([[1, 2, 3, 4, 5]])
+    np.testing.assert_allclose(
+        np.array(restored(ids).logits), np.array(model(ids).logits), atol=1e-6
+    )
+    language = restored.language_model
+    cache = language.make_cache()
+    language(ids[:, :2], cache=cache)
+    result = language(
+        ids[:, 2:], cache=cache, speculative_verify=True, capture_layer_ids=[0, 3]
+    )
+    assert len(result.hidden_states) == 2
+    language.rollback_speculative_cache(
+        cache, result.gdn_states, accepted=1, block_size=3
+    )
+    assert all(c.offset == 4 for c in cache)
+    actual = language(mx.array([[6]]), cache=cache).logits
+    expected = language(mx.array([[1, 2, 3, 4, 6]])).logits[:, -1:]
+    np.testing.assert_allclose(np.array(actual), np.array(expected), atol=2e-5)
+
+
 def test_ergo_amazon_layout_preserves_mxfp4():
     language = importlib.import_module("mlx_vlm.models.ergo.language")
 
@@ -3182,9 +3339,10 @@ def test_qwen3_vl_sanitize_drops_lm_head_only_when_tied(tied):
     assert model.sanitize(dict(once)).keys() == once.keys()
 
 
-def test_qwen3_vl_patch_embed_is_a_matmul_over_the_patch(monkeypatch):
-    module = importlib.import_module("mlx_vlm.models.qwen3_vl")
-    fields = model_case("TestGetInputEmbeddings.qwen3_vl_input_embeddings")["config"]
+@pytest.mark.parametrize("name", ["qwen3_vl", "qwen3_vl_moe"])
+def test_qwen3_vl_patch_embed_is_a_matmul_over_the_patch(monkeypatch, name):
+    module = importlib.import_module("mlx_vlm.models." + name)
+    fields = model_case(f"TestGetInputEmbeddings.{name}_input_embeddings")["config"]
     config = build_config(module, fields).vision_config
     mx.random.seed(31)
     embed = module.VisionModel(config).patch_embed
@@ -3203,8 +3361,9 @@ def test_qwen3_vl_patch_embed_is_a_matmul_over_the_patch(monkeypatch):
 
 
 @pytest.mark.skipif("MLX_DISABLE_COMPILE" in os.environ, reason="compile disabled")
-def test_qwen3_vl_rotary_is_compiled(monkeypatch):
-    vision = importlib.import_module("mlx_vlm.models.qwen3_vl.vision")
+@pytest.mark.parametrize("name", ["qwen3_vl", "qwen3_vl_moe"])
+def test_qwen3_vl_rotary_is_compiled(monkeypatch, name):
+    vision = importlib.import_module(f"mlx_vlm.models.{name}.vision")
     calls = []
     rotate_half = vision.rotate_half
     monkeypatch.setattr(
@@ -4930,6 +5089,58 @@ def test_gemma4_modelopt_awq_strict_load_and_forward(tmp_path):
     assert mx.allclose(decoded, expected[:, 2:], atol=2e-5, rtol=2e-4).item()
 
 
+def test_mage_vl_masked_scatter_compiles_after_prompt_truncation():
+    from mlx_vlm.models.mage_vl import Model, ModelConfig
+    from mlx_vlm.models.mage_vl.mage_vl import _positions_from_grid
+
+    config = ModelConfig.from_dict(model_case("mage_vl_cowork")["config"])
+    model = Model(config)
+    positions = _positions_from_grid([(1, 2, 6)], config.vision_config)
+    pixels = mx.arange(12 * 12, dtype=mx.float32).reshape(12, 12) / 100
+
+    @mx.compile
+    def embed(ids, pixels, positions):
+        return model.get_input_embeddings(
+            ids, pixels, patch_positions=positions
+        ).inputs_embeds
+
+    features = model.vision_tower(pixels, positions, [])
+    # The processor can truncate anywhere within the three-placeholder block.
+    for tokens in ([1, 60, 61, 60], [1, 60, 61], [1, 60], [1]):
+        ids = mx.array([tokens])
+        text = model.language_model.model.embed_tokens(ids[:, :1])
+        expected = mx.concatenate([text, features[None, : len(tokens) - 1]], axis=1)
+        actual = embed(ids, pixels, positions)
+        assert mx.allclose(actual, expected, atol=1e-5)
+
+
+@pytest.mark.parametrize("n_features", [1, 2, 3])
+def test_muse_glimmer_masked_scatter_checks_image_and_video_tokens(n_features):
+    from mlx_vlm.models.muse_glimmer import Model
+
+    ids = mx.array([[1, 7, 8]])
+    embeds = mx.zeros((1, 3, 4))
+    language = NS(embed_tokens=lambda ids: embeds, embed_norm=nn.Identity())
+    model = NS(
+        config=NS(image_token_id=7, video_token_id=8),
+        language_model=NS(model=language),
+    )
+    features = mx.arange(n_features * 4).reshape(n_features, 4).astype(mx.float32)
+
+    def merge():
+        return Model.get_input_embeddings(
+            model, ids, pixel_values=mx.zeros((1,)), cached_image_features=features
+        ).inputs_embeds
+
+    if n_features == 2:
+        assert mx.array_equal(
+            merge(), mx.concatenate([embeds[:, :1], features[None]], axis=1)
+        )
+    else:
+        with pytest.raises(ValueError, match=f"tokens=2, features={n_features}"):
+            merge()
+
+
 def test_gemma3_can_preserve_caller_supplied_embedding_scale():
     case = next(case for case in DATA["cases"] if case["module"] == "gemma3")
     module = importlib.import_module(f"mlx_vlm.models.{case['module']}.language")
@@ -4948,6 +5159,321 @@ def test_gemma3_can_preserve_caller_supplied_embedding_scale():
 
     assert mx.array_equal(capture.call_args.args[0], expected)
     assert mx.array_equal(output, expected)
+
+
+IMAGE_TOKEN = 30
+PROMPT_WITH_TWO_IMAGES = [1, 5, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, 6]
+PROMPT_WITH_TWO_IMAGES += [7, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, 8, 9]
+FIRST_IMAGE_POSITION = 2
+
+
+def gemma3_tiny_model(sliding_window=2, *, hidden_size=TINY_DEFAULTS["hidden_size"]):
+    module = importlib.import_module("mlx_vlm.models.gemma3")
+    text = TINY_DEFAULTS | dict(
+        model_type="gemma3",
+        hidden_size=hidden_size,
+        num_hidden_layers=2,
+        intermediate_size=32,
+        head_dim=8,
+        sliding_window_pattern=2,
+        sliding_window=sliding_window,
+        mm_tokens_per_image=4,
+    )
+    vision = dict(
+        model_type="siglip_vision_model",
+        num_hidden_layers=1,
+        hidden_size=16,
+        intermediate_size=32,
+        num_attention_heads=2,
+        patch_size=2,
+        image_size=4,
+    )
+    config = build_config(
+        module,
+        dict(
+            model_type="gemma3",
+            image_token_index=IMAGE_TOKEN,
+            text_config=text,
+            vision_config=vision,
+        ),
+    )
+    mx.random.seed(3)
+    model = module.Model(config)
+    mx.eval(model.parameters())
+    return model
+
+
+@pytest.mark.parametrize("hidden_size", [2560, 3840, 5376])
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
+def test_gemma3_first_decoder_layer_receives_projected_image_features(
+    hidden_size, dtype
+):
+    model = gemma3_tiny_model(hidden_size=hidden_size)
+    model.set_dtype(dtype)
+    first_layer = MagicMock(wraps=model.layers[0])
+    model.layers[0] = first_layer
+    image_features = mx.ones((1, 4, hidden_size), dtype=dtype)
+    input_ids = mx.array([[1, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, 2]])
+
+    model(input_ids, mx.zeros((1, 3, 4, 4)), cached_image_features=image_features)
+
+    decoder_input = first_layer.call_args.args[0]
+    assert mx.allclose(decoder_input[:, 1:5], image_features).item()
+
+
+def gemma3_reference_masks(token_types, sliding_window):
+    """The reference's prompt-pass rule, from the processor's token types."""
+    types = np.array(token_types)
+    starts = (types == 1) & ~np.concatenate([[False], types[:-1] == 1])
+    blocks = np.where(types == 1, np.cumsum(starts) - 1, -1)
+    q, k = np.indices((len(types), len(types)))
+    causal = k <= q
+    same_block = (blocks[q] == blocks[k]) & (blocks[q] >= 0)
+    window = k > q - sliding_window
+    return causal | same_block, window & (causal | same_block)
+
+
+def gemma3_layer_masks(model, ids, cache=None):
+    seen = []
+
+    def capture(h, mask, cache):
+        seen.append(mask)
+        return h
+
+    language_model = getattr(model, "language_model", model)
+    layers = language_model.model.layers
+    language_model.model.layers = [capture, capture]
+    try:
+        model(mx.array([ids]), pixel_values=None, cache=cache)
+    finally:
+        language_model.model.layers = layers
+    return seen
+
+
+def test_gemma3_image_tokens_attend_to_their_whole_block_in_the_prompt_pass():
+    language_model = gemma3_tiny_model(sliding_window=2).language_model
+    sliding, full = gemma3_layer_masks(language_model, PROMPT_WITH_TWO_IMAGES)
+    token_types = [int(t == IMAGE_TOKEN) for t in PROMPT_WITH_TWO_IMAGES]
+    expected_full, expected_sliding = gemma3_reference_masks(token_types, 2)
+
+    assert (expected_sliding != expected_full).any()
+    np.testing.assert_array_equal(
+        np.array(full).reshape(expected_full.shape), expected_full
+    )
+    np.testing.assert_array_equal(
+        np.array(sliding).reshape(expected_sliding.shape), expected_sliding
+    )
+
+
+def test_gemma3_text_only_prompt_keeps_the_causal_masks():
+    model = gemma3_tiny_model(sliding_window=2)
+    language_model = model.language_model
+    ids = [1, 5, 6, 7, 8, 9]
+    sliding, full = gemma3_layer_masks(model, ids)
+    assert full == "causal"
+    np.testing.assert_array_equal(
+        np.array(sliding),
+        np.array(create_attention_mask(mx.zeros((1, 6, 1)), None, window_size=2)),
+    )
+
+    logits = language_model(mx.array([ids])).logits
+    language_model.model.image_token_index = None
+    np.testing.assert_array_equal(
+        np.array(logits), np.array(language_model(mx.array([ids])).logits)
+    )
+
+
+def test_gemma3_image_block_overlay_only_changes_logits_from_the_first_image_block():
+    language_model = gemma3_tiny_model(sliding_window=4).language_model
+    ids = mx.array([PROMPT_WITH_TWO_IMAGES])
+    with_overlay = np.array(language_model(ids).logits)
+    language_model.model.image_token_index = None
+    causal = np.array(language_model(ids).logits)
+
+    np.testing.assert_allclose(
+        with_overlay[:, :FIRST_IMAGE_POSITION],
+        causal[:, :FIRST_IMAGE_POSITION],
+        atol=1e-5,
+    )
+    assert not np.allclose(
+        with_overlay[:, FIRST_IMAGE_POSITION + 4 :],
+        causal[:, FIRST_IMAGE_POSITION + 4 :],
+        atol=1e-5,
+    )
+
+
+def test_gemma3_image_block_overlay_follows_a_prompt_cache_offset():
+    language_model = gemma3_tiny_model(sliding_window=4).language_model
+    ids = mx.array([PROMPT_WITH_TWO_IMAGES])
+    expected = np.array(language_model(ids).logits)
+
+    cache = language_model.make_cache()
+    language_model(ids[:, :2], cache=cache)
+    suffix = np.array(language_model(ids[:, 2:], cache=cache).logits)
+
+    np.testing.assert_allclose(suffix, expected[:, 2:], atol=1e-4, rtol=1e-4)
+    language_model.model.image_token_index = None
+    assert not np.allclose(
+        suffix, np.array(language_model(ids).logits)[:, 2:], atol=1e-4
+    )
+
+
+def test_gemma3_chunked_prefill_is_off_only_for_prompts_with_images():
+    language_model = gemma3_tiny_model().language_model
+    with_images = mx.array([PROMPT_WITH_TWO_IMAGES])
+    text_only = mx.array([[1, 5, 6, 7]])
+
+    assert not language_model.chunked_prefill_policy(input_ids=with_images)
+    assert language_model.chunked_prefill_policy(input_ids=text_only)
+    assert not language_model.chunked_prefill_policy(
+        input_ids=text_only, draft_model=object()
+    )
+
+
+def test_gemma3_compiled_text_prefill():
+    from mlx_vlm.trainer.vlm.cross_entropy.runtime import forward_vlm_logits
+
+    model = gemma3_tiny_model()
+    ids = mx.array([[1, 5, 6, 7]])
+
+    def forward(tokens):
+        return forward_vlm_logits(model, tokens, mx.ones_like(tokens), {})
+
+    np.testing.assert_allclose(mx.compile(forward)(ids), forward(ids), atol=1e-5)
+    # Raw language-model calls may also be traced without any modality hint.
+    compiled = mx.compile(lambda x: model.language_model(x).logits)
+    for tokens in (ids, mx.array([[1, IMAGE_TOKEN, IMAGE_TOKEN, 7]])):
+        np.testing.assert_allclose(
+            compiled(tokens), model.language_model(tokens).logits, atol=1e-5
+        )
+
+
+def test_gemma3_direct_image_prefill_composes_padding_and_limits_projection():
+    model = gemma3_tiny_model(sliding_window=3)
+    model.eval()
+    ids = mx.array([[1, 5, *([IMAGE_TOKEN] * 4), 6, 7]])
+    pixels = mx.random.normal((1, 3, 4, 4))
+    features = model.get_input_embeddings(ids, pixels)
+    expected = model.language_model(ids, inputs_embeds=features.inputs_embeds).logits
+    padded = mx.pad(ids, [(0, 0), (2, 0)])
+    padding = (padded != 0).astype(mx.int32)
+    actual = model(padded, pixels, padding).logits
+    np.testing.assert_allclose(actual[:, 2:], expected, atol=2e-5)
+
+    changed = mx.concatenate([padded[:, :-1], mx.array([[8]])], axis=1)
+    np.testing.assert_allclose(
+        model(changed, pixels, padding).logits[:, 2:-1], actual[:, 2:-1], atol=2e-5
+    )
+
+    projection = MagicMock(wraps=model.language_model.lm_head)
+    model.language_model.lm_head = projection
+    last = model(padded, pixels, padding, logits_to_keep=2).logits
+    assert projection.call_args.args[0].shape[1] == 2
+    np.testing.assert_allclose(last, expected[:, -2:], atol=2e-5)
+
+
+@pytest.mark.parametrize("step_size", [2, None])
+def test_gemma3_single_image_prefill_checkpoints(step_size):
+    from mlx_vlm.apc import snapshot_prompt_cache_row
+    from mlx_vlm.generate.ar import generate_step
+
+    model = gemma3_tiny_model(sliding_window=8)
+    ids = mx.array([[1, 5, *([IMAGE_TOKEN] * 4), 6, 7, 8, 9]])
+    pixels = mx.random.normal((1, 3, 4, 4))
+    mask = mx.ones_like(ids)
+    kwargs = dict(max_tokens=1, prefill_step_size=step_size)
+    _, expected = next(generate_step(ids, model, pixels, mask, **kwargs))
+    checkpoints = {}
+
+    def save(length, cache):
+        assert cache[-1].offset == length
+        checkpoints[length] = snapshot_prompt_cache_row(cache)
+
+    _, actual = next(
+        generate_step(
+            ids,
+            model,
+            pixels,
+            mask,
+            prompt_cache_checkpoint_lengths=[2, 4, 6, 8],
+            prompt_cache_checkpoint=save,
+            **kwargs,
+        )
+    )
+    assert list(checkpoints) == [2, 6, 8]
+    np.testing.assert_allclose(actual, expected, atol=2e-4)
+    _, resumed = next(
+        generate_step(
+            ids[:, 6:], model, None, None, prompt_cache=checkpoints[6], **kwargs
+        )
+    )
+    np.testing.assert_allclose(resumed, expected, atol=2e-4)
+
+
+@pytest.mark.parametrize("right_pad", [False, True])
+def test_gemma3_batched_checkpoints_respect_peer_image_blocks(right_pad):
+    from mlx_vlm.apc import APCManager
+    from mlx_vlm.generate.ar import BatchGenerator, PromptProcessingBatch
+
+    model = gemma3_tiny_model(sliding_window=16)
+    lm = model.language_model
+    cache_manager = APCManager(num_blocks=4, block_size=4)
+    cache_manager.exact_cache_min_tokens = 1
+    generator = BatchGenerator(
+        lm, MagicMock(), apc_manager=cache_manager, manage_wired_limit=False
+    )
+    assert generator._apc_media_token_ids() == {IMAGE_TOKEN}
+    assert not generator._apc_suffix_is_text_only([1, IMAGE_TOKEN, IMAGE_TOKEN, 2], 2)
+
+    rows = [[1, 2, 3, 4, 5, 6, 7, 8], [1, 2, 3, 4, 5, 6, *([IMAGE_TOKEN] * 4), 7, 8, 9]]
+    lengths = [len(row) for row in rows]
+    features = [
+        model.get_input_embeddings(mx.array([row]), pixel_values=pixels).inputs_embeds
+        for row, pixels in zip(rows, [None, mx.random.normal((1, 3, 4, 4))])
+    ]
+    expected = mx.concatenate(
+        [
+            lm(mx.array([row]), inputs_embeds=mx.array(emb)).logits[:, -1]
+            for row, emb in zip(rows, features)
+        ]
+    )
+    expected = expected - mx.logsumexp(expected, axis=-1, keepdims=True)
+    pads = [max(lengths) - length for length in lengths]
+    embeds = mx.concatenate(
+        [
+            mx.pad(emb, [(0, 0), (0, pad) if right_pad else (pad, 0), (0, 0)])
+            for pad, emb in zip(pads, features)
+        ]
+    )
+    # The first row requests a checkpoint at shared column 7, inside
+    # the second row's image [6, 10). With right padding the first row ends at 8.
+    meta = [
+        dict(full_input_ids=row, checkpoint_lengths=checkpoints)
+        for row, checkpoints in zip(rows, [[7 if right_pad else 2], [10, 12]])
+    ]
+    batch = PromptProcessingBatch(
+        lm,
+        [0, 1],
+        rows,
+        [1, 1],
+        embeds,
+        {},
+        prefill_step_size=2,
+        right_pad_per_row=pads if right_pad else None,
+        apc_meta=meta,
+        apc_manager=cache_manager,
+        apc_coordinator=generator.apc,
+    )
+    assert batch.prefill_step_size is None
+    assert batch.prompt_step() == 10
+    assert batch.prompt_step() == 2
+    assert meta[1]["checkpoint_saved"] and meta[1]["checkpoint_stored"] == 12
+    assert not batch.needs_processing()
+    sampler = MagicMock(side_effect=lambda logprobs: mx.argmax(logprobs, axis=-1))
+    sampler.sample_target = None
+    batch.generate(sampler, lambda _: False)
+    np.testing.assert_allclose(sampler.call_args.args[0], expected, atol=2e-4)
+    generator.close()
 
 
 def rotating_language_model(case):
@@ -5440,6 +5966,125 @@ def test_load_safetensors_reinterprets_f8_e8m0_header(tmp_path):
 
     restored = json.loads(path.read_bytes()[8 : 8 + len(header_bytes)])
     assert restored["weight"]["dtype"] == "F8_E8M0"
+
+
+class TestUnindexedCheckpointWeights:
+    @pytest.fixture
+    def checkpoint(self, tmp_path):
+        from mlx_vlm.models.llama import Model, ModelConfig
+
+        config = dict(
+            model_type="llama",
+            hidden_size=16,
+            num_hidden_layers=1,
+            intermediate_size=32,
+            num_attention_heads=2,
+            vocab_size=16,
+            rms_norm_eps=1e-5,
+            tie_word_embeddings=True,
+        )
+        weights = dict(tree_flatten(Model(ModelConfig(**config)).parameters()))
+        key = "language_model.model.embed_tokens.weight"
+        weights[key] = mx.ones_like(weights[key])
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        return tmp_path, weights, key
+
+    @pytest.mark.parametrize("value", [0.0, 1.0])
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_rejects_duplicate_keys(self, checkpoint, value, reverse):
+        path, weights, key = checkpoint
+        backbone = path / "model.safetensors"
+        extra = path / "extra.safetensors"
+        mx.save_safetensors(str(backbone), weights)
+        mx.save_safetensors(str(extra), {key: mx.full_like(weights[key], value)})
+        files = [str(backbone), str(extra)]
+        if reverse:
+            files.reverse()
+        with patch("mlx_vlm.utils.glob.glob", return_value=files):
+            with pytest.raises(ValueError) as error:
+                load_model(path)
+        assert key in str(error.value)
+        assert backbone.name in str(error.value)
+        assert extra.name in str(error.value)
+
+    @pytest.mark.parametrize("indexed", [False, True])
+    @pytest.mark.parametrize("sharded", [False, True])
+    def test_loads_disjoint_weights(self, checkpoint, sharded, indexed):
+        path, weights, key = checkpoint
+        if sharded:
+            shards = [
+                dict(list(weights.items())[::2]),
+                dict(list(weights.items())[1::2]),
+            ]
+        else:
+            shards = [weights]
+        weight_map = {}
+        for index, shard in enumerate(shards):
+            filename = f"model-{index}.safetensors"
+            mx.save_safetensors(str(path / filename), shard)
+            weight_map.update(dict.fromkeys(shard, filename))
+        if indexed:
+            (path / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": weight_map})
+            )
+        # This file is deliberately excluded by unindexed discovery.
+        mx.save_safetensors(
+            str(path / "consolidated.safetensors"), {key: mx.zeros_like(weights[key])}
+        )
+        loaded = dict(tree_flatten(load_model(path).parameters()))
+        assert loaded.keys() == weights.keys()
+        for name, expected in weights.items():
+            assert mx.array_equal(loaded[name], expected).item(), name
+
+    def test_index_ignores_unlisted_file(self, checkpoint):
+        path, weights, key = checkpoint
+        mx.save_safetensors(str(path / "model.safetensors"), weights)
+        mx.save_safetensors(
+            str(path / "extra.safetensors"), {key: mx.zeros_like(weights[key])}
+        )
+        (path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": dict.fromkeys(weights, "model.safetensors")})
+        )
+        loaded = dict(tree_flatten(load_model(path).parameters()))
+        for name, expected in weights.items():
+            assert mx.array_equal(loaded[name], expected).item(), name
+
+    @pytest.mark.parametrize("indexed", [False, True])
+    def test_releases_fp8_source_before_installing_weights(self, checkpoint, indexed):
+        path, weights, key = checkpoint
+        config_path = path / "config.json"
+        config = json.loads(config_path.read_text())
+        config["quantization_config"] = {
+            "quant_method": "compressed-tensors",
+            "format": "float-quantized",
+        }
+        config_path.write_text(json.dumps(config))
+        weights[key] = mx.zeros(weights[key].shape, dtype=mx.uint8)
+        weights[key + "_scale"] = mx.ones((weights[key].shape[0], 1), dtype=mx.bfloat16)
+        filename = "model.safetensors"
+        mx.save_safetensors(str(path / filename), weights)
+        if indexed:
+            (path / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": dict.fromkeys(weights, filename)})
+            )
+
+        source = None
+
+        def track_source(filename):
+            nonlocal source
+            shard = _load_safetensors(filename)
+            source = weakref.ref(shard[key])
+            return shard
+
+        released_at_install = []
+
+        def record_lifetime(event):
+            if event["stage"] == "installing_weights":
+                released_at_install.append(source() is None)
+
+        with patch("mlx_vlm.utils._load_safetensors", new=track_source):
+            load_model(path, progress_callback=record_lifetime)
+        assert released_at_install == [True]
 
 
 class _CheckpointConfig:
@@ -10032,6 +10677,248 @@ def test_qwen4_rope_and_gate_defaults(case):
     text_values["output_gate_type"] = "sigmoid"
     config = module.ModelConfig.from_dict(values)
     assert getattr(config, "text_config", config).output_gate_type == "sigmoid"
+
+
+def test_qwen3_vl_patch_embed_2d_sanitize():
+    from mlx_vlm.models.qwen3_vl.config import VisionConfig
+    from mlx_vlm.models.qwen3_vl.vision import VisionModel
+
+    config = VisionConfig(
+        model_type="qwen4_moe_vision",
+        depth=1,
+        hidden_size=8,
+        intermediate_size=16,
+        out_hidden_size=8,
+        num_heads=2,
+        num_position_embeddings=4,
+        in_channels=3,
+        patch_size=4,
+        temporal_patch_size=2,
+        spatial_merge_size=1,
+        deepstack_visual_indexes=[],
+    )
+    vision = VisionModel(config)
+    flat_dim = (
+        config.in_channels
+        * config.temporal_patch_size
+        * config.patch_size
+        * config.patch_size
+    )
+    weight_2d = mx.arange(config.hidden_size * flat_dim, dtype=mx.float32).reshape(
+        config.hidden_size, flat_dim
+    )
+    key = "vision_tower.patch_embed.proj.weight"
+    sanitized = vision.sanitize({key: weight_2d})
+    expected_shape = (
+        config.hidden_size,
+        config.temporal_patch_size,
+        config.patch_size,
+        config.patch_size,
+        config.in_channels,
+    )
+    assert sanitized[key].shape == expected_shape
+
+    # PatchEmbed flattens NDHWC back via moveaxis(4, 1), so matmul matches 2-D weight.
+    vision.patch_embed.proj.weight = sanitized[key]
+    vision.patch_embed.proj.bias = mx.zeros((config.hidden_size,), dtype=mx.float32)
+    patches = mx.arange(2 * flat_dim, dtype=mx.float32).reshape(2, flat_dim)
+    assert mx.allclose(vision.patch_embed(patches), patches @ weight_2d.T)
+
+    # Already-NDHWC 5-D weights pass through unchanged; NCDHW 5-D weights transpose.
+    assert mx.array_equal(vision.sanitize({key: sanitized[key]})[key], sanitized[key])
+    ncdhw = weight_2d.reshape(
+        config.hidden_size,
+        config.in_channels,
+        config.temporal_patch_size,
+        config.patch_size,
+        config.patch_size,
+    )
+    assert mx.array_equal(vision.sanitize({key: ncdhw})[key], sanitized[key])
+
+
+@pytest.mark.parametrize("first_head_bits", [4, 1])
+def test_qwen4_mlx_lm_layout_sanitize_and_load(tmp_path, first_head_bits):
+    from mlx_vlm.models.qwen4_exp.language import _find_nth_prime_after
+    from mlx_vlm.models.qwen4_exp.qwen4_exp import _LM_FOLDED_NORMS
+    from mlx_vlm.quantization.one_bit import OneBitEmbedding
+    from mlx_vlm.utils import _quantization_for_module_path
+
+    mx.random.seed(11)
+    values = regression_fields(model_case("qwen4_moe"))
+    text = values["text_config"]
+    text["hidden_size"] = 64
+    text["head_dim"] = 32
+    text["linear_key_head_dim"] = 32
+    text["linear_value_head_dim"] = 32
+    text["moe_intermediate_size"] = 32
+    text["shared_expert_intermediate_size"] = 32
+    text["hc_lowrank"] = 32
+    text["ple_embed_dim"] = 128
+    text["heads_per_ngram"] = 2
+    text["ngram_size"] = 3
+    text["ngram_vocab_size_base"] = 31
+    text["split_ngram_parts"] = 8
+    text["ple_layer_ids"] = [1]
+    values["vision_config"]["out_hidden_size"] = 64
+
+    module, _ = get_model_and_args(values)
+    config = module.ModelConfig.from_dict(values)
+    ref_model = module.Model(config)
+
+    # Rebind ref_model to per-head prime PLE tables so we can compare exact outputs
+    # against a quantized mlx-lm-layout checkpoint.
+    ple_emb = ref_model.language_model.layers[0].ple.ple_embedding
+    expected_sizes = [
+        _find_nth_prime_after(text["ngram_vocab_size_base"] - 1, h + 1)
+        for h in range(ple_emb.ngram_heads)
+    ]
+    assert ple_emb.ngram_heads_vocab_sizes.tolist() == expected_sizes
+    table = ple_emb.ngram_embedding
+    table.shard_sizes = tuple(expected_sizes)
+    table.shards = [nn.Embedding(size, table.dims) for size in expected_sizes]
+    offsets = [0]
+    for size in expected_sizes:
+        offsets.append(offsets[-1] + size)
+    table.shard_offsets = tuple(offsets)
+
+    head_prefix = "model.layers.0.ple.ple_embedding.ngram_embedding"
+    quantization = {"group_size": 32, "bits": 4, "mode": "affine"}
+    if first_head_bits == 1:
+        quantization[f"{head_prefix}.0"] = {
+            "group_size": 32,
+            "bits": 1,
+            "mode": "affine",
+        }
+
+    def quantize_reference(path, module):
+        if path == f"language_model.{head_prefix}.shards.0" and first_head_bits == 1:
+            return quantization[f"{head_prefix}.0"]
+        return (
+            "vision_tower" not in path
+            and not path.endswith("mlp.gate")
+            and hasattr(module, "to_quantized")
+            and module.weight.shape[-1] % 32 == 0
+        )
+
+    nn.quantize(
+        ref_model,
+        group_size=32,
+        bits=4,
+        class_predicate=quantize_reference,
+    )
+
+    ref_weights = dict(tree_flatten(ref_model.parameters()))
+    # Build an mlx-lm-layout checkpoint dictionary from ref_weights.
+    lm_weights = {}
+    for key, value in ref_weights.items():
+        if key.startswith("vision_tower."):
+            lm_key = "model." + key
+            if key == "vision_tower.patch_embed.proj.weight":
+                # NDHWC -> NCDHW -> flattened 2-D Linear weight
+                value = value.transpose(0, 4, 1, 2, 3).reshape(value.shape[0], -1)
+            lm_weights[lm_key] = value
+            continue
+        lm_key = key.removeprefix("language_model.")
+        if lm_key.endswith(
+            (
+                ".layer_multipliers",
+                ".ngram_heads_vocab_sizes",
+                ".ngram_heads_offsets",
+            )
+        ):
+            continue
+        if ".ngram_embedding.shards." in lm_key:
+            lm_key = lm_key.replace(".ngram_embedding.shards.", ".ngram_embedding.")
+        if lm_key.endswith(_LM_FOLDED_NORMS):
+            value = value.astype(mx.float32) + 1.0
+        lm_weights[lm_key] = value
+
+    # Merge block_inject_weight into input_mix_weight_down (weight, scales, biases).
+    for key in [k for k in lm_weights if k.endswith(".block_inject_weight.weight")]:
+        base = key[: -len("block_inject_weight.weight")]
+        for part in ("weight", "scales", "biases"):
+            inject_k = f"{base}block_inject_weight.{part}"
+            down_k = f"{base}input_mix_weight_down.{part}"
+            if inject_k in lm_weights:
+                lm_weights[down_k] = mx.concatenate(
+                    [lm_weights[down_k], lm_weights.pop(inject_k)], axis=0
+                )
+
+    # 1) Direct sanitize checks: key remap, norm unfold, mix split, PLE rebind, aliases.
+    target = module.Model(module.ModelConfig.from_dict(values))
+    sanitized = target.sanitize(lm_weights)
+    sanitized = module.VisionModel(config.vision_config).sanitize(sanitized)
+
+    assert set(sanitized.keys()) == set(ref_weights.keys())
+    for key in ref_weights:
+        assert sanitized[key].shape == ref_weights[key].shape, key
+
+    # Folded norms are unfolded; linear_attn.norm.weight is untouched.
+    norm_key = "language_model.model.layers.0.attn_hyper_connection.hc_norm.weight"
+    assert mx.allclose(sanitized[norm_key], ref_weights[norm_key], atol=1e-5)
+    gdn_norm = "language_model.model.layers.0.linear_attn.norm.weight"
+    assert mx.array_equal(sanitized[gdn_norm], ref_weights[gdn_norm])
+
+    # ShardedEmbedding was rebound to the per-head prime sizes.
+    rebound_table = target.language_model.layers[0].ple.ple_embedding.ngram_embedding
+    assert rebound_table.shard_sizes == tuple(expected_sizes)
+    assert len(rebound_table.shards) == len(expected_sizes)
+
+    # quantization_path_aliases maps mlx-lm per-head PLE and merged mix-down keys.
+    quant_map = {
+        "group_size": 32,
+        "bits": 4,
+        "model.layers.0.ple.ple_embedding.ngram_embedding.0": {
+            "group_size": 32,
+            "bits": 4,
+            "mode": "affine",
+        },
+        "model.layers.0.attn_hyper_connection.input_mix_weight_down": {
+            "group_size": 32,
+            "bits": 4,
+            "mode": "affine",
+        },
+    }
+    assert _quantization_for_module_path(
+        quant_map,
+        "language_model.model.layers.0.ple.ple_embedding.ngram_embedding.shards.0",
+        target,
+    ) == {"group_size": 32, "bits": 4, "mode": "affine"}
+    assert _quantization_for_module_path(
+        quant_map,
+        "language_model.model.layers.0.attn_hyper_connection.block_inject_weight",
+        target,
+    ) == {"group_size": 32, "bits": 4, "mode": "affine"}
+
+    # 2) Full load_model roundtrip from disk with strict loading and forward parity.
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), lm_weights)
+    values["quantization"] = quantization
+    (tmp_path / "config.json").write_text(json.dumps(values))
+    loaded = load_model(tmp_path)
+    shards = loaded.language_model.layers[0].ple.ple_embedding.ngram_embedding.shards
+    assert isinstance(
+        shards[0], OneBitEmbedding if first_head_bits == 1 else nn.QuantizedEmbedding
+    )
+    assert [shard.bits for shard in shards] == [first_head_bits, 4, 4, 4]
+
+    ids = mx.array([[3, 5, 2, 7, 9]])
+    expected_logits = ref_model.language_model(ids).logits
+    actual_logits = loaded.language_model(ids).logits
+    assert mx.allclose(actual_logits, expected_logits, atol=1e-4)
+
+    pixels = mx.random.normal((4, 24))
+    grid = mx.array([[1, 2, 2]])
+    expected_vis, _ = ref_model.vision_tower(pixels, grid)
+    actual_vis, _ = loaded.vision_tower(pixels, grid)
+    assert mx.allclose(actual_vis, expected_vis, atol=1e-4)
+
+    # 3) Existing mlx-vlm layout remains a no-op (no double unfold or key corruption).
+    bf16_model = module.Model(module.ModelConfig.from_dict(values))
+    bf16_weights = dict(tree_flatten(bf16_model.parameters()))
+    bf16_sanitized = bf16_model.sanitize(bf16_weights)
+    assert bf16_sanitized.keys() == bf16_weights.keys()
+    for key in bf16_weights:
+        assert mx.array_equal(bf16_sanitized[key], bf16_weights[key])
 
 
 @pytest.fixture

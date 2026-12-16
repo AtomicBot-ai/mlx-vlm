@@ -339,6 +339,8 @@ MTP_SPLITTERS: Dict[str, str] = {
     "qwen3_next": "mlx_vlm.speculative.drafters.qwen3_5_mtp.split:Qwen3NextMTPSplitter",
     "qwen4_exp": "mlx_vlm.speculative.drafters.qwen4_exp_mtp.split:Qwen4ExpMTPSplitter",
     "qwen4_exp_text": "mlx_vlm.speculative.drafters.qwen4_exp_mtp.split:Qwen4ExpMTPSplitter",
+    "qwen4_moe": "mlx_vlm.speculative.drafters.qwen4_exp_mtp.split:Qwen4ExpMTPSplitter",
+    "qwen4_moe_text": "mlx_vlm.speculative.drafters.qwen4_exp_mtp.split:Qwen4ExpMTPSplitter",
     "deepseek_v4": "mlx_vlm.speculative.drafters.deepseek_v4_mtp.split:DeepseekV4MTPSplitter",
     "deepseek_v41": "mlx_vlm.speculative.drafters.deepseek_v41_dspark.split:DeepseekV41DsparkSplitter",
     "deepseek_v41_text": "mlx_vlm.speculative.drafters.deepseek_v41_dspark.split:DeepseekV41DsparkSplitter",

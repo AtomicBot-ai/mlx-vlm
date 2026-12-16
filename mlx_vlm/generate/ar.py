@@ -77,6 +77,25 @@ def _get_batch_cache_eval_interval() -> int:
         return DEFAULT_CACHE_EVAL_INTERVAL
 
 
+def _prepare_image_prefill(model, input_ids, prefill_kwargs, left_padding=None):
+    """Set the forward's modality hint and return image spans in padded batch columns."""
+    token = getattr(model, "bidirectional_image_token_id", None)
+    if not isinstance(token, int):
+        return ()
+    rows = input_ids.tolist() if isinstance(input_ids, mx.array) else input_ids
+    spans = []
+    for i, row in enumerate(rows):
+        pad = left_padding[i] if left_padding is not None else 0
+        for start, end in _apc.media_token_spans(row, {token}):
+            spans.append((pad + start, pad + end))
+    prefill_kwargs["has_image_tokens"] = bool(spans)
+    return spans
+
+
+def _can_split_prefill(spans, column):
+    return not any(start < column < end for start, end in spans)
+
+
 def _position_seed(seed: int, row_id: int, position: int) -> int:
     x = (int(seed) ^ 0x9E3779B9) & 0xFFFFFFFF
     x = (x + (int(row_id) + 1) * 0x85EBCA6B) & 0xFFFFFFFF
@@ -432,9 +451,13 @@ def generate_step(
             for key in ("position_ids", "rope_deltas")
             if kwargs.get(key) is not None
         }
-        # Get input embeddings (handles both multimodal and text-only)
+        # Some embedding helpers need to distinguish a fresh prompt from
+        # the uncached suffix of a prompt supplied with a raw KV cache.
+        cache_kwargs = {}
+        if getattr(model, "uses_prompt_cache_for_embeddings", False):
+            cache_kwargs["prompt_cache"] = prompt_cache
         embedding_output = model.get_input_embeddings(
-            input_ids, pixel_values, mask=mask, **kwargs
+            input_ids, pixel_values, mask=mask, **cache_kwargs, **kwargs
         )
 
         inputs_embeds = embedding_output.inputs_embeds
@@ -443,6 +466,9 @@ def generate_step(
             model.language_model, "uses_token_padding_mask", False
         ):
             padding_mask = mask[:, -inputs_embeds.shape[1] :]
+            # Check once per prompt so unpadded chunks can use causal SDPA.
+            if mx.all(padding_mask).item():
+                padding_mask = None
 
         kwargs.update(
             {
@@ -452,6 +478,7 @@ def generate_step(
             }
         )
         kwargs.update(explicit_prompt_metadata)
+        image_spans = _prepare_image_prefill(model.language_model, input_ids, kwargs)
         policy_kwargs = kwargs
         if speculative_prefill_capture_kwargs:
             policy_kwargs = {**kwargs, **speculative_prefill_capture_kwargs}
@@ -474,17 +501,18 @@ def generate_step(
         checkpoint_lengths = sorted(
             int(n)
             for n in checkpoint_lengths
-            if prompt_cache_checkpoint is not None and 0 < n < inputs_embeds.shape[1]
+            if prompt_cache_checkpoint is not None
+            and 0 < n < inputs_embeds.shape[1]
+            and _can_split_prefill(image_spans, n)
         )
-        # Chunk whenever there is more than one prompt token left to process.
-        # The chunk loop discards its output, so the [B, N, vocab] logits are
-        # never evaluated; the unchunked path feeds the whole prompt to _step,
-        # which reads logits[:, -1, :] and so materializes every row. Gating on
-        # prefill_step_size made short prompts peak higher than long ones.
-        should_chunk = (
-            prefill_step_size is not None and inputs_embeds.shape[1] > 1
-        ) or bool(checkpoint_lengths)
-        if prefill_step_size is not None and should_chunk:
+        # Models requiring a single image prefill may still checkpoint at safe
+        # boundaries. Leave the remaining suffix intact after the last checkpoint.
+        checkpoint_only = (
+            prefill_step_size is None and bool(image_spans) and draft_model is None
+        )
+        if (prefill_step_size is not None and inputs_embeds.shape[1] > 1) or (
+            checkpoint_only and checkpoint_lengths
+        ):
             # Chunked prefill with embeddings
             total_tokens = inputs_embeds.shape[1]
             processed_tokens = 0
@@ -492,7 +520,12 @@ def generate_step(
                 total=total_tokens, desc="Prefill", unit="tok", disable=not verbose
             ) as pbar:
                 while inputs_embeds.shape[1] > 1:
-                    n_to_process = min(prefill_step_size, inputs_embeds.shape[1] - 1)
+                    if checkpoint_only and not checkpoint_lengths:
+                        break
+                    n_to_process = min(
+                        prefill_step_size or inputs_embeds.shape[1],
+                        inputs_embeds.shape[1] - 1,
+                    )
                     if (
                         checkpoint_lengths
                         and processed_tokens + n_to_process > checkpoint_lengths[0]
@@ -526,7 +559,8 @@ def generate_step(
                     mx.clear_cache()
                     pbar.update(n_to_process)
 
-            input_ids = input_ids[:, -1:]
+            if not checkpoint_only:
+                input_ids = input_ids[:, -1:]
 
         if padding_mask is not None:
             kwargs["mask"] = padding_mask
@@ -2048,7 +2082,7 @@ class PromptProcessingBatch:
             else []
         )
         self._inputs_embeds = inputs_embeds
-        self._prompt_kwargs = prompt_kwargs or {}
+        self._prompt_kwargs = dict(prompt_kwargs or {})
         self._prompt_length_aware_keys: List[str] = []
         if self._prompt_kwargs and self._inputs_embeds is not None:
             prompt_batch = self._inputs_embeds.shape[0]
@@ -2063,6 +2097,23 @@ class PromptProcessingBatch:
 
         # APC metadata used for post-prefill block harvest (per-row).
         self._apc_meta = apc_meta or []
+        self._image_spans = _prepare_image_prefill(
+            model, input_ids, self._prompt_kwargs, left_padding
+        )
+        # A checkpoint picked for one row can fall inside another row's image.
+        if self._image_spans:
+            for i, meta in enumerate(self._apc_meta):
+                if meta is None:
+                    continue
+                offset = left_padding[i] - int(meta.get("prefix_len") or 0)
+                checkpoints = meta.get("checkpoint_lengths")
+                if checkpoints is None:
+                    checkpoints = [meta.get("checkpoint_len") or 0]
+                meta["checkpoint_lengths"] = [
+                    n
+                    for n in checkpoints
+                    if n > 0 and _can_split_prefill(self._image_spans, n + offset)
+                ]
         self._apc_manager = apc_manager
         self._apc_coordinator = apc_coordinator
         self._prefill_extra_reserve_bytes = (
@@ -2136,8 +2187,7 @@ class PromptProcessingBatch:
             for c in self.prompt_cache:
                 prepare = getattr(c, "prepare", None)
                 if not callable(prepare):
-                    self._apc_harvest_enabled = False
-                    self._release_apc_meta_blocks()
+                    # The admitting engine still owns the picks if construction fails.
                     raise RuntimeError(
                         "APC mixed prefill requires a prompt cache with prepare()"
                     )
@@ -2196,10 +2246,8 @@ class PromptProcessingBatch:
             list(self._finished_prompt_logits.values()),
             self._speculative_prefill.chunks,
         )
-        if self._apc_manager is not None and self._apc_meta:
-            meta = self._apc_meta[idx]
-            if meta is not None:
-                self._apc_manager.release(meta.get("apc_blocks", []))
+        if self._apc_meta:
+            self._release_apc_row(self._apc_meta[idx])
 
         for rows in (
             self.uids,
@@ -2236,12 +2284,15 @@ class PromptProcessingBatch:
                 axis = 1 if _is_mrope_position_ids_prompt_kwarg(key, value) else 0
                 self._prompt_kwargs[key] = mx.take(value, keep_arr, axis=axis)
 
+    def _release_apc_row(self, meta):
+        if self._apc_manager is not None and meta is not None:
+            blocks = meta.pop("apc_blocks", None)
+            if blocks:
+                self._apc_manager.release(blocks)
+
     def _release_apc_meta_blocks(self):
-        if self._apc_manager is None:
-            return
         for meta in self._apc_meta:
-            if meta is not None:
-                self._apc_manager.release(meta.get("apc_blocks", []))
+            self._release_apc_row(meta)
 
     def _apc_uses_checkpoints(self) -> bool:
         coordinator = getattr(self, "_apc_coordinator", None)
@@ -2382,21 +2433,33 @@ class PromptProcessingBatch:
         # Finish shorter right-padded rows at a chunk boundary so we can keep
         # their last real token's logits before subsequent chunks consume pad.
         # Some models only return the final column's logits during prefill.
-        finished_rows = []
+        start = self._processed_prompt_columns
         if self._right_pad_per_row is not None:
-            start = self._processed_prompt_columns
-            pending_ends = [length for length in self._suffix_lens if length > start]
+            pending_ends = [
+                length
+                for length in self._suffix_lens
+                if length > start and _can_split_prefill(self._image_spans, length)
+            ]
             if pending_ends:
                 n = min(n, min(pending_ends) - start)
         checkpoint_col = self._next_apc_checkpoint_column()
         if checkpoint_col is not None:
-            n = min(n, checkpoint_col - self._processed_prompt_columns)
+            n = min(n, checkpoint_col - start)
         if n <= 0:
             return 0
+        end = start + n
+        # A shorter row may end inside a peer's image block. Keep that row's
+        # last real logits when the entire block finishes.
+        finished_rows = [
+            i
+            for i, length in enumerate(self._suffix_lens)
+            if self._right_pad_per_row is not None and start < length <= end
+        ]
         prompt_kwargs = {
             **self._prompt_kwargs_for_step(n),
             **self._speculative_prefill.kwargs,
-            "logits_to_keep": 1,
+            "logits_to_keep": 1
+            + max((end - self._suffix_lens[i] for i in finished_rows), default=0),
         }
         output = self.model(
             self._input_ids[:, :n],
@@ -2406,15 +2469,11 @@ class PromptProcessingBatch:
             **prompt_kwargs,
         )
         self._speculative_prefill.append(output)
-        if self._right_pad_per_row is not None:
-            end = self._processed_prompt_columns + n
-            finished_rows = [
-                i for i, length in enumerate(self._suffix_lens) if length == end
-            ]
+        if finished_rows:
             logits = output.logits if hasattr(output, "logits") else output
             for i in finished_rows:
                 self._finished_prompt_logits[self.uids[i]] = mx.contiguous(
-                    mx.array(logits[i, -1])
+                    mx.array(logits[i, self._suffix_lens[i] - end - 1])
                 )
             del logits
         # Unused lazy logits can retain previous KV buffers during admission.
@@ -2653,7 +2712,7 @@ class PromptProcessingBatch:
                         # A third, full-prompt copy would evict the intermediate
                         # checkpoint from the default two-entry LRU. The guard
                         # checkpoint also serves conversation extensions.
-                        self._apc_manager.release(meta.get("apc_blocks", []))
+                        self._release_apc_row(meta)
                         continue
                     coordinator = getattr(self, "_apc_coordinator", None)
                     if coordinator is not None:
@@ -2663,7 +2722,6 @@ class PromptProcessingBatch:
                             batch_idx=batch_idx,
                             extra_hash=meta.get("extra_hash", 0),
                             skip_first_n_tokens=meta.get("prefix_len", 0),
-                            blocks_in_use=meta.get("apc_blocks", []),
                         )
                     elif self._apc_mode == "exact":
                         prompt_cache = self._apc_prompt_cache_for_store(batch_idx)
@@ -2673,7 +2731,6 @@ class PromptProcessingBatch:
                                 prompt_cache,
                                 extra_hash=meta.get("extra_hash", 0),
                             )
-                        self._apc_manager.release(meta.get("apc_blocks", []))
                     else:
                         _apc.commit_prefix_blocks(
                             self._apc_manager,
@@ -2682,14 +2739,12 @@ class PromptProcessingBatch:
                             batch_idx=batch_idx,
                             extra_hash=meta.get("extra_hash", 0),
                             skip_first_n_tokens=meta.get("prefix_len", 0),
-                            blocks_in_use=meta.get("apc_blocks", []),
                         )
+                    self._release_apc_row(meta)
             except Exception as e:
                 logger.warning("APC harvest failed during batched prefill: %s", e)
                 # Best effort — release any acquired prefix blocks.
-                for meta in self._apc_meta:
-                    if meta is not None:
-                        self._apc_manager.release(meta.get("apc_blocks", []))
+                self._release_apc_meta_blocks()
 
         self.uids = []
         self.prompt_cache = []
@@ -2894,9 +2949,11 @@ class BatchGenerator:
 
     def _apc_media_token_ids(self) -> set[int]:
         config = getattr(self.model, "config", None)
-        if config is None:
-            return set()
-        return _apc.multimodal_token_ids_from_config(config)
+        ids = _apc.multimodal_token_ids_from_config(config)
+        image_token = getattr(self.model, "bidirectional_image_token_id", None)
+        if isinstance(image_token, int):
+            ids.add(image_token)
+        return ids
 
     def _apc_safe_prefix_lookup_min(self, ids_list: List[int]) -> int:
         safe_min = _apc.media_safe_prefix_min(ids_list, self._apc_media_token_ids())
@@ -3289,6 +3346,12 @@ class BatchGenerator:
         return self._stream
 
     def close(self):
+        # A failed prefill may still own warm-prefix leases. Releasing them
+        # must not evaluate the failed prompt's MLX arrays.
+        prompt_batch = getattr(self, "_prompt_batch", None)
+        if prompt_batch is not None and getattr(self, "apc_manager", None) is not None:
+            prompt_batch._release_apc_meta_blocks()
+            self._prompt_batch = None
         if self._wire_stack is not None:
             self._wire_stack.close()
             self._wire_stack = None

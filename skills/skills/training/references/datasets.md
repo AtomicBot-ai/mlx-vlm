@@ -18,7 +18,7 @@ For each split: `rows`, `columns`, `format`, `algorithms`, `sampled_rows`, `text
 | `question_answer` | `question`, `answer` | `sft` |
 | `text` | `text` | `uft` |
 | `preference` | `chosen`, `rejected` | `orpo`, `dpo` |
-| `reward` | `prompt`, `answer` | `grpo` |
+| `reward` | `prompt`, `answer` | `grpo`, `ppo` |
 | `unknown` | anything else | map the columns with `dataset_config` |
 
 ## Row examples

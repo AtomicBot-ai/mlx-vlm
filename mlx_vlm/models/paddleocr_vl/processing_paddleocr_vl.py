@@ -179,7 +179,10 @@ class ImageProcessor(BaseImageProcessor):
         data = {}
         pixel_values, vision_grid_thws = [], []
         if images is not None:
-            processed_images = []
+            if temporal_patch_size != 1:
+                raise ValueError(
+                    f"temporal_patch_size must be 1!, but got {temporal_patch_size}!"
+                )
             for image in images:
                 width, height = image.size
                 resized_height, resized_width = smart_resize(
@@ -200,43 +203,20 @@ class ImageProcessor(BaseImageProcessor):
                     std = np.array(self.image_std).reshape(1, 1, 3)
                     img_array = (img_array - mean) / std
 
-                processed_images.append(img_array)
-
-            patches = np.array(processed_images)
-
-            if patches.shape[1] > 3:
-                patches = patches.transpose(0, 3, 1, 2)
-            if patches.shape[0] == 1:
-                patches = np.tile(patches, (temporal_patch_size, 1, 1, 1))
-
-            channel = patches.shape[1]
-            grid_t = patches.shape[0] // temporal_patch_size
-            grid_h, grid_w = (
-                resized_height // patch_size,
-                resized_width // patch_size,
-            )
-            patches = patches.reshape(
-                grid_t,
-                temporal_patch_size,
-                channel,
-                grid_h,
-                patch_size,
-                grid_w,
-                patch_size,
-            )
-            patches = patches.transpose(0, 3, 5, 2, 1, 4, 6)
-            if temporal_patch_size != 1:
-                raise ValueError(
-                    f"temporal_patch_size must be 1!, but got {temporal_patch_size}!"
+                grid_h = resized_height // patch_size
+                grid_w = resized_width // patch_size
+                channel = img_array.shape[-1]
+                patches = img_array.reshape(
+                    grid_h, patch_size, grid_w, patch_size, channel
+                ).transpose(0, 2, 4, 1, 3)
+                pixel_values.append(
+                    patches.reshape(grid_h * grid_w, channel, patch_size, patch_size)
                 )
-            flatten_patches = patches.reshape(
-                grid_t * grid_h * grid_w, channel, patch_size, patch_size
-            )
-            image_grid_thw = (grid_t, grid_h, grid_w)
-            pixel_values.extend(flatten_patches)
-            vision_grid_thws.append(image_grid_thw)
+                vision_grid_thws.append((1, grid_h, grid_w))
 
-        pixel_values = np.array([pixel_values])
+        if pixel_values:
+            pixel_values = np.concatenate(pixel_values, axis=0)
+        pixel_values = np.asarray(pixel_values)[None]
         vision_grid_thws = np.array(vision_grid_thws)
         data.update({"pixel_values": pixel_values, "image_grid_thw": vision_grid_thws})
 
@@ -304,16 +284,20 @@ class PaddleOCRVLProcessor(ProcessorMixin):
                 if value is not None:
                     images_kwargs[key] = value
 
+        if text is not None and not isinstance(text, list):
+            text = [text]
+
         if images is not None:
             image_inputs = self.image_processor(images=images, **images_kwargs)
             image_grid_thw = image_inputs["image_grid_thw"]
+            if text is not None:
+                placeholders = sum(prompt.count(self.image_token) for prompt in text)
+                if placeholders != len(image_grid_thw):
+                    raise ValueError(
+                        f"Found {placeholders} image placeholders for {len(image_grid_thw)} images."
+                    )
 
-        if text is None:
-            text = [""]
-        elif not isinstance(text, list):
-            text = [text]
-
-        text = [t for t in text]  # Copy to avoid modifying original
+        text = list(text) if text is not None else [""]
 
         if images is not None:
             index = 0

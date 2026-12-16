@@ -106,6 +106,7 @@ jobs:
             # Run the training API first so its compilation starts early.
             tests: >-
               tests/test_training_api.py
+              tests/test_training_asr.py
               tests/test_cache.py
               tests/test_model_ops.py
               tests/test_moe_offload.py
@@ -129,6 +130,7 @@ jobs:
               tests/test_training_qat_export.py
               tests/test_training_notebooks.py
               tests/test_training_padding_mask.py
+              tests/test_training_ppo.py
               tests/test_training_vlm.py
           - group: models
             suite: Models, processors & speculation
@@ -146,6 +148,7 @@ jobs:
               tests/test_muse_spark_kernels.py
               tests/test_oxr.py
               tests/test_position_embedding_resize.py
+              tests/test_chat_template_sandbox.py
               tests/test_processors.py
               tests/test_speculative.py
           - group: media

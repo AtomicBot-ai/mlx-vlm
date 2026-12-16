@@ -1882,6 +1882,8 @@ class LanguageModel(nn.Module):
             cache is not None
             and inputs.ndim == 2
             and inputs.shape[1] == 1
+            # This decode path only returns the final pre-mixer hidden state.
+            and not capture_layer_ids
             and callable(batch_invariant_decode)
             and (
                 supports_batch_invariant_decode is None

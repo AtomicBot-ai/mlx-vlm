@@ -92,6 +92,11 @@ class LoRALinear(nn.Module):
         )
         self.lora_b = mx.zeros(shape=(r, output_dims))
 
+    @property
+    def weight(self):
+        """The base weight, for model code that reads its dtype or shape."""
+        return self.linear.weight
+
     def __call__(self, x):
         y = self.linear(x)
         z = (self.dropout(x) @ self.lora_a) @ self.lora_b

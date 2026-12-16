@@ -70,6 +70,17 @@ DEFAULT_ENABLE_THINKING = False
 METRICS_HISTORY_LIMIT = 100
 METRICS_RECENT_LIMIT = 32
 _DRAFT_BLOCK_SIZE_FROM_ENV = object()
+_WORKER_STOPPED = "The generation worker stopped. Retry the request."
+_BATCH_SETTINGS = (
+    "temperature",
+    "top_p",
+    "top_k",
+    "seed",
+    "top_n_sigma",
+    "p_less",
+    "typical_p",
+    "logprobs",
+)
 
 
 class PromptTooLongError(ValueError):
@@ -115,6 +126,15 @@ def _notify_queues(queues, *items):
                 queue.put(item)
             except Exception:
                 break
+
+
+def _close_batch(engine):
+    close = getattr(engine, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            logger.exception("Error closing generation batch")
 
 
 def get_prefill_step_size():
@@ -867,6 +887,11 @@ class QueuedGenerationRequest:
     queued_at: float = field(default_factory=time.perf_counter)
     session: Optional[InferenceSession] = None
 
+    def fail(self, error):
+        _notify_queues((self.rqueue,), error, None)
+        if self.session is not None and self.session is not self.rqueue:
+            _notify_queues((self.session,), error, None)
+
 
 @dataclass
 class GenerationMetrics:
@@ -1155,6 +1180,7 @@ class ResponseGenerator:
         self.apc_mode = None
         self.tokenizer = None
         self.requests: Queue = Queue()
+        self._admission_lock = Lock()
         self._stop = False
         self._ready = Event()
         self._load_error: Optional[Exception] = None
@@ -1173,14 +1199,32 @@ class ResponseGenerator:
         )
 
     def stop_and_join(self, timeout: float = 10.0):
-        self._stop = True
-        self.requests.put(None)
+        with self._admission_lock:
+            self._stop = True
+            self.requests.put(None)
         self._thread.join(timeout=timeout)
         if self._thread.is_alive():
             logger.info(
                 "Generation thread still draining in-flight requests; "
                 "letting it finish in the background."
             )
+
+    def worker_exited(self) -> bool:
+        """True once the generation thread has ended and can take no requests."""
+        thread = getattr(self, "_thread", None)
+        return thread is not None and not thread.is_alive()
+
+    def _fail_queued_requests(self):
+        # Nothing reads the queue once the worker ends; answer what is left so
+        # those callers do not block until their client times out.
+        error = self._load_error or RuntimeError(_WORKER_STOPPED)
+        while True:
+            try:
+                request = self.requests.get_nowait()
+            except QueueEmpty:
+                return
+            if request is not None:
+                request.fail(error)
 
     def wait_until_ready(self, timeout: Optional[float] = None):
         if not self._ready.wait(timeout):
@@ -1297,6 +1341,8 @@ class ResponseGenerator:
         session: Optional[InferenceSession] = None,
     ) -> Tuple[GenerationContext, "_TokenIterator"]:
         self.wait_until_ready()
+        if self._stop:
+            raise RuntimeError(_WORKER_STOPPED)
         args = args or GenerationArguments(max_tokens=get_server_max_tokens())
         if (
             session is not None
@@ -1394,7 +1440,10 @@ class ResponseGenerator:
             len(audio or []),
             len(videos or []),
         )
-        self.requests.put(queued_request)
+        with self._admission_lock:
+            if self._stop:
+                raise RuntimeError(_WORKER_STOPPED)
+            self.requests.put(queued_request)
 
         # Block until the GPU thread sends back the context
         ctx = rqueue.get()
@@ -1891,7 +1940,9 @@ class ResponseGenerator:
         try:
             self._run_impl()
         finally:
-            self._stop = True
+            with self._admission_lock:
+                self._stop = True
+            self._fail_queued_requests()
             wire_context = getattr(self, "_wire_context", None)
             if wire_context is not None:
                 wire_context.__exit__(None, None, None)
@@ -1911,7 +1962,33 @@ class ResponseGenerator:
                 clear_mlx_streams()
                 mx.clear_cache()
 
-    def _start_batch_request(self, request, batch_gen, active, generation_stream):
+    def _new_batch(self, args):
+        return BatchGenerator(
+            self.model.language_model,
+            self.processor,
+            stop_tokens=self.stop_tokens,
+            sampler=self._make_sampler(args),
+            kv_bits=self.kv_bits,
+            kv_key_bits=getattr(self, "kv_key_bits", None),
+            kv_value_bits=getattr(self, "kv_value_bits", None),
+            kv_key_scheme=getattr(self, "kv_key_scheme", None),
+            kv_value_scheme=getattr(self, "kv_value_scheme", None),
+            kv_group_size=self.kv_group_size,
+            kv_quant_scheme=self.kv_quant_scheme,
+            quantized_kv_start=self.quantized_kv_start,
+            compute_logprobs=bool(args.logprobs),
+            top_logprobs_k=self.top_logprobs_k if args.logprobs else 0,
+            stream=mx.default_stream(mx.default_device()),
+            manage_wired_limit=False,
+            apc_manager=self.apc_manager,
+            draft_model=self.draft_model,
+            draft_kind=self.draft_kind,
+            draft_block_size=self._effective_draft_block_size(),
+            greedy_sampling=args.temperature == 0,
+            prefill_step_size=self._effective_prefill_step_size(),
+        )
+
+    def _start_batch_request(self, request, batch_gen, active):
         rqueue = request.rqueue
         raw_inputs = request.raw_inputs
         prompt_tokens = request.prompt_tokens
@@ -1919,30 +1996,7 @@ class ResponseGenerator:
         images = request.images
         log_state = self._log_prefill_started(request, backend="continuous_batching")
         if batch_gen is None:
-            batch_gen = BatchGenerator(
-                self.model.language_model,
-                self.processor,
-                stop_tokens=self.stop_tokens,
-                sampler=self._make_sampler(args),
-                kv_bits=self.kv_bits,
-                kv_key_bits=getattr(self, "kv_key_bits", None),
-                kv_value_bits=getattr(self, "kv_value_bits", None),
-                kv_key_scheme=getattr(self, "kv_key_scheme", None),
-                kv_value_scheme=getattr(self, "kv_value_scheme", None),
-                kv_group_size=self.kv_group_size,
-                kv_quant_scheme=self.kv_quant_scheme,
-                quantized_kv_start=self.quantized_kv_start,
-                compute_logprobs=bool(args.logprobs),
-                top_logprobs_k=self.top_logprobs_k if args.logprobs else 0,
-                stream=generation_stream,
-                manage_wired_limit=False,
-                apc_manager=self.apc_manager,
-                draft_model=self.draft_model,
-                draft_kind=self.draft_kind,
-                draft_block_size=self._effective_draft_block_size(),
-                greedy_sampling=args.temperature == 0,
-                prefill_step_size=self._effective_prefill_step_size(),
-            )
+            batch_gen = self._new_batch(args)
 
         # Vision encoder runs on the GPU thread; text tokenization
         # already happened on the caller thread.
@@ -1992,7 +2046,7 @@ class ResponseGenerator:
             scheduler = getattr(self, "distributed_schedule", None)
             if scheduler is not None:
                 scheduler.fail(e)
-            rqueue.put(e)
+            request.fail(e)
             return batch_gen
 
         rqueue.put(GenerationContext(uid=uid, prompt_tokens=prompt_tokens))
@@ -2018,19 +2072,7 @@ class ResponseGenerator:
     def _batch_key(self, request):
         """Only combine requests with compatible sampling and output settings."""
         args = request.args
-        key = tuple(
-            getattr(args, name)
-            for name in (
-                "temperature",
-                "top_p",
-                "top_k",
-                "seed",
-                "top_n_sigma",
-                "p_less",
-                "typical_p",
-                "logprobs",
-            )
-        )
+        key = tuple(getattr(args, name) for name in _BATCH_SETTINGS)
         # DFlash and MTP own extractable per-row state. Other speculative iterators
         # still require a dedicated group to retain their generator closure.
         if (
@@ -2117,6 +2159,12 @@ class ResponseGenerator:
                 if capacity is not None and running >= capacity:
                     continue
                 engine, active = groups[key]
+                if engine is None:
+                    # Recreate the compatible engine from its sampling settings.
+                    # A dedicated speculative group can also have a session ID suffix.
+                    args = GenerationArguments(**dict(zip(_BATCH_SETTINGS, key)))
+                    engine = self._new_batch(args)
+                    groups[key] = (engine, active)
                 manager = getattr(engine, "apc_manager", None)
                 if manager is not None and decisions is None:
                     # Concatenation can allocate the entire merged cache before
@@ -2177,14 +2225,40 @@ class ResponseGenerator:
         # A group contains all compatible requests, including resumable ones.
         # Suspended rows own a cache snapshot and small per-request state only.
         groups, suspended = {}, {}
-        max_num_seqs = get_max_num_seqs()
+        admitting = deque()
         scheduler = None
         if runtime.distributed_worker is not None:
             from .distributed_schedule import DistributedBatchScheduler
 
             scheduler = DistributedBatchScheduler(runtime.distributed_worker)
         self.distributed_schedule = scheduler
+        try:
+            self._run_batches(groups, suspended, admitting)
+        finally:
+            error = self._load_error or RuntimeError(_WORKER_STOPPED)
+            if scheduler is not None:
+                scheduler.fail_pending(error)
+            for request in admitting:
+                request.fail(error)
+            for _, active in groups.values():
+                for info in active.values():
+                    output = info["rqueue"]
+                    if isinstance(output, InferenceSession):
+                        output.dispose(str(error))
+                    else:
+                        _notify_queues((output,), error, None)
+            for session, (_, checkpoint, _, _) in suspended.items():
+                session.dispose("The model was unloaded. Regenerate the response.")
+                try:
+                    BatchGenerator.discard(checkpoint)
+                except Exception:
+                    logger.exception("Error discarding a suspended batch")
+            for engine, _ in groups.values():
+                _close_batch(engine)
 
+    def _run_batches(self, groups, suspended, admitting):
+        max_num_seqs = get_max_num_seqs()
+        scheduler = self.distributed_schedule
         while scheduler is not None or not (
             self._stop
             and not any(active for _, active in groups.values())
@@ -2196,8 +2270,9 @@ class ResponseGenerator:
                     new_items, cancelled, should_stop = scheduler.next(
                         self, groups, max_num_seqs
                     )
+                    admitting.extend(new_items)
                 except Exception as error:
-                    scheduler.abort(error, self, groups)
+                    self._load_error = error
                     break
                 if should_stop:
                     break
@@ -2222,29 +2297,26 @@ class ResponseGenerator:
                         else 0.0
                     ),
                 )
+                admitting.extend(new_items)
             if should_stop and not running:
                 break
-            for request in new_items:
-                key = self._batch_key(request)
-                engine, active = groups.get(key, (None, {}))
+            while admitting:
+                request = admitting[0]
                 try:
-                    engine = self._start_batch_request(
-                        request, engine, active, generation_stream
-                    )
+                    key = self._batch_key(request)
+                    engine, active = groups.get(key, (None, {}))
+                    engine = self._start_batch_request(request, engine, active)
                     groups[key] = (engine, active)
                 except Exception as error:
                     if scheduler is not None:
                         scheduler.fail(error)
-                    queues = {id(request.rqueue): request.rqueue}
-                    if request.session is not None:
-                        queues[id(request.session)] = request.session
-                    _notify_queues(queues.values(), error, None)
+                    request.fail(error)
+                admitting.popleft()
 
             for key, (engine, active) in list(groups.items()):
                 if not active:
                     if not any(state[0] == key for state in suspended.values()):
-                        if callable(getattr(engine, "close", None)):
-                            engine.close()
+                        _close_batch(engine)
                         del groups[key]
                     continue
                 try:
@@ -2256,22 +2328,18 @@ class ResponseGenerator:
                     _notify_queues(
                         (info["rqueue"] for info in active.values()), error, None
                     )
-                    for uid in list(active):
-                        engine.remove(uid)
+                    try:
+                        for uid in list(active):
+                            engine.remove(uid)
+                    except Exception:
+                        # Removal evaluates arrays and can hit the same Metal
+                        # out-of-memory error. Drop the engine instead of
+                        # letting the error end the worker thread.
+                        logger.exception("Error releasing a failed batch")
+                        _close_batch(engine)
+                        groups[key] = (None, active)
+                        mx.clear_cache()
                     active.clear()
-
-        for session, (_, checkpoint, _, _) in suspended.items():
-            session.dispose("The model was unloaded. Regenerate the response.")
-            BatchGenerator.discard(checkpoint)
-        suspended.clear()
-        for engine, active in groups.values():
-            for uid, info in active.items():
-                queue = info["rqueue"]
-                if isinstance(queue, InferenceSession):
-                    queue.dispose("The model was unloaded. Regenerate the response.")
-                engine.remove(uid)
-            if callable(getattr(engine, "close", None)):
-                engine.close()
 
     def _run_diffusion(self):
         """Run diffusion requests, retaining paused iterators at block boundaries.
@@ -2287,8 +2355,12 @@ class ResponseGenerator:
 
         def release(uid, error=None):
             output, iterator = active.pop(uid)
-            with mx.stream(generation_stream):
-                iterator.close()
+            try:
+                with mx.stream(generation_stream):
+                    iterator.close()
+            except Exception as close_error:
+                logger.exception("Error closing diffusion iterator")
+                error = error or close_error
             if error is not None:
                 if isinstance(output, InferenceSession):
                     output.dispose(str(error))
@@ -2485,8 +2557,8 @@ class ResponseGenerator:
         except _apc.APCAdmissionError as error:
             if error.uid not in active:
                 raise
-            info = active.pop(error.uid)
             batch_gen.remove(error.uid)
+            info = active.pop(error.uid)
             _notify_queues([info["rqueue"]], error, None)
             return
         self._log_prefill_progress(batch_gen, active)
