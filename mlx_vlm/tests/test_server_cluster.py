@@ -624,6 +624,127 @@ async def test_loading_progress_is_visible_before_relay_finishes(
     assert "progress" in operation.result  # Keep measurements in the terminal result.
 
 
+async def test_cancel_attached_load_waits_for_relay_before_retry(control, monkeypatch):
+    await register_pair(control)
+    monkeypatch.setattr(control, "check_model", AsyncMock())
+    monkeypatch.setattr(management.Coordinator, "_health", AsyncMock())
+    monkeypatch.setattr(control, "stage_model", AsyncMock(return_value="/models/id"))
+    entered, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def relay(*args, **kwargs):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            draining.set()
+            await release.wait()
+
+    monkeypatch.setattr(management.Coordinator, "relay", relay)
+    monkeypatch.setattr(
+        httpx.AsyncClient, "get", AsyncMock(return_value=httpx.Response(200, json={}))
+    )
+    routes = {r.path: r.endpoint for r in management.router(lambda: None).routes}
+    cancel = routes["/v1/cluster/operations/{operation_id}/cancel"]
+    op = await control.begin("start", StartGroup(model="org/model"), None)
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        await cancel(op.id)
+        await asyncio.wait_for(draining.wait(), 3)
+        assert op.status == "running"
+        with pytest.raises(HTTPException):
+            await control.begin("start", StartGroup(), None)
+    finally:
+        release.set()
+        await asyncio.gather(*control.tasks)
+    assert op.error.code == "start_cancelled"
+    assert not control.running and runtime.distributed_coordinator is None
+    retry = await control.begin("start", StartGroup(), None)
+    await asyncio.gather(*control.tasks)
+    assert retry.status == "succeeded"
+
+
+@pytest.mark.parametrize("failure", [False, True])
+async def test_explicit_worker_drain_requires_every_ack(control, monkeypatch, failure):
+    await register_pair(control)
+    monkeypatch.setattr(management.Coordinator, "_health", AsyncMock())
+    op = await control.begin("start", StartGroup(), None)
+    await asyncio.gather(*control.tasks)
+    assert op.status == "succeeded"
+    calls = []
+
+    async def post(client, url, *, headers, json):
+        assert headers == {"Authorization": "Bearer worker-secret"}
+        assert json == {"group_id": "g1"}
+        calls.append(url)
+        done = calls.count(url) > 1
+        group = "stale" if failure and "://a/" in url else "g1"
+        return httpx.Response(
+            200 if done else 202,
+            request=httpx.Request("POST", url),
+            json={"group_id": group, "quiescent": done},
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    wrong = await control.begin("stop", StopGroup(shutdown_group_id="old"), None)
+    await asyncio.gather(*control.tasks)
+    assert wrong.error.code == "group_identity_mismatch" and not calls
+    stop = await control.begin("stop", StopGroup(shutdown_group_id="g1"), None)
+    await asyncio.gather(*control.tasks)
+    assert len(set(calls)) == 2 and len(calls) >= 3
+    if failure:
+        assert stop.status == "failed" and control.state == "failed"
+    else:
+        assert (
+            stop.result["quiescent"] and not stop.result["external_processes_stopped"]
+        )
+
+
+def test_worker_shutdown_requires_identity_and_waits_for_gpu(
+    control, monkeypatch, tmp_path
+):
+    import mlx.core as mx
+
+    from mlx_vlm.server.distributed import DistributedWorker
+
+    monkeypatch.setattr(mx.distributed, "init", lambda **kw: NS(size=lambda: 2))
+    worker = DistributedWorker("ring", tmp_path)
+    monkeypatch.setattr(runtime, "distributed_worker", worker)
+    monkeypatch.setenv("MLX_VLM_GROUP_ID", "g1")
+    unload = Mock()
+    monkeypatch.setattr(server._app_module, "unload_model_sync", unload)
+    release = threading.Event()
+    generator = Mock(_gpu_drained=False)
+
+    def finish(timeout):
+        assert timeout is None
+        assert release.wait(5)
+        generator._gpu_drained = True
+
+    generator.stop_and_join.side_effect = finish
+    worker.track_generator(generator)
+    route = "/internal/distributed/shutdown"
+    client = TestClient(server.app)
+    try:
+        assert client.post(route, json={"group_id": "g1"}).status_code == 401
+        client.headers.update({"Authorization": "Bearer public-secret"})
+        assert client.post(route, json={"group_id": "old"}).status_code == 409
+        assert not worker.shutdown_requested.is_set()
+        for _ in range(2):
+            assert client.post(route, json={"group_id": "g1"}).status_code == 202
+        assert worker.shutdown_requested.is_set() and not unload.called
+        release.set()
+        assert worker.shutdown_complete.wait(3)
+        response = client.post(route, json={"group_id": "g1"})
+        assert response.status_code == 200 and response.json()["quiescent"]
+        generator.stop_and_join.assert_called_once_with(timeout=None)
+        unload.assert_called_once_with()
+    finally:
+        release.set()
+        if worker._shutdown_thread:
+            worker._shutdown_thread.join(3)
+        client.close()
+
+
 async def test_loading_warmup_does_not_block_worker_health(control, monkeypatch):
     from mlx_vlm.server import openai
 
@@ -634,7 +755,11 @@ async def test_loading_warmup_does_not_block_worker_health(control, monkeypatch)
         assert release.wait(3)
         raise HTTPException(400, "test checkpoint unavailable")
 
-    monkeypatch.setattr(runtime, "distributed_worker", NS(info=lambda: {}))
+    monkeypatch.setattr(
+        runtime,
+        "distributed_worker",
+        NS(info=lambda: {}, shutdown_requested=threading.Event()),
+    )
     monkeypatch.setattr(openai, "get_cached_model", loading)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=server.app),

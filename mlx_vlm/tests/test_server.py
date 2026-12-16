@@ -5774,7 +5774,9 @@ class TestCompaction:
     def test_distributed_chat_never_restores_rank_local_compaction_cache(
         self, mocked, client, monkeypatch
     ):
-        monkeypatch.setattr(server.runtime, "distributed_worker", object())
+        monkeypatch.setattr(
+            server.runtime, "distributed_worker", NS(shutdown_requested=Event())
+        )
         restore = Mock(side_effect=AssertionError("Rank-local compaction cache used"))
         monkeypatch.setattr(compaction.chat_cache, "restore", restore)
         monkeypatch.setitem(client.headers, "X-MLX-Distributed-Request", "a" * 32)

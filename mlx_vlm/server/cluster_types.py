@@ -192,6 +192,13 @@ class StartGroup(Contract):
 
 
 class StopGroup(Contract):
+    shutdown_group_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=256,
+        description="Quiesce this attached group for termination by its owner. "
+        "Omit to detach without shutting down external workers.",
+    )
     drain_timeout_seconds: float = Field(default=60, gt=0, le=7200)
     discard_continuations: bool = False
 
