@@ -12,7 +12,7 @@ import traceback
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, is_dataclass
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, get_args
 
 import mlx.core as mx
 import numpy as np
@@ -60,6 +60,16 @@ class AudioSpeechRequest(FlexibleBaseModel):
     verbose: bool = False
 
 
+TranscriptMode = Literal["verbatim", "clean"]
+
+
+def _form_transcript_mode(form) -> Optional[TranscriptMode]:
+    value = form.get("transcript_mode")
+    if value is not None and value not in get_args(TranscriptMode):
+        raise HTTPException(400, "transcript_mode must be verbatim or clean")
+    return value
+
+
 class AudioTranscriptionRequest(FlexibleBaseModel):
     model: str
     task: Optional[str] = None
@@ -76,6 +86,7 @@ class AudioTranscriptionRequest(FlexibleBaseModel):
     context: Optional[str] = None
     prefill_step_size: int = 2048
     text: Optional[str] = None
+    transcript_mode: Optional[TranscriptMode] = None
     word_timestamps: bool = False
     timestamp_granularities: Optional[List[str]] = Field(default=None)
 
@@ -523,6 +534,7 @@ async def _parse_transcription_request(
         context=_clean_form_value(form.get("context")),
         prefill_step_size=_form_int(form.get("prefill_step_size"), default=2048),
         text=_clean_form_value(form.get("text")),
+        transcript_mode=_form_transcript_mode(form),
         word_timestamps=_form_bool(form.get("word_timestamps"), default=False),
         timestamp_granularities=timestamp_granularities or None,
     )
@@ -684,6 +696,15 @@ def _build_stt_generate_kwargs(
     prompt = request.prompt
     accepted = _callable_parameters(model.generate)
     params = accepted["params"] if accepted is not None else {}
+
+    # A generic **kwargs wrapper can silently ignore this preference.
+    mode = params.get("transcript_mode")
+    if request.transcript_mode is not None:
+        if mode is None or mode.kind not in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            raise HTTPException(400, "Selected model does not support transcript_mode.")
 
     # Omit the argument when the backend declares a default (including None).
     # Keep the server fallback for required parameters and **kwargs wrappers.

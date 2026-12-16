@@ -10172,7 +10172,9 @@ class _AudioModel:
     def __init__(self, result=None):
         self.result, self.calls = result, []
 
-    def generate(self, value, **kwargs):
+    def generate(self, value, *, transcript_mode=None, **kwargs):
+        if transcript_mode is not None:
+            kwargs["transcript_mode"] = transcript_mode
         key = "text" if self.result is None else "path"
         self.calls.append({key: value, **kwargs})
         if self.result is not None:
@@ -10261,8 +10263,26 @@ def test_audio_speech_stream_bad_model_returns_error_before_headers(
         ),
         ("transcriptions", {"response_format": "text"}, "Plain text transcript.", {}),
         ("translations", {}, "Translated transcript.", {"task": "translate"}),
+        (
+            "transcriptions",
+            {"transcript_mode": "clean", "word_timestamps": "true"},
+            "Hello.",
+            {"transcript_mode": "clean", "word_timestamps": True},
+        ),
+        (
+            "transcriptions",
+            {"transcript_mode": "verbatim"},
+            "Um, hello.",
+            {"transcript_mode": "verbatim"},
+        ),
     ],
-    ids=["transcription-json", "transcription-text", "translation"],
+    ids=[
+        "transcription-json",
+        "transcription-text",
+        "translation",
+        "clean",
+        "verbatim",
+    ],
 )
 def test_audio_transcription_request(
     audio_client, monkeypatch, endpoint, options, text, forwarded
@@ -10281,6 +10301,7 @@ def test_audio_transcription_request(
     else:
         assert response.json() == {"text": text}
     assert {key: fake.calls[0][key] for key in forwarded} == forwarded
+    assert ("transcript_mode" in fake.calls[0]) == ("transcript_mode" in options)
     assert fake.calls[0]["max_tokens"] == 1024
     loader.assert_called_once_with("fake-stt", model_kind="audio_stt")
 
@@ -10494,6 +10515,38 @@ def test_audio_tts_and_stt_caches_are_independent(monkeypatch):
     cached_tts_model, _, _ = server.get_cached_model("fake-tts", model_kind="audio_tts")
 
     assert cached_tts_model is fake_tts
+
+
+@pytest.mark.parametrize("response_format", ["json", "diarized_json"])
+def test_invalid_transcript_mode(audio_client, monkeypatch, response_format):
+    _, loader = _audio_backend(monkeypatch)
+    response = _upload(
+        audio_client, transcript_mode="rewrite", response_format=response_format
+    )
+    assert response.status_code == 400
+    assert "transcript_mode" in response.json()["detail"]
+    loader.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "generate",
+    [
+        lambda audio: None,
+        lambda audio, **kwargs: None,
+        lambda audio, transcript_mode, /, **kwargs: None,
+        lambda audio, *transcript_mode: None,
+        object(),
+    ],
+)
+def test_unsupported_transcript_mode(generate):
+    request = server_audio.AudioTranscriptionRequest(
+        model="test", transcript_mode="clean"
+    )
+    with pytest.raises(HTTPException, match="transcript_mode") as error:
+        server_audio._build_stt_generate_kwargs(
+            NS(generate=generate), request, translate=False
+        )
+    assert error.value.status_code == 400
 
 
 def test_audio_transcriptions_undecodable_upload_returns_400(audio_client, monkeypatch):
@@ -11937,9 +11990,10 @@ def test_diarized_transcription_openai_contract_and_global_speakers(
             ]
         )
 
-    def transcribe(path, **kwargs):
+    def transcribe(path, transcript_mode=None, **kwargs):
         calls.append("transcription")
         assert calls[0] == "diarization"
+        assert transcript_mode == "clean"
         rate, window = read(path)
         assert rate == 16000
         windows.append(window)
@@ -11972,6 +12026,7 @@ def test_diarized_transcription_openai_contract_and_global_speakers(
         response_format="diarized_json",
         stream=str(stream).lower(),
         chunking_strategy="auto",
+        transcript_mode="clean",
         **{"include[]": "diarization"},
     )
     assert response.status_code == 200, response.text
