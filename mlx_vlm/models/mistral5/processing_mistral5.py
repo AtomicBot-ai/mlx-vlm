@@ -1,4 +1,5 @@
 import base64
+import inspect
 import json
 from pathlib import Path
 
@@ -120,20 +121,28 @@ class Mistral5ImageProcessor(PixtralImageProcessor):
         )
 
 
-def load_processor(path):
-    with open(Path(path) / "tekken.json", encoding="utf-8") as f:
-        data = json.load(f)
+def _convert_tekken(path, data):
+    if "vocab_file" in inspect.signature(MistralConverter).parameters:
+        return MistralConverter(vocab_file=str(path)).converted()
+
+    # Older Transformers versions take an in-memory vocabulary.
     # Tekken's BPE ranks start at zero but actual IDs follow reserved tokens.
     specials = {t["token_str"]: t["rank"] for t in data["special_tokens"]}
     vocab = dict(specials)
     vocab.update((base64.b64decode(t["token_bytes"]), t["rank"]) for t in data["vocab"])
-    backend = MistralConverter(
+    return MistralConverter(
         vocab=vocab,
         pattern=data["config"]["pattern"],
         additional_special_tokens=list(specials),
     ).converted()
+
+
+def load_processor(path):
+    tekken = Path(path) / "tekken.json"
+    with open(tekken, encoding="utf-8") as f:
+        data = json.load(f)
     tokenizer = PreTrainedTokenizerFast(
-        tokenizer_object=backend,
+        tokenizer_object=_convert_tekken(tekken, data),
         bos_token="<s>",
         eos_token="</s>",
         pad_token="<pad>",

@@ -246,6 +246,7 @@ class SparseAttention(nn.Module):
                 )
             scores = mx.where(visible, scores, -mx.inf)
             ids = mx.argpartition(-scores, self.topk - 1, axis=-1)[..., : self.topk]
+            ids = mx.stop_gradient(ids)
             valid = mx.take_along_axis(scores, ids, axis=-1) != -mx.inf
             keys = mx.take_along_axis(k, ids[..., None], axis=2)
             values = mx.take_along_axis(v, ids[..., None], axis=2)

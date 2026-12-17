@@ -75,6 +75,7 @@ class ShortcutMoE(nn.Module):
         # Bias only affects expert selection, never the mixing coefficients.
         keys = (logits if self.logit_bias else scores) + self.router_biases
         indices = mx.argpartition(-keys, self.topk - 1, axis=-1)[..., : self.topk]
+        indices = mx.stop_gradient(indices)
         weights = mx.take_along_axis(scores, indices, axis=-1)
         return indices, weights / weights.sum(axis=-1, keepdims=True) * self.scale
 
