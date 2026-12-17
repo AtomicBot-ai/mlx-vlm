@@ -7147,3 +7147,93 @@ def test_qwen4_load_and_generate(tmp_path, case):
     )
     assert 0 < result.generation_tokens <= 4
     assert result.text
+
+
+def test_mistral5_tekken_and_merged_images(tmp_path, mistral5_params):
+    from mlx_vlm.prompt_utils import apply_chat_template
+    from mlx_vlm.utils import load_config, load_processor, prepare_inputs
+
+    # A byte vocabulary makes the offset of normal tokens independently testable.
+    specials = [
+        "<unk>",
+        "<s>",
+        "</s>",
+        "[INST]",
+        "[/INST]",
+        "[SYSTEM_PROMPT]",
+        "[/SYSTEM_PROMPT]",
+        "[MODEL_SETTINGS]",
+        "[/MODEL_SETTINGS]",
+        "<pad>",
+        "[IMG]",
+        "[IMG_BREAK]",
+        "[IMG_END]",
+    ]
+    tekken = {
+        "config": {"pattern": ".+"},
+        "image": dict(image_patch_size=4, max_image_size=32, spatial_merge_size=2),
+        "special_tokens": [dict(rank=i, token_str=s) for i, s in enumerate(specials)],
+        "vocab": [
+            dict(rank=i, token_bytes=base64.b64encode(bytes([i])).decode())
+            for i in range(256)
+        ],
+    }
+    (tmp_path / "tekken.json").write_text(json.dumps(tekken))
+    (tmp_path / "params.json").write_text(json.dumps(mistral5_params))
+    processor = load_processor(tmp_path)
+    assert processor.tokenizer.encode("A") == [len(specials) + ord("A")]
+    prompt = apply_chat_template(
+        processor,
+        load_config(tmp_path),
+        "Describe",
+        num_images=1,
+        reasoning_effort="low",
+    )
+    assert prompt == (
+        '<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]'
+        "[INST][IMG]Describe[/INST]"
+    )
+    tool = dict(name="weather", parameters={"type": "object"}, strict=True)
+    call = dict(name="weather", arguments='{"city":"Warsaw"}')
+    history = [
+        dict(role="user", content="Weather?"),
+        dict(
+            role="assistant",
+            content=None,
+            tool_calls=[dict(function=call, id="ABC123xyz")],
+        ),
+        dict(role="tool", content="sunny", tool_call_id="ABC123xyz"),
+    ]
+    rendered = apply_chat_template(
+        processor,
+        load_config(tmp_path),
+        history,
+        num_images=0,
+        tools=[dict(type="function", function=tool)],
+    )
+    assert rendered.startswith("<s>[AVAILABLE_TOOLS]")
+    assert "strict" not in rendered
+    assert rendered.endswith(
+        '[/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]'
+        '[INST]Weather?[/INST][TOOL_CALLS]weather[ARGS]{"city": "Warsaw"}</s>'
+        "[TOOL_RESULTS]sunny[/TOOL_RESULTS]"
+    )
+    inputs = prepare_inputs(
+        processor, images=[Image.new("RGB", (9, 9), "red")], prompts=prompt
+    )
+    ids = inputs["input_ids"][0].tolist()
+    start = ids.index(10)
+    assert ids[start : start + 6] == [10, 10, 11, 10, 10, 12]
+    assert inputs["image_sizes"].tolist() == [[16, 16]]
+    assert inputs["pixel_values"].shape == (1, 3, 16, 16)
+    batch = prepare_inputs(
+        processor,
+        images=[Image.new("RGB", (9, 9)), Image.new("RGB", (8, 8))],
+        prompts=[prompt, prompt],
+    )
+    assert [row.count(10) for row in batch["input_ids"].tolist()] == [4, 1]
+    assert batch["image_sizes"].tolist() == [[16, 16], [8, 8]]
+    images = processor.image_processor(
+        [Image.new("RGBA", (1, 1)), Image.new("RGB", (1, 1), "white")]
+    )
+    np.testing.assert_array_equal(*images["pixel_values"])

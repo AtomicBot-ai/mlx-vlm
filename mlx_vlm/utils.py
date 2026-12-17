@@ -1081,6 +1081,16 @@ def load_config(model_path: Union[str, Path], **kwargs) -> dict:
         with open(model_path / config_file, encoding="utf-8") as f:
             config = json.load(f)
 
+        if (
+            config_file == "params.json"
+            and config.get("gdp")
+            and config.get("hybrid_layer_pattern")
+            and config.get("vision_encoder")
+        ):
+            from .models.mistral5.config import from_consolidated
+
+            config = from_consolidated(config)
+
         generation_config_file = model_path / "generation_config.json"
         if generation_config_file.exists():
             try:
@@ -1141,7 +1151,18 @@ def load_image_processor(model_path: Union[str, Path], **kwargs) -> BaseImagePro
 def load_processor(
     model_path, add_detokenizer=True, eos_token_ids=None, **kwargs
 ) -> ProcessorMixin:
-    processor = AutoProcessor.from_pretrained(model_path, **kwargs)
+    if (
+        (Path(model_path) / "tekken.json").is_file()
+        and (Path(model_path) / "params.json").is_file()
+        and load_config(Path(model_path)).get("model_type") == "mistral5"
+    ):
+        from .models.mistral5.processing_mistral5 import (
+            load_processor as load_mistral5_processor,
+        )
+
+        processor = load_mistral5_processor(model_path)
+    else:
+        processor = AutoProcessor.from_pretrained(model_path, **kwargs)
     if add_detokenizer:
         detokenizer_class = load_tokenizer(model_path, return_tokenizer=False)
 
