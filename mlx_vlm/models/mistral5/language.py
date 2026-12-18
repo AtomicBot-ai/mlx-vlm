@@ -8,9 +8,12 @@ from .attention import GatedDeltaProduct, Linear, SparseAttention
 from .config import TextConfig
 
 
+def _clamped_relu(x, limit):
+    return nn.relu(limit * mx.tanh(x.astype(mx.float32) / limit))
+
+
 def clamped_relu2(x, limit):
-    y = limit * mx.tanh(x.astype(mx.float32) / limit)
-    return mx.square(nn.relu(y)).astype(x.dtype)
+    return mx.square(_clamped_relu(x, limit)).astype(x.dtype)
 
 
 class FeedForward(nn.Module):
@@ -43,7 +46,9 @@ class PackedExperts(SwitchMLP):
         self.limit = config.squared_relu_tanh_clamp_scale
 
     def activation(self, x):
-        return clamped_relu2(x, self.limit)
+        # The routed kernel rounds the clamp before squaring. Dense and
+        # shared FFNs keep the intermediate in FP32 through the square.
+        return mx.square(_clamped_relu(x, self.limit).astype(x.dtype))
 
 
 class ShortcutMoE(nn.Module):

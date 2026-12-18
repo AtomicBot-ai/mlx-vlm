@@ -11145,9 +11145,17 @@ def test_mistral5_bf16_expert_activations(mistral5_params):
     assert mx.array_equal(shared(x), expected).item()
 
     experts = moe.experts
+    # With a clamp scale of 16, 16*tanh(1/16) rounds to 1 in BF16.
+    # Only the routed experts round that intermediate before squaring.
+    probe = mx.array([-1.0, 0.0, 1.0], mx.bfloat16)
+    assert experts.activation(probe).tolist() == [0.0, 0.0, 1.0]
+    assert clamped_relu2(probe, shared.limit).tolist() == [0.0, 0.0, 0.99609375]
+
     ids = mx.array([[[0, 2], [1, 3]]])
     hidden = experts.fc1(x[..., None, None, :], ids)
-    expected = experts.fc2(clamped_relu2(hidden, experts.limit), ids).squeeze(-2)
+    clamped = experts.limit * mx.tanh(hidden.astype(mx.float32) / experts.limit)
+    activated = mx.square(nn.relu(clamped.astype(mx.bfloat16)))
+    expected = experts.fc2(activated, ids).squeeze(-2)
     actual = experts(x, ids)
     assert actual.dtype == mx.bfloat16
     assert mx.array_equal(actual, expected).item()
