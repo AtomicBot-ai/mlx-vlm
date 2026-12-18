@@ -1,9 +1,12 @@
+import math
+
 import mlx.core as mx
 import mlx.nn as nn
 
 from ..base import create_attention_mask, create_ssm_mask
 from ..gated_delta import gated_delta_kernel, gated_delta_ops
 from .config import TextConfig
+from .gdp import causal_silu, grouped_update, unit
 
 
 class Linear(nn.Linear):
@@ -88,7 +91,7 @@ class GatedDeltaProduct(nn.Module):
                 cache[0] = mx.take_along_axis(conv_input, idx[..., None], axis=1)
             cache.advance(n)
         q, k, v = mx.split(
-            nn.silu(self.conv(conv_input)),
+            causal_silu(conv_input, self.conv.weight),
             [self.q_size, self.q_size + self.k_size],
             axis=-1,
         )
@@ -97,31 +100,34 @@ class GatedDeltaProduct(nn.Module):
         v = v.reshape(b, n, self.h, self.r, self.dv).swapaxes(2, 3).flatten(1, 2)
         beta = self.w_beta(x).reshape(b, n, self.h, self.r).swapaxes(2, 3).flatten(1, 2)
         beta = mx.sigmoid(beta.astype(mx.float32))
-        dt = nn.softplus(self.w_decay(x).astype(mx.float32) + self.dt_bias)
+        dt = self.w_decay(x).astype(mx.float32) + self.dt_bias
+        dt = mx.where(dt <= 20, mx.log(1 + mx.exp(dt)), dt)
         log_g = -mx.exp(self.A_log.astype(mx.float32)) * dt
         if self.lower_bound is not None:
             log_g = mx.maximum(log_g, self.lower_bound)
-        g = mx.pad(
-            mx.exp(log_g)[:, :, None],
-            [(0, 0), (0, 0), (0, self.r - 1), (0, 0)],
-            constant_values=1,
-        ).flatten(1, 2)
-        # L2-normalize Q and K. The additional 1/sqrt(dk) scales queries.
-        q = mx.fast.rms_norm(q, None, 1e-6 / self.dk) / self.dk
-        k = mx.fast.rms_norm(k, None, 1e-6 / self.dk) * self.dk**-0.5
-        q = mx.repeat(q, self.r, axis=1)
         if mask is not None:
             mask = mx.repeat(mask, self.r, axis=1)
         if state is None:
             state = mx.zeros((b, self.h, self.dv, self.dk), mx.float32)
-        use_kernel = (
-            mx.default_device() == mx.gpu
-            and mx.metal.is_available()
-            and self.dk % 32 == 0
-            and self.dv % 4 == 0
-        )
-        update = gated_delta_kernel if use_kernel else gated_delta_ops
-        y, state = update(q, k, v, g, beta, state, mask)
+        q = mx.repeat(unit(q), self.r, axis=1)
+        k = unit(k)
+        padding = [(0, 0), (0, 0), (0, self.r - 1), (0, 0)]
+        if n > 8:
+            g = mx.pad(log_g[:, :, None], padding).flatten(1, 2)
+            y, state = grouped_update(q, k, v, g, beta, state, mask)
+        else:
+            # Verification and rollback must follow the single-token recurrence.
+            g = mx.pad(mx.exp(log_g)[:, :, None], padding, constant_values=1).flatten(
+                1, 2
+            )
+            use_kernel = (
+                mx.default_device() == mx.gpu
+                and mx.metal.is_available()
+                and self.dk % 32 == 0
+                and self.dv % 4 == 0
+            )
+            update = gated_delta_kernel if use_kernel else gated_delta_ops
+            y, state = update(q * self.dk**-0.5, k, v, g, beta, state, mask)
         if cache is not None:
             cache[1] = state
         y = y[:, self.r - 1 :: self.r].reshape(b, n, -1)
@@ -160,6 +166,29 @@ class Indexer(nn.Module):
             self.weights_proj(x).astype(mx.float32) * (self.dim * self.heads) ** -0.5
         )
         return (scores * weights[..., None]).sum(axis=2)
+
+
+def _single_tile_attention(q, k, v, mask):
+    """Match the 64-key MQA tile, rounding probabilities before multiplying V."""
+    _, n, _, d = q.shape
+    length = k.shape[2]
+    qf = q.swapaxes(1, 2).astype(mx.float32)
+    scores = (qf @ k.astype(mx.float32).swapaxes(-1, -2)) * (
+        d**-0.5 * math.log2(math.e)
+    )
+    if isinstance(mask, str):
+        mask = mx.arange(length) <= mx.arange(length - n, length)[:, None]
+    if mask is not None:
+        scores = (
+            mx.where(mask, scores, -mx.inf) if mask.dtype == mx.bool_ else scores + mask
+        )
+    maximum = scores.max(-1, keepdims=True)
+    maximum = mx.where(mx.isfinite(maximum), maximum, 0)
+    weights = mx.exp((scores - maximum) * math.log(2))
+    values = weights.astype(q.dtype).astype(mx.float32) @ v.astype(mx.float32)
+    # A fully padded row has no visible keys. All other sums are at least one.
+    denom = mx.maximum(1, weights.sum(-1, keepdims=True))
+    return (values / denom).astype(q.dtype).swapaxes(1, 2)
 
 
 class SparseAttention(nn.Module):
@@ -223,6 +252,9 @@ class SparseAttention(nn.Module):
 
     def _attend(self, x, q, k, v, index_k, mask):
         if k.shape[2] <= self.topk:
+            # One tile needs no online merge. Use streaming SDPA across tiles.
+            if q.shape[1] > 8 and k.shape[2] <= 64 and q.dtype == mx.bfloat16:
+                return _single_tile_attention(q, k, v, mask)
             return mx.fast.scaled_dot_product_attention(
                 q.swapaxes(1, 2), k, v, scale=self.dim**-0.5, mask=mask
             ).swapaxes(1, 2)

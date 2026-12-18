@@ -3,15 +3,33 @@ import mlx.nn as nn
 
 from ..base import LanguageModelOutput
 from ..cache import ArraysCache, KVCache
-from ..switch_layers import QuantizedSwitchLinear, SwitchMLP
+from ..switch_layers import QuantizedSwitchLinear, SwitchMLP, _gather_sort
 from .attention import GatedDeltaProduct, Linear, SparseAttention
-from .config import TextConfig
+from .config import TextConfig, expert_partitions
+from .expert_reduce import reduce_experts
+from .mxfp4 import ExpertLinear
+from .output import OutputProjection
+
+
+class RMSNorm(nn.RMSNorm):
+    """Keep the normalized value in FP32 through the learned scale."""
+
+    def __call__(self, x):
+        return mx.fast.rms_norm(x, self.weight.astype(mx.float32), self.eps).astype(
+            x.dtype
+        )
 
 
 def _clamped_relu(x, limit):
     return nn.relu(limit * mx.tanh(x.astype(mx.float32) / limit))
 
 
+@mx.compile
+def _routed_activation(x, limit):
+    return mx.square(_clamped_relu(x, limit).astype(x.dtype))
+
+
+@mx.compile
 def clamped_relu2(x, limit):
     return mx.square(_clamped_relu(x, limit)).astype(x.dtype)
 
@@ -25,6 +43,25 @@ class FeedForward(nn.Module):
 
     def __call__(self, x):
         return self.w2(clamped_relu2(self.w1(x), self.limit))
+
+
+class PartitionedDown(ExpertLinear):
+    """Project independent slices of the intermediate dimension in one gather."""
+
+    def __init__(self, h, d, parts, num_experts, **kwargs):
+        super().__init__(h // parts, d, parts * num_experts, **kwargs)
+        self.parts = parts
+        self.count = num_experts
+
+    def partials(self, x, indices, sorted_indices=False):
+        x = mx.moveaxis(x.reshape(*x.shape[:-1], self.parts, -1), -2, 0)
+        offsets = mx.arange(self.parts, dtype=indices.dtype) * self.count
+        ids = indices + offsets.reshape(self.parts, *([1] * indices.ndim))
+        return super().__call__(x, ids, sorted_indices)
+
+    def __call__(self, x, indices, sorted_indices=False):
+        y = self.partials(x, indices, sorted_indices)
+        return y.astype(mx.float32).sum(0).astype(y.dtype)
 
 
 class PackedExperts(SwitchMLP):
@@ -41,14 +78,38 @@ class PackedExperts(SwitchMLP):
             bits=4,
             mode="mxfp4",
         )
-        self.fc1 = QuantizedSwitchLinear(d, h, **args)
-        self.fc2 = QuantizedSwitchLinear(h, d, **args)
+        self.parts = expert_partitions(moe)
+        self.fc1 = ExpertLinear(d, h, **args)
+        self.fc2 = (
+            PartitionedDown(h, d, self.parts, **args)
+            if self.parts > 1
+            else QuantizedSwitchLinear(h, d, **args)
+        )
         self.limit = config.squared_relu_tanh_clamp_scale
 
     def activation(self, x):
         # The routed kernel rounds the clamp before squaring. Dense and
         # shared FFNs keep the intermediate in FP32 through the square.
-        return mx.square(_clamped_relu(x, self.limit).astype(x.dtype))
+        return _routed_activation(x, self.limit)
+
+    def weighted(self, x, indices, weights):
+        x = mx.expand_dims(x, (-2, -3))
+        order = None
+        if indices.size >= 64 and x.shape[1] > 8:
+            x, indices, order = _gather_sort(x, indices)
+        if self.training:
+            indices = mx.stop_gradient(indices)
+        hidden = self.fc1(x, indices, sorted_indices=order is not None)
+        hidden = self.activation(hidden)
+        if self.parts == 1:
+            y = self.fc2(hidden, indices, sorted_indices=order is not None)
+            if order is not None:
+                y = y[order]
+            y = y.reshape(*weights.shape, -1)
+            return (y * weights[..., None]).sum(axis=-2).astype(y.dtype)
+
+        out = self.fc2.partials(hidden, indices, sorted_indices=order is not None)
+        return reduce_experts(out, weights, order)
 
 
 class ShortcutMoE(nn.Module):
@@ -62,12 +123,12 @@ class ShortcutMoE(nn.Module):
         self.gate = Linear(d, moe["num_experts"], bias=False)
         self.router_biases = mx.zeros((moe["num_experts"],))
         self.routed_expert_down_proj = Linear(d, latent, bias=False)
-        self.routed_expert_norm = nn.RMSNorm(latent, eps=config.rms_norm_eps)
+        self.routed_expert_norm = RMSNorm(latent, eps=config.rms_norm_eps)
         self.routed_expert_up_proj = Linear(latent, d, bias=False)
         self.experts = PackedExperts(config)
         self.shared_experts = FeedForward(config, moe["expert_hidden_dim"])
         self.shortcut_moe_pre_norm = (
-            nn.RMSNorm(d, eps=config.rms_norm_eps) if use_shortcut else nn.Identity()
+            RMSNorm(d, eps=config.rms_norm_eps) if use_shortcut else nn.Identity()
         )
 
     def route(self, x):
@@ -83,10 +144,31 @@ class ShortcutMoE(nn.Module):
     def __call__(self, x, shortcut):
         shortcut = self.shortcut_moe_pre_norm(shortcut)
         indices, weights = self.route(shortcut)
-        y = self.experts(self.routed_expert_down_proj(shortcut), indices)
-        y = (y * weights[..., None]).sum(axis=-2).astype(x.dtype)
+        y = self.experts.weighted(
+            self.routed_expert_down_proj(shortcut), indices, weights
+        )
         y = self.routed_expert_up_proj(self.routed_expert_norm(y))
         return y.astype(mx.float32) + self.shared_experts(x)
+
+
+@mx.compile
+def _read_streams(streams, logits):
+    # The read coefficients are rounded to the stream dtype before the
+    # FP32 dot product. Fuse the small reduction into the elementwise work.
+    w = mx.sigmoid(logits.astype(mx.float32)).astype(streams.dtype).astype(mx.float32)
+    mixed = streams[..., 0, :] * w[0]
+    for i in range(1, w.shape[0]):
+        mixed = mixed + streams[..., i, :] * w[i]
+    return mixed.astype(streams.dtype)
+
+
+@mx.compile
+def _write_streams(streams, update, retention, write_logit, max_forget):
+    keep = 1 - max_forget * mx.sigmoid(-retention.astype(mx.float32))
+    write = 2 * mx.sigmoid(write_logit.astype(mx.float32))
+    return (streams * keep[:, None] + update[..., None, :] * write[:, None]).astype(
+        streams.dtype
+    )
 
 
 class WideRead(nn.Module):
@@ -95,9 +177,7 @@ class WideRead(nn.Module):
         self.read_logit = mx.zeros((config.num_residuals,))
 
     def __call__(self, streams):
-        read = mx.sigmoid(self.read_logit.astype(mx.float32)).astype(streams.dtype)
-        mixed = (streams.astype(mx.float32) * read[:, None]).sum(axis=-2)
-        return mixed.astype(streams.dtype)
+        return _read_streams(streams, self.read_logit)
 
 
 class Connection(WideRead):
@@ -108,12 +188,8 @@ class Connection(WideRead):
         self.retention_logit = mx.zeros((config.num_residuals,))
 
     def write(self, streams, update):
-        write = 2 * mx.sigmoid(self.write_logit.astype(mx.float32))
-        keep = 1 - self.max_forget * mx.sigmoid(
-            -self.retention_logit.astype(mx.float32)
-        )
-        return (streams * keep[:, None] + update[..., None, :] * write[:, None]).astype(
-            streams.dtype
+        return _write_streams(
+            streams, update, self.retention_logit, self.write_logit, self.max_forget
         )
 
 
@@ -125,11 +201,11 @@ class DecoderLayer(nn.Module):
             GatedDeltaProduct(config) if self.is_linear else SparseAttention(config)
         )
         self.attention_connection = Connection(config)
-        self.attention_norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.attention_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.ffn = None
         if ffn:
             self.ffn_connection = Connection(config)
-            self.ffn_norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            self.ffn_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             if ffn == "E":
                 self.shortcut_moe_reader = WideRead(config)
                 self.ffn = ShortcutMoE(config)
@@ -164,7 +240,7 @@ class Mistral5Model(nn.Module):
         ]
         self.num_residuals = config.num_residuals
         self.wide_residual_readout = WideRead(config)
-        self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def __call__(self, inputs, cache, inputs_embeds, gdn_states=None):
         x = self.embed_tokens(inputs) if inputs_embeds is None else inputs_embeds
@@ -186,7 +262,9 @@ class LanguageModel(nn.Module):
         self.config = config
         self.model_type = config.model_type
         self.model = Mistral5Model(config)
-        self.lm_head = Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.lm_head = OutputProjection(
+            config.hidden_size, config.vocab_size, bias=False
+        )
 
     @property
     def layers(self):

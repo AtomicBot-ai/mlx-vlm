@@ -3,6 +3,24 @@
 import mlx.core as mx
 
 from .attention import round_fp8
+from .config import expert_partitions
+
+
+def partition_experts(weights, moe):
+    parts = expert_partitions(moe)
+    count = moe["num_experts"]
+    if parts == 1:
+        return weights
+    for name, value in weights.items():
+        if (
+            name.endswith((".experts.fc2.weight", ".experts.fc2.scales"))
+            and value.shape[0] == count
+        ):
+            # Sort by partition first so that a sorted expert gather remains sorted.
+            _, d, width = value.shape
+            grouped = value.reshape(count, d, parts, width // parts)
+            weights[name] = mx.contiguous(grouped.transpose(2, 0, 1, 3)).flatten(0, 1)
+    return weights
 
 
 def pack_experts(weights, prefix, dest, count, out):
@@ -50,7 +68,7 @@ def vision_weight(key, value, heads):
 
 def sanitize_consolidated(weights, config):
     if "tok_embeddings.weight" not in weights:
-        return weights
+        return partition_experts(weights, config.text_config.moe)
     text = config.text_config
     weights = {k: v for k, v in weights.items() if not k.startswith("mtp_")}
     apply_scales(weights)
@@ -114,8 +132,7 @@ def sanitize_consolidated(weights, config):
             name = block + rest
         elif k == "output.weight":
             name = "language_model.lm_head.weight"
-            v = v.astype(mx.float32)
         else:
             name = base + k.replace("tok_embeddings.", "embed_tokens.")
         out[name] = v
-    return out
+    return partition_experts(out, text.moe)

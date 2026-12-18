@@ -9,8 +9,8 @@ from ...models.base import BaseModelConfig
 from ...models.cache import KVCache
 from ...models.mistral5.attention import SparseAttention
 from ...models.mistral5.config import TextConfig
-from ...models.mistral5.language import ShortcutMoE
-from ...models.mistral5.weights import apply_scales, pack_experts
+from ...models.mistral5.language import RMSNorm, ShortcutMoE
+from ...models.mistral5.weights import apply_scales, pack_experts, partition_experts
 from .mtp_base import AutoregressiveMTPDraftModel
 from .mtp_split import MTPSplitter
 
@@ -29,8 +29,8 @@ class ModelConfig(BaseModelConfig):
 class MTPBlock(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.attention_norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.ffn_norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.attention_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.ffn_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.shortcut = config.mtp.get("shortcut_moe", False)
         self.attention = SparseAttention(replace(config, dsa=config.mtp["dsa"]))
         self.ffn = ShortcutMoE(config, use_shortcut=self.shortcut)
@@ -49,10 +49,13 @@ class Model(AutoregressiveMTPDraftModel):
         text = config.text_config
         d = text.hidden_size
         self.fc = nn.Linear(2 * d, d, bias=False)
-        self.pre_fc_norm_embedding = nn.RMSNorm(d, eps=text.rms_norm_eps)
-        self.pre_fc_norm_hidden = nn.RMSNorm(d, eps=text.rms_norm_eps)
+        self.pre_fc_norm_embedding = RMSNorm(d, eps=text.rms_norm_eps)
+        self.pre_fc_norm_hidden = RMSNorm(d, eps=text.rms_norm_eps)
         self.layers = [MTPBlock(text) for _ in range(text.mtp["n_layers"])]
-        self.norm = nn.RMSNorm(d, eps=text.rms_norm_eps)
+        self.norm = RMSNorm(d, eps=text.rms_norm_eps)
+
+    def sanitize(self, weights):
+        return partition_experts(weights, self.config.text_config.moe)
 
     def make_cache(self):
         return [KVCache() for _ in self.layers]
@@ -113,4 +116,4 @@ class Mistral5MTPSplitter(MTPSplitter):
                 out[f"layers.{layer}.{name}"] = v
             else:
                 out[f"{mapping[root]}.{rest}"] = v
-        return out
+        return partition_experts(out, text_config["moe"])

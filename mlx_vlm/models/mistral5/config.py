@@ -5,6 +5,11 @@ from ..base import BaseModelConfig
 from ..pixtral import VisionConfig
 
 
+def expert_partitions(moe):
+    # Flash's reference sums four BF16 partial results for each routed FFN.
+    return 4 if moe["expert_hidden_dim"] == 7168 else 1
+
+
 @dataclass
 class TextConfig(BaseModelConfig):
     hidden_size: int
