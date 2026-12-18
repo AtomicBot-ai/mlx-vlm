@@ -11128,12 +11128,38 @@ def test_mistral5_router_and_native_packing(mistral5_params):
     assert weights["w.weight"][0, ::32].tolist() == [448.0, 896.0]
 
 
+def test_mistral5_bf16_expert_activations(mistral5_params):
+    from mlx_vlm.models.mistral5.config import TextConfig, from_consolidated
+    from mlx_vlm.models.mistral5.language import ShortcutMoE, clamped_relu2
+
+    # Nano's FP8 weight scales do not imply rounding projection inputs to FP8.
+    mistral5_params["quantization"] = {"qformat_weight": "fp8_e4m3"}
+    config = TextConfig.from_dict(from_consolidated(mistral5_params)["text_config"])
+    mx.random.seed(17)
+    moe = ShortcutMoE(config)
+    moe.set_dtype(mx.bfloat16)
+    x = mx.random.normal((1, 2, 64)).astype(mx.bfloat16)
+
+    shared = moe.shared_experts
+    expected = shared.w2(clamped_relu2(shared.w1(x), shared.limit))
+    assert mx.array_equal(shared(x), expected).item()
+
+    experts = moe.experts
+    ids = mx.array([[[0, 2], [1, 3]]])
+    hidden = experts.fc1(x[..., None, None, :], ids)
+    expected = experts.fc2(clamped_relu2(hidden, experts.limit), ids).squeeze(-2)
+    actual = experts(x, ids)
+    assert actual.dtype == mx.bfloat16
+    assert mx.array_equal(actual, expected).item()
+
+
 def test_mistral5_sparse_block_and_compressed_cache(mistral5_params):
     from mlx_vlm.models.cache import BatchKVCache, QuantizedKVCache
     from mlx_vlm.models.mistral5.attention import SparseAttention
     from mlx_vlm.models.mistral5.config import TextConfig, from_consolidated
 
     mx.random.seed(42)
+    mistral5_params["quantization"] = {"qformat_weight": "fp8_e4m3"}
     config = TextConfig.from_dict(from_consolidated(mistral5_params)["text_config"])
     layer = SparseAttention(config)
     layer.set_dtype(mx.bfloat16)

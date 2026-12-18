@@ -414,7 +414,9 @@ This also applies to DeepSeek V4.1's bundled DSpark stages. Use
 
 #### Mistral 5 MTP
 
-MLX-VLM loads both native [Mistral 5](https://huggingface.co/collections/mistralai/mistral-5) checkpoints directly, including their packed MXFP4 experts and Pixtral vision encoder. Use the same repository or local directory for both arguments to enable the bundled prediction head. Omit `--draft-model` for standard decoding.
+MLX-VLM loads both native [Mistral 5](https://huggingface.co/collections/mistralai/mistral-5) checkpoints directly, including their packed MXFP4 experts and Pixtral vision encoder. Nano and Flash use BF16 projection activations by default in both the target and the bundled prediction head. Checkpoint weight scales and the separate FP8 settings for the indexer and KV cache are preserved.
+
+Use the same repository or local directory for both arguments to enable the bundled prediction head. Omit `--draft-model` for standard decoding.
 
 ```sh
 MODEL=mistralai/NemoChonk-Nano-95B-A7B-Preview

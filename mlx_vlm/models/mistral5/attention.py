@@ -139,7 +139,6 @@ class Indexer(nn.Module):
         self.heads = args["n_heads"]
         self.dim = args["head_dim"]
         self.fp8 = args.get("fp8_indexer", False)
-        self.mxfp8 = config.mxfp8
         self.q_input_norm = nn.LayerNorm(d, eps=args["norm_eps"])
         self.wq_b = Linear(d, self.heads * self.dim, bias=False)
         self.wk = Linear(d, self.dim, bias=False)
@@ -152,7 +151,7 @@ class Indexer(nn.Module):
 
     def __call__(self, x, keys):
         q = self.q_input_norm(x)
-        q = self.wq_b(round_fp8(q) if self.mxfp8 else q)
+        q = self.wq_b(q)
         q = q.reshape(*x.shape[:2], self.heads, self.dim)
         if self.fp8:
             q = round_fp8(q, self.dim)
@@ -171,7 +170,6 @@ class SparseAttention(nn.Module):
         self.dim = config.head_dim
         self.topk = config.dsa["topk"]
         self.fp8 = config.dsa.get("fp8_kv_cache", False)
-        self.mxfp8 = config.mxfp8
         self.wq = Linear(d, self.heads * self.dim, bias=False)
         self.wk = Linear(d, self.dim, bias=False)
         self.wv = Linear(d, self.dim, bias=False)
@@ -180,9 +178,8 @@ class SparseAttention(nn.Module):
 
     def __call__(self, x, cache=None):
         b, n, _ = x.shape
-        proj = round_fp8(x) if self.mxfp8 else x
-        q = self.wq(proj).reshape(b, n, self.heads, self.dim)
-        k, v = self.wk(proj), self.wv(proj)
+        q = self.wq(x).reshape(b, n, self.heads, self.dim)
+        k, v = self.wk(x), self.wv(x)
         if self.fp8:
             k, v = round_fp8(k, 128), round_fp8(v, 128)
         # Store index keys alongside MQA keys so batch and cache operations
@@ -222,7 +219,7 @@ class SparseAttention(nn.Module):
         else:
             y = self._attend(x, q, k, v, index_k, mask)
         y = y.reshape(b, n, -1)
-        return self.wo(round_fp8(y) if self.mxfp8 else y)
+        return self.wo(y)
 
     def _attend(self, x, q, k, v, index_k, mask):
         if k.shape[2] <= self.topk:

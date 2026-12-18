@@ -4,7 +4,7 @@ import mlx.nn as nn
 from ..base import LanguageModelOutput
 from ..cache import ArraysCache, KVCache
 from ..switch_layers import QuantizedSwitchLinear, SwitchMLP
-from .attention import GatedDeltaProduct, Linear, SparseAttention, round_fp8
+from .attention import GatedDeltaProduct, Linear, SparseAttention
 from .config import TextConfig
 
 
@@ -17,17 +17,16 @@ class FeedForward(nn.Module):
     def __init__(self, config, intermediate):
         super().__init__()
         self.limit = config.squared_relu_tanh_clamp_scale
-        self.mxfp8 = config.mxfp8
         self.w1 = Linear(config.hidden_size, intermediate, bias=False)
         self.w2 = Linear(intermediate, config.hidden_size, bias=False)
 
     def __call__(self, x):
-        x = self.w1(round_fp8(x) if self.mxfp8 else x)
-        x = clamped_relu2(x, self.limit)
-        return self.w2(round_fp8(x) if self.mxfp8 else x)
+        return self.w2(clamped_relu2(self.w1(x), self.limit))
 
 
 class PackedExperts(SwitchMLP):
+    """Keep activations in the model dtype through both MXFP4 projections."""
+
     def __init__(self, config):
         nn.Module.__init__(self)
         moe = config.moe
@@ -44,10 +43,7 @@ class PackedExperts(SwitchMLP):
         self.limit = config.squared_relu_tanh_clamp_scale
 
     def activation(self, x):
-        return round_fp8(clamped_relu2(x, self.limit))
-
-    def __call__(self, x, indices):
-        return super().__call__(round_fp8(x), indices)
+        return clamped_relu2(x, self.limit)
 
 
 class ShortcutMoE(nn.Module):

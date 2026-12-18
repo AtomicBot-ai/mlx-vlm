@@ -7,7 +7,7 @@ import mlx.nn as nn
 
 from ...models.base import BaseModelConfig
 from ...models.cache import KVCache
-from ...models.mistral5.attention import SparseAttention, round_fp8
+from ...models.mistral5.attention import SparseAttention
 from ...models.mistral5.config import TextConfig
 from ...models.mistral5.language import ShortcutMoE
 from ...models.mistral5.weights import apply_scales, pack_experts
@@ -62,7 +62,7 @@ class Model(AutoregressiveMTPDraftModel):
             [self.pre_fc_norm_embedding(token_embed), self.pre_fc_norm_hidden(hidden)],
             axis=-1,
         )
-        h = self.fc(round_fp8(h) if self.config.text_config.mxfp8 else h)
+        h = self.fc(h)
         for i, layer in enumerate(self.layers):
             h = layer(h, cache=cache[i] if cache is not None else None)
         h = self.norm(h)

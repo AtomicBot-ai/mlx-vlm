@@ -24,7 +24,6 @@ class TextConfig(BaseModelConfig):
     model_type: str = "mistral5"
     num_key_value_heads: int = 1
     mtp: Optional[dict] = None
-    mxfp8: bool = False
 
     def __post_init__(self):
         if (
@@ -99,7 +98,6 @@ def from_consolidated(params):
         squared_relu_tanh_clamp_scale=params["squared_relu_tanh_clamp_scale"],
         max_position_embeddings=params["max_position_embeddings"],
         mtp=params.get("mtp"),
-        mxfp8=(params.get("quantization") or {}).get("qformat_weight") == "fp8_e4m3",
     )
     return dict(
         model_type="mistral5",
