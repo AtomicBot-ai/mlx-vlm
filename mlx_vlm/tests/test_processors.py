@@ -751,6 +751,15 @@ def test_tokenizer_chat_template_owns_special_tokens(name):
     assert not should_add_special_tokens(name, processor)
 
 
+def test_muse_glimmer_chat_template_owns_bos():
+    processor = NS(
+        chat_template="{{- bos_token -}}{{ messages[0].content }}",
+        tokenizer=NS(chat_template=None),
+    )
+
+    assert not should_add_special_tokens("muse_glimmer", processor)
+
+
 def test_nanbeige_generation_does_not_duplicate_chat_start():
     from tokenizers.processors import TemplateProcessing
 
