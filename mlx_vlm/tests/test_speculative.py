@@ -5449,6 +5449,38 @@ def test_local_mask_tracks_cache_width():
     assert align(trimmed, 5).tolist() == [[[[True, True, True, False, True]]]]
 
 
+@parametrize(
+    "family,reconcile",
+    [("qwen4_exp_mtp", True), ("deepseek_v4_mtp", True), ("gemma4_assistant", False)],
+)
+def test_drafter_batch_capabilities(family, reconcile):
+    model = module(f"speculative.drafters.{family}").Model
+    assert model.supports_continuous_batching is True
+    assert model.requires_verified_token_reconciliation is reconcile
+    if reconcile:
+        base = module("speculative.drafters.mtp_base").AutoregressiveMTPDraftModel
+        assert "supports_continuous_batching" not in vars(model)
+        assert "requires_verified_token_reconciliation" not in vars(model)
+        assert model.filter_batch is base.filter_batch
+        assert callable(model.accept_verified_tokens_batch)
+
+
+def test_mtp_filter_batch_reorders_seed_cache_and_positions():
+    drafter = module("speculative.drafters.mtp_base").AutoregressiveMTPDraftModel(NS())
+    drafter._seed_token = mx.array([[10], [20], [30]])
+    drafter._seed_hidden = mx.array([[[1]], [[2]], [[3]]])
+    drafter._next_position = mx.array([4, 5, 6])
+    keys = mx.arange(6).reshape(3, 1, 2, 1)
+    drafter._cache = [KVCache()]
+    drafter._cache[0].state = keys, keys + 10
+
+    drafter.filter_batch([2, 0])
+    assert drafter._seed_token.tolist() == [[30], [10]]
+    assert drafter._seed_hidden.tolist() == [[[3]], [[1]]]
+    assert drafter._next_position.tolist() == [6, 4]
+    equal(drafter._cache[0].state, (keys[[2, 0]], keys[[2, 0]] + 10))
+
+
 def test_filter_batch_keeps_padding_and_positions():
     drafter = mtp_drafter("qwen", tiny_config("qwen"))
     drafter.reset(
