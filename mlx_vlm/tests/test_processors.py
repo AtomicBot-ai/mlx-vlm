@@ -2316,14 +2316,90 @@ def test_locate_anything_save_pretrained_round_trips_custom_config(tmp_path):
     assert loaded.chat_template == loaded.tokenizer.chat_template == template
 
 
-def test_muse_glimmer_save_pretrained_round_trips_without_model_config(tmp_path):
+def test_muse_glimmer_video_frame_pairs_timestamps_and_mixed_placeholders():
+    from mlx_vlm.models.muse_glimmer import (
+        MuseGlimmerImageProcessor,
+        MuseGlimmerVideoProcessor,
+    )
+
+    tokenizer = Mock(return_value={"input_ids": [[1]]})
+    processor = c.muse_glimmer(
+        image_processor=MuseGlimmerImageProcessor(),
+        video_processor=MuseGlimmerVideoProcessor(video_compression_ratio=4),
+        tokenizer=tokenizer,
+    )
+    assert processor_handles_video(processor)
+    frames = np.zeros((3, 3, 56, 112), dtype=np.uint8)
+    frames[1] = 255
+    out = processor(
+        text=["<|patch|><|video|>", "Next <|video|>"],
+        images=[Image.new("RGB", (56, 28))],
+        videos=[frames, frames[:2]],
+        fps=[2.0, 1.0],
+        video_metadata=[
+            VideoMetadata(total_num_frames=60, fps=20, frames_indices=[0, 12, 25]),
+            None,
+        ],
+    )
+    assert out.video_grid_thw.tolist() == [[2, 4, 8], [1, 4, 8]]
+    assert out.pixel_values_videos.shape == (96, 1176)
+    patches = np.asarray(out.pixel_values_videos).reshape(3, 32, 2, -1)
+    np.testing.assert_array_equal(patches[0, :, 0], -1)
+    np.testing.assert_array_equal(patches[0, :, 1], 1)
+    np.testing.assert_array_equal(patches[1], -1)
+    assert tokenizer.call_args.args[0] == [
+        "<|image_start|><|patch|><|patch|><|image_end|>"
+        "<|vid_start|>Time: 0.0s<|video|><|video|><|vid_frame_separator|>"
+        "Time: 1.2s<|video|><|video|><|vid_end|>",
+        "Next <|vid_start|>Time: 0.0s<|video|><|video|><|vid_end|>",
+    ]
+    with pytest.raises(ValueError, match="placeholders"):
+        processor(text="No video", videos=[frames])
+
+
+def test_muse_glimmer_video_only_on_last_user_message():
+    messages = apply_chat_template(
+        None,
+        {"model_type": "muse_glimmer"},
+        [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Hi"},
+            "Compare.",
+        ],
+        return_messages=True,
+        num_images=1,
+        video=["a.mp4", "b.mp4"],
+    )
+    assert [p["type"] for p in messages[0]["content"]] == ["text"]
+    assert [p["type"] for p in messages[-1]["content"]] == [
+        "image",
+        "video",
+        "video",
+        "text",
+    ]
+
+
+@pytest.mark.parametrize("ratio", [1, 4])
+def test_muse_glimmer_save_pretrained_round_trips_without_model_config(tmp_path, ratio):
     from mlx_vlm.models.muse_glimmer import ModelConfig
 
     tokens = ("[UNK]", "[PAD]", "hello", "<|patch|>")
+    config = {
+        "model_type": "muse_glimmer",
+        "vision_config": {"video_compression_ratio": ratio},
+    }
+    video = (
+        m.muse_glimmer.MuseGlimmerVideoProcessor(
+            video_compression_ratio=ratio, num_frames=42
+        )
+        if ratio > 1
+        else None
+    )
     p = c.muse_glimmer(
         image_processor=m.muse_glimmer.MuseGlimmerImageProcessor(max_image_tokens=1234),
         tokenizer=fast_tokenizer(tokens),
-        config=ModelConfig(),
+        video_processor=video,
+        config=ModelConfig.from_dict(config),
     )
     p.save_pretrained(tmp_path)
     saved = json.loads((tmp_path / "processor_config.json").read_text())
@@ -2332,10 +2408,13 @@ def test_muse_glimmer_save_pretrained_round_trips_without_model_config(tmp_path)
         "transformers.AutoTokenizer.from_pretrained",
         return_value=fast_tokenizer(tokens),
     ):
-        loaded = c.muse_glimmer.from_pretrained(
-            tmp_path, config={"model_type": "muse_glimmer"}
-        )
+        loaded = c.muse_glimmer.from_pretrained(tmp_path, config=config)
     assert loaded.image_processor.max_image_tokens == 1234
+    if video is None:
+        assert loaded.video_processor is None
+    else:
+        assert loaded.video_processor.num_frames == 42
+        assert loaded.video_processor.video_compression_ratio == ratio
 
 
 def test_qwen3_vl_video_timestamp_video_prompt_falls_back_to_processor_fps():

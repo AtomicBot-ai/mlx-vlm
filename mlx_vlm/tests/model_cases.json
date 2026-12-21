@@ -5047,6 +5047,23 @@
         },
         "is_causal": false
       },
+      "glimmer-dflash2": {
+        "architectures": ["DFlash2DraftModel"],
+        "num_hidden_layers": 2,
+        "layer_types": ["sliding_attention", "sliding_attention"],
+        "sliding_window": 8,
+        "vocab_size": 64,
+        "dflash_config": {
+          "block_size": 4,
+          "conv_group_size": 4,
+          "conv_kernel_size": 2,
+          "mask_token_id": 63,
+          "selector_rank": 4,
+          "selector_top_k": 4,
+          "target_layer_ids": [0, 1]
+        },
+        "is_causal": false
+      },
       "glimmer": {
         "num_hidden_layers": 2,
         "num_attention_heads": 4,

@@ -5114,6 +5114,71 @@ def test_mage_vl_masked_scatter_compiles_after_prompt_truncation():
         assert mx.allclose(actual, expected, atol=1e-5)
 
 
+@pytest.mark.parametrize(
+    "ij, expected",
+    [
+        (True, [2, 3, 4, 5, 10, 11, 12, 13]),
+        (False, [0.5, 2.5, 4.5, 6.5, 8.5, 10.5, 12.5, 14.5]),
+    ],
+)
+def test_muse_glimmer_position_grid_order(ij, expected):
+    from mlx_vlm.models.muse_glimmer import VisionConfig
+    from mlx_vlm.models.muse_glimmer.vision import PatchEmbedder
+
+    config = VisionConfig(
+        **DATA["speculative"]["glimmer_vision"], use_ij_pos_encoding=ij
+    )
+    embedder = PatchEmbedder(config)
+    embedder.position_embedding_table.weight = mx.arange(16, dtype=mx.float32)[:, None]
+    positions = embedder._position_embeddings([[2, 2, 4]])
+    assert positions.flatten().tolist() == expected * 2
+
+
+def test_muse_glimmer_video_pooling_and_mixed_media():
+    from mlx_vlm.models import muse_glimmer
+
+    data = DATA["speculative"]
+    config = build_config(
+        muse_glimmer,
+        dict(
+            text_config=TINY_DEFAULTS | data["glimmer"],
+            vision_config=data["glimmer_vision"]
+            | dict(use_ij_pos_encoding=True, video_compression_ratio=4),
+            image_token_id=7,
+            video_token_id=6,
+            out_hidden_size=32,
+            projector_hidden_size=16,
+        ),
+    )
+    model = muse_glimmer.Model(config)
+    grid = mx.array([[1, 4, 4]])
+    patches = mx.arange(16, dtype=mx.float32)[:, None]
+    pooled = model.vision_tower._pixel_shuffle(patches, grid.tolist(), pool_factor=2)
+    assert pooled.tolist() == [[2.5, 4.5, 10.5, 12.5]]
+    pixels = mx.random.normal((16, 24))
+    image = model._encode_vision(pixels, grid)
+    video = model._encode_vision(pixels, grid, is_video=True)
+    ids = mx.array([[6, 1, 7, 7, 7, 7]])
+    mixed = model.get_input_embeddings(
+        ids,
+        pixel_values=pixels,
+        image_grid_thw=grid,
+        pixel_values_videos=pixels,
+        video_grid_thw=grid,
+    ).inputs_embeds
+    assert mx.allclose(mixed[0, :1], video)
+    assert mx.allclose(mixed[0, 2:], image)
+    assert mx.allclose(
+        mixed[:, 1:2], model.get_input_embeddings(ids[:, 1:2]).inputs_embeds
+    )
+    with pytest.raises(ValueError, match="Video features"):
+        model.get_input_embeddings(
+            mx.array([[6, 6]]), pixel_values_videos=pixels, video_grid_thw=grid
+        )
+    with pytest.raises(ValueError, match="positive perfect square"):
+        muse_glimmer.VisionConfig(video_compression_ratio=3)
+
+
 @pytest.mark.parametrize("n_features", [1, 2, 3])
 def test_muse_glimmer_masked_scatter_checks_image_and_video_tokens(n_features):
     from mlx_vlm.models.muse_glimmer import Model

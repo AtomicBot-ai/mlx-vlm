@@ -1,7 +1,7 @@
 import itertools
 import json
 import math
-import re
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import List, Optional, Union
 
@@ -12,21 +12,13 @@ from transformers.image_processing_utils import ImageProcessingMixin
 from transformers.processing_utils import ProcessorMixin
 
 from ..base import install_auto_processor_patch, load_chat_template, to_mlx
-from .config import ModelConfig
-
-_USER_CHANNEL_RE = re.compile(r"to\s*=\s*user\s*<\|message\|>")
-_CHANNEL_END_RE = re.compile(r"<\|(?:eom|return|end)\|>")
-_CHANNEL_MARKER_RE = re.compile(r"<\|[^>]*\|>")
-
-
-def _extract_final_channel(text: str) -> str:
-    matches = list(_USER_CHANNEL_RE.finditer(text))
-    if not matches:
-        return text
-    body = text[matches[-1].end() :]
-    body = _CHANNEL_END_RE.split(body, maxsplit=1)[0]
-    body = _CHANNEL_MARKER_RE.sub("", body)
-    return body.strip()
+from ..muse_spark.processing_muse_spark import (
+    _extract_final_channel,
+    expand_media,
+    video_replacements,
+)
+from ..muse_spark.video_processing import MuseSparkVideoProcessor
+from .config import ModelConfig, video_pool_factor
 
 
 def smart_resize(height: int, width: int, patch_size: int, max_tokens: int):
@@ -138,6 +130,23 @@ class MuseGlimmerImageProcessor(ImageProcessingMixin):
         return self(images, **kwargs)
 
 
+@dataclass
+class MuseGlimmerVideoProcessor(MuseSparkVideoProcessor):
+    """Glimmer pools spatial patches before the normal merge step."""
+
+    video_compression_ratio: int = 1
+    frame_timestamp_format: str = "Time: {timestamp:.1f}s"
+
+    def __post_init__(self):
+        super().__post_init__()
+        video_pool_factor(self.video_compression_ratio)
+
+    def _preprocess(self, frames):
+        return super()._preprocess(
+            frames, pool_factor=video_pool_factor(self.video_compression_ratio)
+        )
+
+
 class MuseGlimmerProcessor(ProcessorMixin):
     attributes = ["image_processor", "tokenizer"]
     valid_kwargs = ["chat_template"]
@@ -160,8 +169,14 @@ class MuseGlimmerProcessor(ProcessorMixin):
         self.image_end_token = "<|image_end|>"
         self.video_token = "<|video|>"
         self.image_token_id = tokenizer.convert_tokens_to_ids(self.image_token)
+        self.video_token_id = tokenizer.convert_tokens_to_ids(self.video_token)
+        # ProcessorMixin requires every declared processor to be present on save.
+        self.video_processor = kwargs.pop("video_processor", None)
         super().__init__(
-            image_processor, tokenizer, chat_template=chat_template, **kwargs
+            image_processor,
+            tokenizer,
+            chat_template=chat_template,
+            **kwargs,
         )
         self.config = config
 
@@ -169,39 +184,43 @@ class MuseGlimmerProcessor(ProcessorMixin):
         self,
         images=None,
         text: Optional[Union[str, List[str]]] = None,
+        videos=None,
+        video_metadata=None,
+        fps=None,
         **kwargs,
     ):
-        image_inputs = {}
+        text = list(text) if isinstance(text, list) else [text]
+        media = {}
         if images is not None:
-            image_inputs = self.image_processor(images=images)
-
-        if not isinstance(text, list):
-            text = [text]
-        text = list(text)
-        if images is not None:
-            grids = image_inputs["image_grid_thw"]
-            merge_length = self.image_processor.merge_size**2
-            image_idx = 0
-            for prompt_idx, prompt in enumerate(text):
-                while self.image_token in prompt:
-                    count = int(np.prod(grids[image_idx]) // merge_length)
-                    replacement = (
-                        self.image_start_token
-                        + "<|image_placeholder|>" * count
-                        + self.image_end_token
-                    )
-                    text[prompt_idx] = text[prompt_idx].replace(
-                        self.image_token, replacement, 1
-                    )
-                    prompt = text[prompt_idx]
-                    image_idx += 1
-                text[prompt_idx] = text[prompt_idx].replace(
-                    "<|image_placeholder|>", self.image_token
-                )
+            media.update(self.image_processor(images=images))
+            merge = self.image_processor.merge_size**2
+            text = expand_media(
+                text,
+                self.image_token,
+                [
+                    self.image_start_token
+                    + self.image_token * int(np.prod(grid) // merge)
+                    + self.image_end_token
+                    for grid in media["image_grid_thw"]
+                ],
+            )
+        if videos is not None:
+            if self.video_processor is None:
+                raise ValueError("This Muse Glimmer checkpoint has no video processor.")
+            media.update(
+                self.video_processor(videos, video_metadata=video_metadata, fps=fps)
+            )
+            replacements = video_replacements(
+                self.video_token,
+                self.video_processor,
+                media,
+                self.video_processor.video_compression_ratio,
+            )
+            text = expand_media(text, self.video_token, replacements)
 
         return_tensors = kwargs.pop("return_tensors", None)
         text_inputs = self.tokenizer(text, **kwargs)
-        data = to_mlx({**text_inputs, **image_inputs})
+        data = to_mlx({**text_inputs, **media})
         return BatchFeature(data=data, tensor_type=return_tensors)
 
     def batch_decode(self, *args, **kwargs):
@@ -223,6 +242,8 @@ class MuseGlimmerProcessor(ProcessorMixin):
         output = super().to_dict()
         # The model config is not part of the processor config.
         output.pop("config", None)
+        if self.video_processor is not None:
+            output["video_processor"] = self.video_processor.to_dict()
         return output
 
     @property
@@ -231,6 +252,11 @@ class MuseGlimmerProcessor(ProcessorMixin):
             dict.fromkeys(
                 self.tokenizer.model_input_names
                 + self.image_processor.model_input_names
+                + (
+                    self.video_processor.model_input_names
+                    if self.video_processor is not None
+                    else []
+                )
             )
         )
 
@@ -259,17 +285,32 @@ class MuseGlimmerProcessor(ProcessorMixin):
             json.loads(config_path.read_text()) if config_path.exists() else {}
         )
         image_config = processor_config.get("image_processor", processor_config)
-        image_processor = MuseGlimmerImageProcessor(
-            patch_size=image_config.get("patch_size", 14),
-            temporal_patch_size=image_config.get("temporal_patch_size", 2),
-            merge_size=image_config.get("merge_size", 2),
-            max_image_tokens=image_config.get("max_image_tokens", 4096),
-            image_mean=image_config.get("image_mean", [0.5, 0.5, 0.5]),
-            image_std=image_config.get("image_std", [0.5, 0.5, 0.5]),
-            rescale_factor=image_config.get("rescale_factor", 1 / 255.0),
-        )
+        vision = model_config.vision_config
+        video_config = processor_config.get("video_processor") or {}
+        video_processor = None
+        if video_config or vision.video_compression_ratio > 1:
+            video_args = {
+                field.name: video_config[field.name]
+                for field in fields(MuseGlimmerVideoProcessor)
+                if field.name in video_config
+            }
+            ratio = video_args.get(
+                "video_compression_ratio", vision.video_compression_ratio
+            )
+            if ratio != vision.video_compression_ratio:
+                raise ValueError(
+                    "Processor and model video_compression_ratio must match."
+                )
+            video_args.update(
+                patch_size=vision.patch_size,
+                temporal_patch_size=vision.patch_temporal,
+                merge_size=vision.merge_size,
+                video_compression_ratio=ratio,
+            )
+            video_processor = MuseGlimmerVideoProcessor(**video_args)
         return cls(
-            image_processor=image_processor,
+            image_processor=MuseGlimmerImageProcessor(**image_config),
+            video_processor=video_processor,
             tokenizer=tokenizer,
             chat_template=getattr(tokenizer, "chat_template", None),
             config=model_config,

@@ -143,9 +143,9 @@ class MuseSparkVideoProcessor(ImageProcessingMixin):
             )
         return timestamps
 
-    def _preprocess(self, frames):
+    def _preprocess(self, frames, *, pool_factor=1):
         height, width = frames[0].shape[:2]
-        side = self.patch_size * self.merge_size
+        side = self.patch_size * self.merge_size * pool_factor
         (height, width), _ = _find_resize_target(
             height,
             width,
