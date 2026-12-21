@@ -1,4 +1,5 @@
 import json
+import re
 from dataclasses import fields
 from pathlib import Path
 from typing import ClassVar
@@ -10,10 +11,55 @@ from transformers.feature_extraction_utils import BatchFeature
 from transformers.processing_utils import ProcessorMixin
 
 from ..base import install_auto_processor_patch, load_chat_template, to_mlx
-from ..muse_glimmer.processing_muse_glimmer import _extract_final_channel
 from .config import ModelConfig
 from .image_processing import IMAGE_PATCH, ImageProcessor, image_tokens
 from .video_processing import MuseSparkVideoProcessor
+
+_USER_CHANNEL_RE = re.compile(r"to\s*=\s*user\s*<\|message\|>")
+_CHANNEL_END_RE = re.compile(r"<\|(?:eom|return|end)\|>")
+_CHANNEL_MARKER_RE = re.compile(r"<\|[^>]*\|>")
+
+
+def _extract_final_channel(text: str) -> str:
+    matches = list(_USER_CHANNEL_RE.finditer(text))
+    if not matches:
+        return text
+    body = text[matches[-1].end() :]
+    body = _CHANNEL_END_RE.split(body, maxsplit=1)[0]
+    body = _CHANNEL_MARKER_RE.sub("", body)
+    return body.strip()
+
+
+def expand_media(prompts, marker, replacements):
+    count = sum(prompt.count(marker) for prompt in prompts)
+    if count != len(replacements):
+        raise ValueError(
+            f"The text has {count} {marker} placeholders for {len(replacements)} inputs."
+        )
+    replacements = iter(replacements)
+    expanded = []
+    for prompt in prompts:
+        parts = prompt.split(marker)
+        expanded.append(
+            parts[0] + "".join(next(replacements) + part for part in parts[1:])
+        )
+    return expanded
+
+
+def video_replacements(marker, processor, video_inputs, compression_ratio=1):
+    merge = processor.merge_size**2 * compression_ratio
+    replacements = []
+    for (_, height, width), times in zip(
+        video_inputs["video_grid_thw"], video_inputs.pop("timestamps")
+    ):
+        tokens = marker * int(height * width // merge)
+        groups = [
+            processor.frame_timestamp_format.format(timestamp=t) + tokens for t in times
+        ]
+        replacements.append(
+            "<|vid_start|>" + "<|vid_frame_separator|>".join(groups) + "<|vid_end|>"
+        )
+    return replacements
 
 
 class MuseSparkFeatureExtractor(SequenceFeatureExtractor):
@@ -160,23 +206,9 @@ class MuseSparkProcessor(ProcessorMixin):
             video_inputs = self.video_processor(
                 videos, video_metadata=video_metadata, fps=fps
             )
-            replacements = []
-            for grid, timestamps in zip(
-                video_inputs["video_grid_thw"], video_inputs.pop("timestamps")
-            ):
-                count = int(grid[1] * grid[2] // self.video_processor.merge_size**2)
-                groups = [
-                    self.video_processor.frame_timestamp_format.format(
-                        timestamp=timestamp
-                    )
-                    + self.video_token * count
-                    for timestamp in timestamps
-                ]
-                replacements.append(
-                    "<|vid_start|>"
-                    + "<|vid_frame_separator|>".join(groups)
-                    + "<|vid_end|>"
-                )
+            replacements = video_replacements(
+                self.video_token, self.video_processor, video_inputs
+            )
             prompts = self._expand(prompts, self.video_token, replacements)
             data.update(video_inputs)
         if audio is not None:
@@ -209,21 +241,7 @@ class MuseSparkProcessor(ProcessorMixin):
             return BatchFeature(data)
         return BatchFeature(data, tensor_type=return_tensors)
 
-    @staticmethod
-    def _expand(prompts, marker, replacements):
-        count = sum(prompt.count(marker) for prompt in prompts)
-        if count != len(replacements):
-            raise ValueError(
-                f"The text has {count} {marker} placeholders for {len(replacements)} inputs."
-            )
-        replacements = iter(replacements)
-        expanded = []
-        for prompt in prompts:
-            parts = prompt.split(marker)
-            expanded.append(
-                parts[0] + "".join(next(replacements) + part for part in parts[1:])
-            )
-        return expanded
+    _expand = staticmethod(expand_media)
 
     def decode(self, *args, **kwargs):
         return self.tokenizer.decode(*args, **kwargs)

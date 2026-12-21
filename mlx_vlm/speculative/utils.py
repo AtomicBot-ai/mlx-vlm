@@ -170,12 +170,30 @@ class SpeculativePrefill:
             else {}
         )
         self.chunks = []
+        self.context_limit = getattr(drafter, "prefill_context_limit", None)
+
+    def _retain(self, hidden):
+        self.chunks.append(hidden)
+        if self.context_limit is None:
+            return
+        # Crop before concatenation. A long prompt can otherwise materialize
+        # tens of GB of features that no sliding draft layer can attend to.
+        remaining = self.context_limit
+        for i in range(len(self.chunks) - 1, -1, -1):
+            chunk = self.chunks[i]
+            length = chunk[0].shape[1]
+            if length >= remaining:
+                if length > remaining:
+                    self.chunks[i] = [h[:, length - remaining :] for h in chunk]
+                del self.chunks[:i]
+                break
+            remaining -= length
 
     def append(self, output):
         if self.kwargs:
             hidden = output.hidden_states
             mx.async_eval(hidden)
-            self.chunks.append(hidden)
+            self._retain(hidden)
 
     def filter(self, keep: List[int]):
         if not keep:
@@ -187,11 +205,13 @@ class SpeculativePrefill:
             ]
 
     def finish(self, output):
-        if self.chunks:
-            self.chunks.append(output.hidden_states)
-            output.hidden_states = [
-                mx.concatenate(parts, axis=1) for parts in zip(*self.chunks)
-            ]
+        if self.chunks or self.context_limit is not None:
+            self._retain(output.hidden_states)
+            output.hidden_states = (
+                self.chunks[0]
+                if len(self.chunks) == 1
+                else [mx.concatenate(parts, axis=1) for parts in zip(*self.chunks)]
+            )
             self.chunks.clear()
         return output
 

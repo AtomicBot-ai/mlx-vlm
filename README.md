@@ -355,7 +355,8 @@ The loader handles nested Speculators configs, reduced draft vocabularies,
 checkpoint-owned output heads, and each checkpoint's anchor convention.
 See [official checkpoint support](docs/speculative-decoding.md#official-checkpoint-support).
 
-Muse Glimmer's published assistant checkpoint is auto-detected as DFlash:
+MLX-VLM detects the original Muse Glimmer DFlash assistant and the Glimmer 1.5
+DFlash-2 assistant automatically. Pair each target with its matching version.
 
 ```sh
 mlx_vlm.generate --model meta-models/Muse-Glimmer-30B \
@@ -365,6 +366,13 @@ mlx_vlm.generate --model meta-models/Muse-Glimmer-30B \
 
 mlx_vlm.server --model meta-models/Muse-Glimmer-30B \
   --draft-model meta-models/Muse-Glimmer-30B-assistant
+
+# Glimmer 1.5 accepts text, images, and video
+mlx_vlm.generate --model meta-models/Muse-Glimmer-1.5-30B \
+  --draft-model meta-models/Muse-Glimmer-1.5-30B-assistant \
+  --video examples/videos/car_video.mp4 \
+  --prompt "Describe the vehicle and its surroundings." \
+  --max-tokens 256 --temperature 0
 ```
 
 DFlash draft-cache windowing is available from the Python API. During

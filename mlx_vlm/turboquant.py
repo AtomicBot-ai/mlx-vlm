@@ -10,6 +10,7 @@ import numpy as np
 from .models.cache import (
     CacheMemory,
     _BaseCache,
+    _is_empty_dense_kv_cache,
     cache_nbytes,
     create_attention_mask,
     create_causal_mask,
@@ -5341,13 +5342,8 @@ class _TurboQuantAttentionMixin:
 
     def prefix_cache_merge(self, rows, prefix_lens):
         """Merge compatible packed rows into ``BatchTurboQuantKVCache``."""
-        from .models.cache import KVCache
-
         if not rows or len(rows) != len(prefix_lens):
             return None
-
-        def is_cold_empty(row):
-            return type(row) is KVCache and row.keys is None and row.values is None
 
         populated = []
         for row in rows:
@@ -5361,7 +5357,7 @@ class _TurboQuantAttentionMixin:
                     return None
                 if row.keys is not None:
                     populated.append(row)
-            elif not is_cold_empty(row):
+            elif not _is_empty_dense_kv_cache(row):
                 return None
 
         prefix_lens = [int(length) for length in prefix_lens]

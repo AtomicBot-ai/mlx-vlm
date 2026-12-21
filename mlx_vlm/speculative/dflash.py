@@ -25,6 +25,7 @@ def _dflash_next_block_size(
     requested_block_total: int,
     remaining_budget: int,
     initial_block_size: Optional[int] = None,
+    batch_size: int = 1,
 ) -> int:
     """Choose the next DFlash verify block size from recent acceptance.
 
@@ -38,6 +39,11 @@ def _dflash_next_block_size(
         return block_total
     if getattr(draft_model, "prefer_requested_block_size", False):
         return block_total
+
+    # Recompute after continuous batch admission or removal.
+    choose_ceiling = getattr(draft_model, "choose_batch_block_ceiling", None)
+    if batch_size > 1 and callable(choose_ceiling):
+        block_total = choose_ceiling(batch_size, block_total)
 
     accept_lens = getattr(draft_model, "accept_lens", None) or []
     draft_lens = getattr(draft_model, "draft_lens", None) or []
@@ -307,6 +313,26 @@ def unpad_hidden(hidden, cache):
     ]
 
 
+def _position_draft_caches(draft, prompt_cache, draft_caches, hidden_rows):
+    """Keep absolute positions when prefill retained only a draft window."""
+    if getattr(draft, "prefill_context_limit", None) is None:
+        return
+    offsets = next(
+        (c.offset for c in prompt_cache if getattr(c, "offset", None) is not None), None
+    )
+    if offsets is None:
+        return
+    lengths = (
+        offsets.reshape(-1).tolist()
+        if isinstance(offsets, mx.array)
+        else [offsets] * len(draft_caches)
+    )
+    for row, cache, length in zip(hidden_rows, draft_caches, lengths):
+        start = max(0, length - row.shape[1])
+        for entry in cache:
+            entry.offset = start
+
+
 class DFlashBatch:
     """Own each request's draft state and one shared, mutable target batch.
 
@@ -343,6 +369,7 @@ class DFlashBatch:
             draft, enabled=not greedy and not self.positioned_sampling
         )
         self.draft_caches = [draft.make_cache() for _ in self.bonus]
+        _position_draft_caches(draft, cache, self.draft_caches, self.hidden)
 
     @property
     def state(self):
@@ -408,7 +435,11 @@ class DFlashBatch:
         if not budgets or min(budgets) <= 0:
             raise ValueError("Only live requests with remaining tokens can decode")
         block_size = _dflash_next_block_size(
-            self.draft, self.block_size, max(budgets) + 1, self.initial_block_size
+            self.draft,
+            self.block_size,
+            max(budgets) + 1,
+            self.initial_block_size,
+            batch_size=len(budgets),
         )
         sampler = self.sampler
         row_ids = [0] * len(budgets)
@@ -498,7 +529,9 @@ class DFlashBatch:
                 self.sampler_rng.target_sampled(sync_draft=not self.positioned_sampling)
             # A clipped final round must never commit past the emitted prefix.
             accepted = [min(n, len(row) - 1) for n, row in zip(accepted, tokens)]
-            uniform = _requires_uniform_batch_acceptance(self.draft, self.model)
+            uniform = _requires_uniform_batch_acceptance(
+                self.draft, self.model, self.cache
+            )
             if uniform:
                 count = min(accepted)
                 tokens = [row[: count + 1] for row in tokens]
@@ -558,6 +591,7 @@ def _dflash_rounds(
             int(hidden.shape[1]), block_total
         )
     draft_cache = draft_model.reset(model)
+    _position_draft_caches(draft_model, prompt_cache, [draft_cache], [hidden])
     with mx.stream(generation_stream):
         _reserve_dflash_target_cache(prompt_cache, block_total)
     positioned_sampling = _supports_positioned_target_sampling(sampler)
@@ -761,6 +795,7 @@ def _dflash_rounds_batch(
                 h[:, -min(h.shape[1], n) :] for h, n in zip(hidden_by_orig, lengths)
             ]
 
+    _position_draft_caches(draft_model, prompt_cache, draft_caches, hidden_by_orig)
     total_emitted = sum(emitted)
 
     while len(active_idx) > 0:
@@ -773,6 +808,7 @@ def _dflash_rounds_batch(
             block_total,
             min(remaining),
             initial_block_size,
+            batch_size=len(active_idx),
         )
         if bs <= 1:
             break
@@ -869,11 +905,8 @@ def _dflash_rounds_batch(
                 )
                 sampler_rng.target_sampled(sync_draft=not positioned_sampling)
 
-            if (
-                n_active > 1
-                and _requires_uniform_batch_acceptance(draft_model, lm)
-                and len(set(accepted_list)) > 1
-            ):
+            clamp = _requires_uniform_batch_acceptance(draft_model, lm, prompt_cache)
+            if n_active > 1 and clamp and len(set(accepted_list)) > 1:
                 uniform = min(len(nt) - 1 for nt in new_tokens_list)
                 new_tokens_list = [nt[: uniform + 1] for nt in new_tokens_list]
                 accepted_list = [uniform] * n_active
@@ -883,7 +916,7 @@ def _dflash_rounds_batch(
                 new_tokens_list,
                 thinking_budget_criteria,
                 active_idx,
-                uniform=_requires_uniform_batch_acceptance(draft_model, lm),
+                uniform=clamp,
             )
             hidden_segments = _dflash_committed_hidden_segments(
                 hidden_full, new_tokens_list
