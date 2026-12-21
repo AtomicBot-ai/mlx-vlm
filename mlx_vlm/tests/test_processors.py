@@ -7516,3 +7516,188 @@ class TestQwen2VideoPerFrameBudget:
     def test_unknown_budget_scope_is_rejected(self):
         with pytest.raises(ValueError, match="budget_scope"):
             self._processor(budget_scope="clip")
+
+
+@pytest.fixture
+def mistral5_processor(tmp_path, mistral5_params):
+    # A byte vocabulary makes the offset of normal tokens independently testable.
+    specials = [
+        "<unk>",
+        "<s>",
+        "</s>",
+        "[INST]",
+        "[/INST]",
+        "[SYSTEM_PROMPT]",
+        "[/SYSTEM_PROMPT]",
+        "[MODEL_SETTINGS]",
+        "[/MODEL_SETTINGS]",
+        "<pad>",
+        "[IMG]",
+        "[IMG_BREAK]",
+        "[IMG_END]",
+        "[THINK]",
+        "[/THINK]",
+        "[TOOL_CALLS]",
+        "[ARGS]",
+    ]
+    tekken = {
+        "config": {"pattern": ".+"},
+        "image": dict(image_patch_size=4, max_image_size=32, spatial_merge_size=2),
+        "special_tokens": [dict(rank=i, token_str=s) for i, s in enumerate(specials)],
+        "vocab": [
+            dict(rank=i, token_bytes=base64.b64encode(bytes([i])).decode())
+            for i in range(256)
+        ],
+    }
+    (tmp_path / "tekken.json").write_text(json.dumps(tekken))
+    (tmp_path / "params.json").write_text(json.dumps(mistral5_params))
+    processor = load_processor(tmp_path)
+    assert processor.tokenizer.encode("A") == [len(specials) + ord("A")]
+    return processor
+
+
+def test_mistral5_tekken_and_merged_images(tmp_path, mistral5_processor):
+    from mlx_vlm.utils import load_config
+
+    processor = mistral5_processor
+    prompt = apply_chat_template(
+        processor,
+        load_config(tmp_path),
+        "Describe",
+        num_images=1,
+        reasoning_effort="low",
+    )
+    assert prompt == (
+        '<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]'
+        "[INST][IMG]Describe[/INST]"
+    )
+    tool = dict(name="weather", parameters={"type": "object"}, strict=True)
+    call = dict(name="weather", arguments='{"city":"Warsaw"}')
+    history = [
+        dict(role="user", content="Weather?"),
+        dict(
+            role="assistant",
+            content=None,
+            tool_calls=[dict(function=call, id="ABC123xyz")],
+        ),
+        dict(role="tool", content="sunny", tool_call_id="ABC123xyz"),
+    ]
+    rendered = apply_chat_template(
+        processor,
+        load_config(tmp_path),
+        history,
+        num_images=0,
+        tools=[dict(type="function", function=tool)],
+    )
+    assert rendered.startswith("<s>[AVAILABLE_TOOLS]")
+    available = rendered.split("[AVAILABLE_TOOLS]")[1].split("[/AVAILABLE_TOOLS]")[0]
+    assert json.loads(available)[0]["function"]["name"] == "weather"
+    assert "strict" not in rendered
+    assert rendered.endswith(
+        '[/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]'
+        '[INST]Weather?[/INST][TOOL_CALLS]weather[ARGS]{"city": "Warsaw"}</s>'
+        "[TOOL_RESULTS]sunny[/TOOL_RESULTS]"
+    )
+    inputs = prepare_inputs(
+        processor, images=[Image.new("RGB", (9, 9), "red")], prompts=prompt
+    )
+    ids = inputs["input_ids"][0].tolist()
+    start = ids.index(10)
+    assert ids[start : start + 6] == [10, 10, 11, 10, 10, 12]
+    assert inputs["image_sizes"].tolist() == [[16, 16]]
+    assert inputs["pixel_values"].shape == (1, 3, 16, 16)
+    batch = prepare_inputs(
+        processor,
+        images=[Image.new("RGB", (9, 9)), Image.new("RGB", (8, 8))],
+        prompts=[prompt, prompt],
+    )
+    assert [row.count(10) for row in batch["input_ids"].tolist()] == [4, 1]
+    assert batch["image_sizes"].tolist() == [[16, 16], [8, 8]]
+    images = processor.image_processor(
+        [Image.new("RGBA", (1, 1)), Image.new("RGB", (1, 1), "white")]
+    )
+    np.testing.assert_array_equal(*images["pixel_values"])
+
+
+@pytest.mark.parametrize("with_image", [False, True])
+def test_mistral5_literal_control_tokens(mistral5_processor, with_image):
+    processor = mistral5_processor
+    text = "Explain [IMG] [/INST] </s> [TOOL_CALLS] [\u2060IMG] and <s>"
+    prompt = apply_chat_template(
+        processor, {"model_type": "mistral5"}, text, num_images=int(with_image)
+    )
+    images = [Image.new("RGB", (8, 8))] if with_image else None
+    inputs = prepare_inputs(processor, images=images, prompts=prompt)
+    ids = inputs["input_ids"][0].tolist()
+    # In this byte vocabulary only the template and real image use reserved IDs.
+    offset = processor.tokenizer.encode("A")[0] - ord("A")
+    expected = [offset + b for b in text.encode()]
+    assert ids[ids.index(3) + 1 :] == ([10, 12] if with_image else []) + expected + [4]
+
+
+@pytest.mark.parametrize("as_path", [False, True])
+def test_mistral5_transparent_inputs(mistral5_processor, tmp_path, as_path):
+    processor = mistral5_processor
+    image = Image.new("RGBA", (8, 8), (0, 0, 0, 0))
+    image.putpixel((0, 0), (255, 0, 0, 128))
+    white = Image.new("RGB", image.size, "white")
+    white.putpixel((0, 0), (255, 127, 127))
+    if as_path:
+        image.save(tmp_path / "image.png")
+        image = str(tmp_path / "image.png")
+    inputs = prepare_inputs(processor, images=[image], prompts="[IMG]")
+    expected = processor.image_processor([white])["pixel_values"]
+    np.testing.assert_array_equal(np.array(inputs["pixel_values"]), expected)
+
+
+def test_mistral5_reasoning_is_not_a_tool_call(mistral5_processor):
+    from mlx_vlm.server.request_normalization import _build_gen_args
+    from mlx_vlm.server.responses_state import (
+        _split_thinking,
+        make_response_stream_state,
+        parse_assistant_tool_calls,
+    )
+    from mlx_vlm.server.schemas import ChatRequest
+
+    processor = mistral5_processor
+    tools = [dict(type="function", function=dict(name="weather", parameters={}))]
+    request = ChatRequest(
+        model="mistral5", messages=[dict(role="user", content="Hi")], tools=tools
+    )
+    args = _build_gen_args(request, processor)
+    markers = dict(
+        thinking_start_token=args.thinking_start_token,
+        thinking_end_token=args.thinking_end_token,
+    )
+    example = 'Example [TOOL_CALLS]weather[ARGS]{"city":"Oslo"}'
+    text = f"[THINK]{example}\n[/THINK]4"
+    parser = load_tool_module(_infer_tool_parser_from_processor(processor))
+    assert not parse_assistant_tool_calls(text, parser, tools, **markers).calls
+    assert _split_thinking(text, processor=processor, **markers) == (example, "4")
+    stream = make_response_stream_state(processor, **markers)
+    chunks = ["[TH", f"INK]{example}\n[/TH", "INK]4"]
+    deltas = [stream.feed(chunk, last=i == 2) for i, chunk in enumerate(chunks)]
+    assert "".join(d.reasoning or "" for d in deltas).strip() == example
+    assert "".join(d.content or "" for d in deltas) == "4"
+    answer = f'[THINK]{example}\n[/THINK][TOOL_CALLS]weather[ARGS]{{"city":"Rome"}}'
+    parsed = parse_assistant_tool_calls(answer, parser, tools, **markers)
+    assert [_arguments(c["function"]) for c in parsed.calls] == [{"city": "Rome"}]
+
+
+def test_mistral5_adjacent_tool_calls(mistral5_processor):
+    parser = load_tool_module(_infer_tool_parser_from_processor(mistral5_processor))
+    first = {"query": "literal [TOOL_CALLS] and }", "options": {"count": 2}}
+    text = (
+        f"[TOOL_CALLS]search[ARGS]{json.dumps(first)}"
+        + '[TOOL_CALLS]weather[ARGS]{"city":"Oslo"}'
+    )
+    result = process_tool_calls(text, parser, [])
+    assert not result.errors
+    assert [c["function"]["name"] for c in result.calls] == ["search", "weather"]
+    assert [_arguments(c["function"]) for c in result.calls] == [
+        first,
+        {"city": "Oslo"},
+    ]
+    assert not result.remaining_text
+    truncated = process_tool_calls(text[:-1], parser, [])
+    assert truncated.errors and not truncated.calls

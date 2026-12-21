@@ -16,6 +16,7 @@ KNOWN_DRAFTER_KINDS = {"dflash", "mtp", "eagle3"}
 DRAFTER_KIND_BY_MODEL_TYPE = {
     "bailing_hybrid_mtp": "mtp",
     "mellum_mtp": "mtp",
+    "mistral5_mtp": "mtp",
     "nemotron_h_mtp": "mtp",
     "deepseek_v4_mtp": "mtp",
     "ernie5_5_mtp": "mtp",
@@ -118,11 +119,11 @@ def validate_drafter_compatibility(
 
 
 def _read_drafter_config(model_path) -> dict:
-    """Read the drafter's HF ``config.json`` without loading weights. Returns an
-    empty dict when the config can't be read."""
+    """Read the drafter config without loading its weights."""
+    from ...utils import load_config
+
     try:
-        with open(model_path / "config.json") as f:
-            return json.load(f)
+        return load_config(model_path)
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return {}
 

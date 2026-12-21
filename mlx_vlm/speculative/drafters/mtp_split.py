@@ -26,6 +26,7 @@ from ...utils import (
     get_model_and_args,
     get_model_path,
     get_model_type,
+    load_config,
     load_model_weights,
 )
 
@@ -213,8 +214,7 @@ class MTPSplitter:
     ) -> Tuple[dict, Dict[str, mx.array]]:
         """Prepare a drafter config and weights in memory without writing files."""
         if source_config is None:
-            with open(source_path / "config.json") as f:
-                source_config = json.load(f)
+            source_config = load_config(source_path)
         text_config = self.read_text_config(source_config)
 
         selected: Dict[str, mx.array] = {}
@@ -328,6 +328,7 @@ MTP_SPLITTERS: Dict[str, str] = {
     "ernie5_5_moe": "mlx_vlm.speculative.drafters.ernie5_5_mtp.split:Ernie55MTPSplitter",
     "bailing_hybrid": "mlx_vlm.speculative.drafters.bailing_hybrid_mtp.split:BailingHybridMTPSplitter",
     "mellum": "mlx_vlm.speculative.drafters.mellum_mtp.split:MellumMTPSplitter",
+    "mistral5": "mlx_vlm.speculative.drafters.mistral5_mtp:Mistral5MTPSplitter",
     "mistral_large4": "mlx_vlm.speculative.drafters.mistral_large4_dspark.split:MistralLarge4DsparkSplitter",
     "mistral_large4_text": "mlx_vlm.speculative.drafters.mistral_large4_dspark.split:MistralLarge4DsparkSplitter",
     "nemotron_h": "mlx_vlm.speculative.drafters.nemotron_h_mtp.split:NemotronHMTPSplitter",
@@ -406,11 +407,10 @@ def detect_mtp_splitter(model_path: Path) -> Optional[MTPSplitter]:
     actually present (config flags alone are unreliable -- some models declare
     MTP but ship no tensors, others ship tensors with no flag).
     """
-    config_path = model_path / "config.json"
-    if not config_path.exists():
+    try:
+        source_config = load_config(model_path)
+    except FileNotFoundError:
         return None
-    with open(config_path) as f:
-        source_config = json.load(f)
     splitter = get_mtp_splitter(source_config=source_config)
     if splitter is None:
         return None

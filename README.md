@@ -35,6 +35,7 @@
   - [Speculative Decoding](#speculative-decoding)
     - [DFlash, DFlash2, and DSpark](#dflash-dflash2-and-dspark)
     - [Bundled native heads](#bundled-native-heads)
+    - [Mistral 5 MTP](#mistral-5-mtp)
     - [Gemma 4 MTP](#gemma-4-mtp)
     - [Gemma 4 EAGLE-3](#gemma-4-eagle-3)
     - [MiniMax M3 EAGLE-3](#minimax-m3-eagle-3)
@@ -418,6 +419,20 @@ mlx_vlm.generate --model JetBrains/Mellum2.1-12B-A2.5B-Thinking-MTP \
 
 This also applies to DeepSeek V4.1's bundled DSpark stages. Use
 `mlx_vlm.convert --mtp` to extract a native head alongside a converted target.
+
+#### Mistral 5 MTP
+
+MLX-VLM loads both native [Mistral 5](https://huggingface.co/collections/mistralai/mistral-5) checkpoints directly, including their packed MXFP4 experts and Pixtral vision encoder. Nano and Flash use BF16 projection activations by default in both the target and the bundled prediction head. Checkpoint weight scales and the separate FP8 settings for the indexer and KV cache are preserved.
+
+Use the same repository or local directory for both arguments to enable the bundled prediction head. Omit `--draft-model` for standard decoding.
+
+```sh
+MODEL=mistralai/NemoChonk-Nano-95B-A7B-Preview
+mlx_vlm.generate --model "$MODEL" --draft-model "$MODEL" \
+  --prompt "What is 2 + 2?" --max-tokens 256 --temperature 0
+```
+
+For Flash, set `MODEL=mistralai/NemoChonk-Flash-422B-A24B-Preview`. Add `--image photo.jpg` and a matching prompt for vision input.
 
 #### Gemma 4 MTP
 

@@ -11061,3 +11061,203 @@ def test_qwen4_transformers_forward_parity(qwen4_reference_checkpoint, case):
             }
             actual = np.array(model(mx.array(image_ids), **mlx_kwargs).logits)
             np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=2e-4)
+
+
+def test_mistral5_hybrid_cache_and_images(tmp_path, mistral5_params):
+    from mlx_vlm.models import mistral5
+    from mlx_vlm.models.cache import ArraysCache, BatchKVCache
+    from mlx_vlm.utils import load_config
+
+    (tmp_path / "params.json").write_text(json.dumps(mistral5_params))
+    config = mistral5.ModelConfig.from_dict(load_config(tmp_path))
+    assert config.text_config.num_hidden_layers == 4
+    mx.random.seed(11)
+    model = mistral5.Model(config)
+    model.eval()
+    lm = model.language_model
+    x = mx.array([[1, 2, 3, 4, 5, 6, 7, 8, 9]])
+    # Cross the dense-to-sparse boundary, once with all positions present,
+    # once cached and once with different left padding for each row.
+    expected = lm(x).logits
+    cache = lm.make_cache()
+    pieces = [lm(x[:, :2], cache=cache).logits]
+    for i in range(2, x.shape[1]):
+        pieces.append(lm(x[:, i : i + 1], cache=cache).logits)
+    assert mx.allclose(mx.concatenate(pieces, axis=1), expected, atol=2e-5).item()
+    assert cache[2].keys.shape[-1] == 64
+    batch = mx.concatenate([mx.pad(x[:, :-2], [(0, 0), (2, 0)]), x])
+    cache = [
+        ArraysCache(2, [2, 0]) if l.is_linear else BatchKVCache([2, 0])
+        for l in lm.layers
+    ]
+    padded = lm(batch, cache=cache).logits
+    assert mx.allclose(padded[0, 2:], expected[0, :-2], atol=2e-5).item()
+    assert mx.allclose(padded[1], expected[0], atol=2e-5).item()
+    pixels = mx.random.normal((2, 3, 16, 16))
+    sizes = mx.array([[8, 16], [16, 8]])
+    ids = mx.array([[1, 10, 10, 13, 3, 10, 10, 13]])
+    features = model.encode_image(pixels, image_sizes=sizes)
+    assert features.shape == (4, 64)
+    embeds = model.get_input_embeddings(
+        ids, cached_image_features=features
+    ).inputs_embeds
+    assert mx.array_equal(embeds[0, [1, 2, 5, 6]], features).item()
+    assert mx.allclose(
+        model(ids, pixels, image_sizes=sizes).logits,
+        lm(ids, inputs_embeds=embeds).logits,
+    ).item()
+
+
+def test_mistral5_gdp_reference(mistral5_params):
+    from mlx_vlm.models.cache import ArraysCache
+    from mlx_vlm.models.mistral5.attention import GatedDeltaProduct
+    from mlx_vlm.models.mistral5.config import TextConfig, from_consolidated
+
+    config = TextConfig.from_dict(from_consolidated(mistral5_params)["text_config"])
+    mx.random.seed(3)
+    layer = GatedDeltaProduct(config)
+    x = mx.random.normal((1, 5, 64))
+    cache = ArraysCache(2)
+    y = layer(x, cache)
+    # Independent per-head outer-product recurrence. Decay only once per
+    # token, then run all three Householder updates before reading with Q.
+    conv = nn.silu(layer.conv(mx.pad(layer.qkv(x), [(0, 0), (3, 0), (0, 0)])))
+    q, k, v = [np.array(t[0]) for t in mx.split(conv, [64, 256], axis=-1)]
+    beta = np.array(mx.sigmoid(layer.w_beta(x))[0]).reshape(5, 2, 3)
+    decay = np.array(mx.exp(-nn.softplus(layer.w_decay(x)))[0])
+    state = np.zeros((2, 16, 32), dtype=np.float32)
+    result = []
+
+    def unit(a):
+        return a / np.sqrt((a * a).sum(-1, keepdims=True) + 1e-6)
+
+    for t in range(5):
+        state *= decay[t, :, None, None]
+        for j in range(3):
+            key = unit(k[t].reshape(2, 3, 32)[:, j])
+            value = v[t].reshape(2, 3, 16)[:, j]
+            delta = value - (state * key[:, None]).sum(-1)
+            state += beta[t, :, j, None, None] * delta[..., None] * key[:, None]
+        query = unit(q[t].reshape(2, 32)) / np.sqrt(32.0)
+        result.append((state * query[:, None]).sum(-1))
+    np.testing.assert_allclose(np.array(cache[1][0]), state, atol=2e-5)
+    gated = mx.array(np.stack(result), mx.float32) * nn.silu(layer.wo_gate(x)).reshape(
+        5, 2, 16
+    )
+    expected = layer.wo(mx.fast.rms_norm(gated, None, 1e-5).reshape(1, 5, 32))
+    assert mx.allclose(y, expected, atol=2e-5).item()
+
+
+def test_mistral5_router_and_native_packing(mistral5_params):
+    from mlx_vlm.models.mistral5.config import TextConfig, from_consolidated
+    from mlx_vlm.models.mistral5.language import ShortcutMoE
+    from mlx_vlm.models.mistral5.weights import apply_scales, pack_experts
+
+    config = TextConfig.from_dict(from_consolidated(mistral5_params)["text_config"])
+    for space, selected in (("logit", [0, 1]), ("score", [0, 2])):
+        config.moe["router_bias_space"] = space
+        moe = ShortcutMoE(config)
+        moe.gate.weight = mx.pad(
+            mx.array([[4.0], [2.0], [0.0], [-5.0]]), [(0, 0), (0, 63)]
+        )
+        moe.router_biases = mx.array([0.0, 0.0, 0.6, 0.0])
+        ids, weights = moe.route(mx.ones((1, 1, 64)))
+        assert sorted(ids.flatten().tolist()) == selected
+        scores = mx.sigmoid(mx.array([4.0, 2.0, 0.0, -5.0]))[ids]
+        assert mx.allclose(weights, 3.16 * scores / scores.sum()).item()
+    packed = {}
+    for i in range(4):
+        for name, shape in (("w1", (128, 64)), ("w2", (64, 128))):
+            packed[f"experts.{i}.{name}.weight"] = mx.full(
+                (shape[0], shape[1] // 2), 0x21, mx.uint8
+            )
+            packed[f"experts.{i}.{name}.weight_scale"] = mx.full(
+                (shape[0], shape[1] // 32), 127 + i, mx.uint8
+            )
+    out = {}
+    pack_experts(packed, "", "", 4, out)
+    assert not packed
+    values = mx.dequantize(
+        out["experts.fc1.weight"],
+        out["experts.fc1.scales"],
+        group_size=32,
+        bits=4,
+        mode="mxfp4",
+    )
+    assert values[:, 0, :2].tolist() == [[0.5, 1.0], [1.0, 2.0], [2.0, 4.0], [4.0, 8.0]]
+    weights = {
+        "w.weight": mx.full((1, 64), 1000.0),
+        "w.qscale_weight": mx.array([[1.0, 2.0]]),
+    }
+    apply_scales(weights)
+    assert weights["w.weight"][0, ::32].tolist() == [448.0, 896.0]
+
+
+def test_mistral5_bf16_expert_activations(mistral5_params):
+    from mlx_vlm.models.mistral5.config import TextConfig, from_consolidated
+    from mlx_vlm.models.mistral5.language import ShortcutMoE, clamped_relu2
+
+    # Nano's FP8 weight scales do not imply rounding projection inputs to FP8.
+    mistral5_params["quantization"] = {"qformat_weight": "fp8_e4m3"}
+    config = TextConfig.from_dict(from_consolidated(mistral5_params)["text_config"])
+    mx.random.seed(17)
+    moe = ShortcutMoE(config)
+    moe.set_dtype(mx.bfloat16)
+    x = mx.random.normal((1, 2, 64)).astype(mx.bfloat16)
+
+    shared = moe.shared_experts
+    expected = shared.w2(clamped_relu2(shared.w1(x), shared.limit))
+    assert mx.array_equal(shared(x), expected).item()
+
+    experts = moe.experts
+    # With a clamp scale of 16, 16*tanh(1/16) rounds to 1 in BF16.
+    # Only the routed experts round that intermediate before squaring.
+    probe = mx.array([-1.0, 0.0, 1.0], mx.bfloat16)
+    assert experts.activation(probe).tolist() == [0.0, 0.0, 1.0]
+    assert clamped_relu2(probe, shared.limit).tolist() == [0.0, 0.0, 0.99609375]
+
+    ids = mx.array([[[0, 2], [1, 3]]])
+    hidden = experts.fc1(x[..., None, None, :], ids)
+    clamped = experts.limit * mx.tanh(hidden.astype(mx.float32) / experts.limit)
+    activated = mx.square(nn.relu(clamped.astype(mx.bfloat16)))
+    expected = experts.fc2(activated, ids).squeeze(-2)
+    actual = experts(x, ids)
+    assert actual.dtype == mx.bfloat16
+    assert mx.array_equal(actual, expected).item()
+
+
+def test_mistral5_sparse_block_and_compressed_cache(mistral5_params):
+    from mlx_vlm.models.cache import BatchKVCache, QuantizedKVCache
+    from mlx_vlm.models.mistral5.attention import SparseAttention
+    from mlx_vlm.models.mistral5.config import TextConfig, from_consolidated
+
+    mx.random.seed(42)
+    mistral5_params["quantization"] = {"qformat_weight": "fp8_e4m3"}
+    config = TextConfig.from_dict(from_consolidated(mistral5_params)["text_config"])
+    layer = SparseAttention(config)
+    layer.set_dtype(mx.bfloat16)
+    x = mx.random.normal((2, 6, 64)).astype(mx.bfloat16)
+    a, b = BatchKVCache([1, 0]), BatchKVCache([1, 0])
+    layer(x[:, :2], a)
+    layer(x[:, :2], b)
+    # The first verified query uses full attention, the rest use the indexer.
+    block = layer(x[:, 2:], a)
+    sequential = mx.concatenate(
+        [layer(x[:, i : i + 1], b) for i in range(2, 6)], axis=1
+    )
+    assert mx.array_equal(block, sequential).item()
+
+    cache = QuantizedKVCache(group_size=32, bits=8)
+    actual = layer(x[:1], cache)
+    k, v = cache.dequantize_for_apc()
+    # Check the final query against attention over just its selected keys.
+    k, index_k = mx.split(k, [layer.dim], axis=-1)
+    last = x[:1, -1:]
+    scores = layer.indexer(last, index_k)
+    selected = mx.argpartition(-scores, layer.topk - 1, axis=-1)[0, 0, : layer.topk]
+    q = layer.wq(last).reshape(1, layer.heads, 1, layer.dim)
+    expected = mx.fast.scaled_dot_product_attention(
+        q, k[:, :, selected], v[:, :, selected], scale=layer.dim**-0.5
+    )
+    expected = layer.wo(expected.reshape(1, 1, -1))
+    assert mx.allclose(actual[:, -1:], expected, atol=1e-2).item()
