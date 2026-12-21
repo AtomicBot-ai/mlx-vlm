@@ -65,6 +65,8 @@ class ModelConfig(BaseModelConfig):
     image_token_id: int = 10
     spatial_merge_size: int = 2
     eos_token_id: int = 2
+    thinking_start_token: str = "[THINK]"
+    thinking_end_token: str = "[/THINK]"
 
     @property
     def image_token_index(self):

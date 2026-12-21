@@ -87,7 +87,11 @@ class Model(nn.Module):
     def __call__(self, input_ids, pixel_values=None, mask=None, cache=None, **kwargs):
         embeds = self.get_input_embeddings(input_ids, pixel_values, **kwargs)
         return self.language_model(
-            input_ids, cache=cache, inputs_embeds=embeds.inputs_embeds, **kwargs
+            input_ids,
+            cache=cache,
+            inputs_embeds=embeds.inputs_embeds,
+            mask=mask,
+            **kwargs,
         )
 
     def sanitize(self, weights):

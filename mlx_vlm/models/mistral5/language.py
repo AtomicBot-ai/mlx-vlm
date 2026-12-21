@@ -212,7 +212,7 @@ class DecoderLayer(nn.Module):
             else:
                 self.ffn = FeedForward(config, config.intermediate_size)
 
-    def __call__(self, streams, cache, gdn_states=None):
+    def __call__(self, streams, cache, gdn_states=None, padding_mask=None):
         # The routed path reads the pre-mixer streams. The shared path
         # consumes the post-mixer read, with its own normalization.
         x = self.attention_norm(self.attention_connection(streams))
@@ -220,7 +220,9 @@ class DecoderLayer(nn.Module):
             # Keep the pre-verify recurrence and normalized mixer inputs. On a
             # rejection we replay only GDP, never the MLP or the attention KV.
             gdn_states.append((cache[0], cache[1], x))
-        y = self.attention_connection.write(streams, self.attention(x, cache))
+        y = self.attention_connection.write(
+            streams, self.attention(x, cache, padding_mask=padding_mask)
+        )
         if self.ffn is None:
             return y
         x = self.ffn_norm(self.ffn_connection(y))
@@ -242,20 +244,34 @@ class Mistral5Model(nn.Module):
         self.wide_residual_readout = WideRead(config)
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-    def __call__(self, inputs, cache, inputs_embeds, gdn_states=None):
+    def __call__(
+        self, inputs, cache, inputs_embeds, gdn_states=None, padding_mask=None
+    ):
         x = self.embed_tokens(inputs) if inputs_embeds is None else inputs_embeds
+        if padding_mask is not None:
+            b, n = x.shape[:2]
+            if (
+                padding_mask.ndim != 2
+                or padding_mask.shape[0] not in (1, b)
+                or padding_mask.shape[1] < n
+            ):
+                raise ValueError("Expected a (batch, tokens) mask covering the input")
+            padding_mask = mx.broadcast_to(
+                padding_mask.astype(mx.bool_), (b, padding_mask.shape[1])
+            )
         streams = mx.broadcast_to(
             x[..., None, :], (*x.shape[:2], self.num_residuals, x.shape[-1])
         )
         if cache is None:
             cache = [None] * len(self.layers)
         for layer, entry in zip(self.layers, cache, strict=True):
-            streams = layer(streams, entry, gdn_states)
+            streams = layer(streams, entry, gdn_states, padding_mask)
         return self.norm(self.wide_residual_readout(streams))
 
 
 class LanguageModel(nn.Module):
     supports_logits_to_keep = True
+    uses_token_padding_mask = True
 
     def __init__(self, config: TextConfig):
         super().__init__()
@@ -293,11 +309,18 @@ class LanguageModel(nn.Module):
         return_shared_kv=False,
         skip_logits=False,
         logits_to_keep=0,
+        mask=None,
+        attention_mask=None,
         **kwargs,
     ):
         if inputs is None:
             inputs = kwargs.get("input_ids")
-        h = self.model(inputs, cache, inputs_embeds)
+        h = self.model(
+            inputs,
+            cache,
+            inputs_embeds,
+            padding_mask=mask if mask is not None else attention_mask,
+        )
         return LanguageModelOutput(
             logits=(
                 None

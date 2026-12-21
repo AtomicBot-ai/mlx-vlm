@@ -1154,13 +1154,13 @@ def load_processor(
     if (
         (Path(model_path) / "tekken.json").is_file()
         and (Path(model_path) / "params.json").is_file()
-        and load_config(Path(model_path)).get("model_type") == "mistral5"
+        and (config := load_config(Path(model_path))).get("model_type") == "mistral5"
     ):
         from .models.mistral5.processing_mistral5 import (
             load_processor as load_mistral5_processor,
         )
 
-        processor = load_mistral5_processor(model_path)
+        processor = load_mistral5_processor(model_path, config)
     else:
         processor = AutoProcessor.from_pretrained(model_path, **kwargs)
     if add_detokenizer:
@@ -1494,10 +1494,14 @@ def resize_image(img, max_size):
 
 
 def process_image(img, resize_shape, image_processor):
-    if isinstance(img, str):
+    # Composite before resizing or padding can discard the alpha channel.
+    composite_alpha = getattr(type(image_processor), "composite_alpha", None)
+    if composite_alpha and isinstance(img, (str, Path, BytesIO)):
+        img = load_image(img, mode="RGBA")
+    elif isinstance(img, str):
         img = load_image(img)
     if hasattr(img, "mode") and img.mode != "RGB":
-        img = img.convert("RGB")
+        img = composite_alpha(img) if composite_alpha else img.convert("RGB")
     if resize_shape is not None:
         if isinstance(image_processor, BaseImageProcessor):
             # warnings (not logging) so repeated calls in a batch dedupe.

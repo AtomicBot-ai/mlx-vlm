@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
+from tokenizers import normalizers
 from transformers import PreTrainedTokenizerFast
 from transformers.feature_extraction_utils import BatchFeature
 from transformers.integrations.mistral import MistralConverter
@@ -15,17 +16,28 @@ from ..pixtral.image_processing_pixtral import (
     _flatten_images,
     _to_pil_image,
 )
+from .config import ModelConfig
 
 # Tekken v15 places model settings after the system turn, before the first
 # instruction. The image processor expands each [IMG] into a patch grid.
 CHAT_TEMPLATE = """
+{%- macro literal(text) -%}
+    {# Escape Tekken openers, leaving JSON arrays in tool schemas intact. #}
+    {%- set out = namespace(text=text) -%}
+    {%- if '[' in text -%}
+        {%- for c in '\u2060/ABCDEFGHIJKLMNOPQRSTUVWXYZ' if '[' + c in text -%}
+            {%- set out.text = out.text | replace('[' + c, '[\u2060' + c) -%}
+        {%- endfor -%}
+    {%- endif -%}
+    {{- out.text | replace('<', '<\u2060') -}}
+{%- endmacro -%}
 {%- macro content(parts) -%}
-    {%- if parts is string -%}{{ parts }}
+    {%- if parts is string -%}{{ literal(parts) }}
     {%- else -%}
         {%- for part in parts -%}
             {%- if part.type in ['image', 'image_url', 'input_image'] -%}[IMG]
-            {%- elif part.type in ['text', 'input_text'] -%}{{ part.text }}
-            {%- elif part.type == 'thinking' -%}[THINK]{{ part.thinking }}[/THINK]
+            {%- elif part.type in ['text', 'input_text'] -%}{{ literal(part.text) }}
+            {%- elif part.type == 'thinking' -%}[THINK]{{ literal(part.thinking) }}[/THINK]
             {%- endif -%}
         {%- endfor -%}
     {%- endif -%}
@@ -42,7 +54,7 @@ CHAT_TEMPLATE = """
         {%- set spec = dict(name=f.name, description=f.description or '', parameters=f.parameters or {}) -%}
         {%- set available.items = available.items + [dict(type='function', function=spec)] -%}
     {%- endfor -%}
-    [AVAILABLE_TOOLS]{{ available.items | tojson }}[/AVAILABLE_TOOLS]
+    [AVAILABLE_TOOLS]{{ literal(available.items | tojson) }}[/AVAILABLE_TOOLS]
 {%- endif -%}
 {%- set effort = reasoning_effort or 'high' -%}
 {%- if effort not in ['low', 'high', 'max'] -%}
@@ -56,7 +68,7 @@ CHAT_TEMPLATE = """
         {{ content(message.content or '') }}
         {%- for call in message.tool_calls or [] -%}
             {%- set args = call.function.arguments -%}
-            [TOOL_CALLS]{{ call.function.name }}[ARGS]{{ args if args is string else args | tojson }}
+            [TOOL_CALLS]{{ literal(call.function.name) }}[ARGS]{{ literal(args if args is string else args | tojson) }}
         {%- endfor -%}
         {{ eos_token }}
     {%- elif message.role == 'tool' -%}
@@ -86,6 +98,13 @@ class Mistral5Processor(Mistral3Processor):
 
 
 class Mistral5ImageProcessor(PixtralImageProcessor):
+    @staticmethod
+    def composite_alpha(image):
+        rgba = image.convert("RGBA")
+        background = Image.new("RGB", rgba.size, "white")
+        background.paste(rgba, mask=rgba.getchannel("A"))
+        return background
+
     def preprocess(self, images, patch_size=None, **kwargs):
         import cv2
 
@@ -93,9 +112,7 @@ class Mistral5ImageProcessor(PixtralImageProcessor):
         values, sizes = [], []
         for image in _flatten_images(images):
             if isinstance(image, Image.Image) and image.mode != "RGB":
-                rgba = image.convert("RGBA")
-                image = Image.new("RGB", rgba.size, "white")
-                image.paste(rgba, mask=rgba.getchannel("A"))
+                image = self.composite_alpha(image)
             else:
                 image = _to_pil_image(image)
             scale = max(1, max(image.size) / self.size["longest_edge"])
@@ -137,12 +154,24 @@ def _convert_tekken(path, data):
     ).converted()
 
 
-def load_processor(path):
+def load_processor(path, config=None):
+    if config is None:
+        from ...utils import load_config
+
+        config = load_config(Path(path))
+
     tekken = Path(path) / "tekken.json"
     with open(tekken, encoding="utf-8") as f:
         data = json.load(f)
+    backend = _convert_tekken(tekken, data)
+    # Tekken matches reserved tokens before normalization. Undo literal()'s
+    # word joiner after image expansion and special-token matching but before
+    # BPE, so even a literal "[IMG]" is encoded as the original text bytes.
+    backend.normalizer = normalizers.Sequence(
+        [normalizers.Replace("[\u2060", "["), normalizers.Replace("<\u2060", "<")]
+    )
     tokenizer = PreTrainedTokenizerFast(
-        tokenizer_object=_convert_tekken(tekken, data),
+        tokenizer_object=backend,
         bos_token="<s>",
         eos_token="</s>",
         pad_token="<pad>",
@@ -152,7 +181,7 @@ def load_processor(path):
         model_input_names=["input_ids", "attention_mask"],
     )
     image = data["image"]
-    return Mistral5Processor(
+    processor = Mistral5Processor(
         image_processor=Mistral5ImageProcessor(
             size={"longest_edge": image["max_image_size"]},
             patch_size=image["image_patch_size"] * image["spatial_merge_size"],
@@ -162,3 +191,5 @@ def load_processor(path):
         spatial_merge_size=image["spatial_merge_size"],
         chat_template=CHAT_TEMPLATE,
     )
+    processor.config = ModelConfig.from_dict(config)
+    return processor

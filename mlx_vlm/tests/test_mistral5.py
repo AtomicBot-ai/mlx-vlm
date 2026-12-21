@@ -4,11 +4,52 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_vlm.models.mistral5 import Model, ModelConfig
 from mlx_vlm.models.mistral5.config import TextConfig, from_consolidated
 from mlx_vlm.models.mistral5.gdp import causal_silu, grouped_update, unit
 from mlx_vlm.models.mistral5.language import PackedExperts, RMSNorm
 from mlx_vlm.models.mistral5.output import OutputProjection
 from mlx_vlm.models.mistral5.weights import partition_experts
+
+
+@pytest.mark.parametrize("topk", [3, 64])
+@pytest.mark.parametrize("length", [7, 11])
+def test_mistral5_padding_mask(mistral5_params, topk, length):
+    mx.random.seed(11)
+    config = ModelConfig.from_dict(from_consolidated(mistral5_params))
+    config.text_config.dsa["topk"] = topk
+    model = Model(config)
+    model.eval()
+    x = mx.arange(1, length + 1)[None]
+    pad = mx.full((1, 2), 11)
+    batch = mx.concatenate(
+        [
+            mx.concatenate([pad, x[:, :-2]], axis=1),
+            x,
+            mx.concatenate([x[:, :-2], pad], axis=1),
+        ]
+    )
+    positions = mx.arange(length)
+    mask = mx.stack([positions >= 2, positions >= 0, positions < length - 2]).astype(
+        mx.int32
+    )
+    expected = model(x).logits
+    for forward, kwargs in [
+        (model, dict(mask=mask)),
+        (model, dict(attention_mask=mask)),
+        (model.language_model, dict(mask=mask)),
+    ]:
+        logits = forward(batch, **kwargs).logits
+        assert mx.allclose(logits[0, 2:], expected[0, :-2], atol=2e-5).item()
+        assert mx.allclose(logits[1], expected[0], atol=2e-5).item()
+        assert mx.allclose(logits[2, :-2], expected[0, :-2], atol=2e-5).item()
+
+    # Padding in a prefill chunk must remain invisible to later decode steps.
+    cache = model.language_model.make_cache()
+    model(batch, mask=mask, cache=cache)
+    logits = model(mx.full((3, 1), length - 1), cache=cache).logits
+    for row in (0, 2):
+        assert mx.allclose(logits[row, 0], expected[0, -2], atol=2e-5).item()
 
 
 def test_mistral5_round_after_silu_and_rms_scale():

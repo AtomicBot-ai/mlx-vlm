@@ -4,6 +4,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ..base import create_attention_mask, create_ssm_mask
+from ..cache import create_causal_mask
 from ..gated_delta import gated_delta_kernel, gated_delta_ops
 from .config import TextConfig
 from .gdp import causal_silu, grouped_update, unit
@@ -72,9 +73,12 @@ class GatedDeltaProduct(nn.Module):
         self.o_norm = mx.ones((out,))
         self.wo = Linear(out, d, bias=False)
 
-    def __call__(self, x, cache=None):
+    def __call__(self, x, cache=None, padding_mask=None):
         b, n, _ = x.shape
         mask = create_ssm_mask(x, cache)
+        if padding_mask is not None:
+            current = padding_mask[:, -n:]
+            mask = current if mask is None else mask & current
         qkv = self.qkv(x)
         if mask is not None:
             qkv = mx.where(mask[..., None], qkv, 0)
@@ -83,10 +87,15 @@ class GatedDeltaProduct(nn.Module):
             history = mx.zeros((b, self.width - 1, qkv.shape[-1]), x.dtype)
         conv_input = mx.concatenate([history, qkv], axis=1)
         if cache is not None:
-            if cache.lengths is None:
+            if cache.lengths is None and padding_mask is None:
                 cache[0] = mx.contiguous(conv_input[:, n:])
             else:
-                end = mx.clip(cache.lengths, 0, n)
+                # Keep the convolution window ending at the last real token.
+                # An all-padding chunk must leave the previous window intact.
+                if padding_mask is not None:
+                    end = mx.max(mx.where(mask, mx.arange(1, n + 1), 0), axis=1)
+                else:
+                    end = mx.clip(cache.lengths, 0, n)
                 idx = end[:, None] + mx.arange(self.width - 1)
                 cache[0] = mx.take_along_axis(conv_input, idx[..., None], axis=1)
             cache.advance(n)
@@ -191,6 +200,26 @@ def _single_tile_attention(q, k, v, mask):
     return (values / denom).astype(q.dtype).swapaxes(1, 2)
 
 
+def _key_validity(cache, padding_mask, batch, n, length):
+    # A caller may supply the entire mask or just this prefill chunk.
+    # Batch caches already track their prefix across row selection and merging.
+    previous = getattr(cache, "key_validity", None)
+    if padding_mask is None and previous is None:
+        return None
+    if padding_mask is None:
+        padding_mask = mx.ones((batch, n), mx.bool_)
+    if padding_mask.shape[1] >= length:
+        valid = padding_mask[:, -length:]
+    else:
+        prefix = length - n
+        if previous is None:
+            previous = mx.ones((batch, prefix), mx.bool_)
+        valid = mx.concatenate([previous[:, :prefix], padding_mask[:, -n:]], axis=1)
+    if cache is not None and not hasattr(cache, "left_padding"):
+        cache.key_validity = valid
+    return valid
+
+
 class SparseAttention(nn.Module):
     def __init__(self, config: TextConfig):
         super().__init__()
@@ -205,7 +234,7 @@ class SparseAttention(nn.Module):
         self.wo = Linear(self.heads * self.dim, d, bias=False)
         self.indexer = Indexer(config)
 
-    def __call__(self, x, cache=None):
+    def __call__(self, x, cache=None, padding_mask=None):
         b, n, _ = x.shape
         q = self.wq(x).reshape(b, n, self.heads, self.dim)
         k, v = self.wk(x), self.wv(x)
@@ -224,6 +253,7 @@ class SparseAttention(nn.Module):
                 k, v = cache.dequantize_for_apc()
                 k, v = k.astype(q.dtype), v.astype(q.dtype)
         k, index_k = mx.split(k, [self.dim], axis=-1)
+        valid_keys = _key_validity(cache, padding_mask, b, n, k.shape[2])
         # Match the visible prefix and reduction order of single-token
         # decode even when a verification block crosses the sparse cutoff.
         if 1 < n <= 8:
@@ -242,16 +272,24 @@ class SparseAttention(nn.Module):
                         v[:, :, :end],
                         index_k[:, :, :end],
                         visible,
+                        valid_keys[:, :end] if valid_keys is not None else None,
                     )
                 )
             y = mx.concatenate(parts, axis=1)
         else:
-            y = self._attend(x, q, k, v, index_k, mask)
+            y = self._attend(x, q, k, v, index_k, mask, valid_keys)
         y = y.reshape(b, n, -1)
         return self.wo(y)
 
-    def _attend(self, x, q, k, v, index_k, mask):
+    def _attend(self, x, q, k, v, index_k, mask, valid_keys):
         if k.shape[2] <= self.topk:
+            if valid_keys is not None:
+                if isinstance(mask, str):
+                    mask = create_causal_mask(
+                        q.shape[1], offset=k.shape[2] - q.shape[1]
+                    )
+                padding = valid_keys[:, None, None, :]
+                mask = padding if mask is None else mask & padding
             # One tile needs no online merge. Use streaming SDPA across tiles.
             if q.shape[1] > 8 and k.shape[2] <= 64 and q.dtype == mx.bfloat16:
                 return _single_tile_attention(q, k, v, mask)
@@ -273,6 +311,8 @@ class SparseAttention(nn.Module):
                     mx.arange(length)
                     <= mx.arange(offset + start, offset + end)[:, None]
                 )
+            if valid_keys is not None:
+                visible = visible & valid_keys[:, None, :]
             scores = mx.where(visible, scores, -mx.inf)
             ids = mx.argpartition(-scores, self.topk - 1, axis=-1)[..., : self.topk]
             ids = mx.stop_gradient(ids)
