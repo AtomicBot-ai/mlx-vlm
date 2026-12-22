@@ -4,26 +4,11 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from ..base import InputEmbeddingsFeatures
+from ..base import InputEmbeddingsFeatures, masked_scatter_mlx
 from .audio import AudioModel
 from .config import ModelConfig
 from .language import LanguageModel, fuse_qkvr, shared_experts_to_dense
 from .vision import VisionModel
-
-
-def masked_scatter(input_tensor, mask, source):
-    """MLX port of torch.Tensor.masked_scatter: fill mask==True slots with source in order."""
-    mask = mask.astype(mx.bool_)
-    if not mask.any():
-        return input_tensor
-    shape = input_tensor.shape
-    flat = input_tensor.flatten()
-    mask_flat = mask.flatten()
-    source_flat = source.flatten()
-    positions = mx.cumsum(mask_flat.astype(mx.int32)) - 1
-    positions = mx.clip(positions, 0, source_flat.size - 1)
-    selected = source_flat[positions]
-    return mx.where(mask_flat, selected, flat).reshape(shape)
 
 
 def _split_gate_up(v):
@@ -99,20 +84,19 @@ class Model(nn.Module):
                     tail if head is None else mx.concatenate([head, tail], axis=0)
                 )
             feats = self.get_image_features(pixel_values).astype(h.dtype)
-            mask = mx.broadcast_to(
-                (input_ids == self.config.image_token_id)[..., None], h.shape
+            h = masked_scatter_mlx(
+                h, input_ids == self.config.image_token_id, feats, allow_truncation=True
             )
-            h = masked_scatter(h, mask, feats)
 
         audio_input_ids = kwargs.get("audio_input_ids", None)
         if audio_input_ids is not None:
             feats = self.get_audio_features(
                 audio_input_ids, kwargs.get("audio_input_ids_mask", None)
             ).astype(h.dtype)
-            mask = mx.broadcast_to(
-                (input_ids == self.config.audio_token_id)[..., None], h.shape
+            # A cached audio prefix can leave a text-only suffix.
+            h = masked_scatter_mlx(
+                h, input_ids == self.config.audio_token_id, feats, allow_truncation=True
             )
-            h = masked_scatter(h, mask, feats)
         return InputEmbeddingsFeatures(inputs_embeds=h)
 
     def __call__(

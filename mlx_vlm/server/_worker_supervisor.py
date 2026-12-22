@@ -16,6 +16,7 @@ import subprocess
 import sys
 import termios
 import time
+import urllib.request
 
 
 def worker_environment(environment):
@@ -36,6 +37,43 @@ def worker_environment(environment):
     }
 
 
+def quiesce_child(child, config):
+    """Do not interrupt CPU producers while the GPU can still wait on them.
+
+    This also runs on control-pipe EOF/lease expiry. A disconnected owner is
+    not evidence of GPU completion. Keep the supervisor and its ownership lock
+    alive if the worker cannot acknowledge; never escalate that case to SIGKILL.
+    """
+    warned = False
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    while child.poll() is None:
+        try:
+            request = urllib.request.Request(
+                config["endpoint"].rstrip("/") + "/internal/distributed/shutdown",
+                data=json.dumps({"group_id": config["group_id"]}).encode(),
+                headers={
+                    "Authorization": "Bearer " + config["api_key"],
+                    "Content-Type": "application/json",
+                },
+            )
+            with opener.open(request, timeout=2) as response:
+                result = json.load(response)
+            if (
+                result.get("group_id") == config["group_id"]
+                and result.get("quiescent") is True
+            ):
+                return
+        except (OSError, ValueError):
+            pass
+        if not warned:
+            print(
+                "Waiting for distributed worker GPU cleanup before termination",
+                flush=True,
+            )
+            warned = True
+        time.sleep(0.2)
+
+
 def main():
     stopped = False
 
@@ -47,6 +85,7 @@ def main():
         signal.signal(sig, stop)
 
     child = None
+    cooperative_shutdown = None
     buffer = b""
     deadline = time.monotonic() + float(sys.argv[2])
     shutdown_timeout = 10
@@ -84,6 +123,7 @@ def main():
                 elif child is None:
                     config = json.loads(line)
                     shutdown_timeout = config["shutdown_timeout"]
+                    cooperative_shutdown = config.get("cooperative_shutdown")
                     environment = worker_environment(os.environ)
                     environment.update(config["env"])
                     child = subprocess.Popen(
@@ -98,6 +138,8 @@ def main():
                 deadline = time.monotonic() + 30
     finally:
         if child is not None:
+            if cooperative_shutdown is not None:
+                quiesce_child(child, cooperative_shutdown)
             # The child owns a fresh session. Never signal a name or other job.
             try:
                 os.killpg(child.pid, signal.SIGTERM)

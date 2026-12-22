@@ -716,6 +716,11 @@ def get_cached_model(
         or model_kind in ("auto", "text_generation")
         else nullcontext()
     ):
+        if (
+            runtime.distributed_worker is not None
+            and runtime.distributed_worker.shutdown_requested.is_set()
+        ):
+            raise ModelLoadCancelled("Distributed worker is shutting down")
         return _get_cached_model(
             model_path,
             adapter_path,
@@ -809,6 +814,7 @@ def _get_cached_model(
         runtime.config.fingerprint(kinds={effective_model_kind}),
     )
     draft = None
+    scope = None
     if runtime.distributed_worker is not None:
         from .distributed_schedule import request_scope
 
@@ -1170,6 +1176,10 @@ def _get_cached_model(
     def publish_loading(event):
         if event["stage"] not in ("failed", "cancelled", "ready"):
             check_cancelled()
+            if runtime.distributed_worker is not None and event["stage"] != "starting":
+                runtime.distributed_worker.check_loading_cancelled(
+                    scope.request_id if scope else None
+                )
         runtime.model_load_progress = {**event, "adapter_path": adapter_path}
 
     progress = LoadingProgress(model_path, publish_loading)
@@ -1199,7 +1209,10 @@ def _get_cached_model(
     except Exception as error:
         progress("cancelled" if isinstance(error, ModelLoadCancelled) else "failed")
         if response_generator is not None:
-            response_generator.stop_and_join()
+            if runtime.distributed_worker is not None:
+                response_generator.stop_and_join(timeout=None)
+            else:
+                response_generator.stop_and_join()
         elif runtime.apc_manager is not None:
             runtime.apc_manager.close()
         runtime.apc_manager = None
@@ -1398,6 +1411,35 @@ async def route_distributed_request(request: Request, call_next):
 
     path = request.url.path
     worker = runtime.distributed_worker
+    if (
+        path == "/internal/distributed/shutdown"
+        and request.method == "POST"
+        and worker is not None
+    ):
+        try:
+            _require_cluster_api_key(request)
+            body = await request.json()
+            group_id = os.environ.get("MLX_VLM_GROUP_ID")
+            if (
+                not group_id
+                or not isinstance(body, dict)
+                or body.get("group_id") != group_id
+            ):
+                raise HTTPException(409, "Distributed group identity changed")
+
+            def drain():
+                # The HTTP loop stays responsive while a native call completes.
+                # The lock covers to_thread loaders even if their HTTP waiter left.
+                with _model_load_lock:
+                    worker.drain_generators()
+                    unload_model_sync()
+
+            result = worker.request_shutdown(drain)
+            return JSONResponse(result, 200 if result["quiescent"] else 202)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return JSONResponse({"detail": "Invalid shutdown body"}, 422)
+        except HTTPException as error:
+            return JSONResponse({"detail": error.detail}, error.status_code)
     if path == "/internal/distributed/session":
         return await call_next(request)
     if path == CANCEL_ROUTE and request.method == "POST" and worker is not None:
@@ -1459,6 +1501,8 @@ async def route_distributed_request(request: Request, call_next):
         _require_management_api_key(request)
         _require_preload_finished()
         if worker is not None:
+            if worker.shutdown_requested.is_set():
+                raise HTTPException(409, "Distributed worker is shutting down")
             from .distributed_schedule import RequestScope, request_scope
 
             request_id = request.headers.get(REQUEST_HEADER, "")

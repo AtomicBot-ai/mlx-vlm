@@ -7,7 +7,7 @@ import numpy as np
 
 from ..base import ensure_fused_sdpa
 from ..rope_utils import rotate_half
-from .config import VisionConfig
+from .config import VisionConfig, video_pool_factor
 
 
 @partial(mx.compile, shapeless=True)
@@ -103,6 +103,7 @@ class PatchEmbedder(nn.Module):
             config.pos_emb_height * config.pos_emb_width, config.hidden_size
         )
         self.num_grid_per_side = config.pos_emb_height
+        self.use_ij_pos_encoding = config.use_ij_pos_encoding
 
     def _position_embeddings(self, grid: Sequence[Sequence[int]]) -> mx.array:
         side = self.num_grid_per_side
@@ -110,9 +111,11 @@ class PatchEmbedder(nn.Module):
         all_weights = [[] for _ in range(4)]
 
         for temporal, height, width in grid:
-            # Matches the trained order: the reference samples the grid with
-            # `meshgrid(pos_h, pos_w, indexing="xy")`, so height and width swap roles.
-            temporal, height, width = int(temporal), int(width), int(height)
+            temporal, height, width = int(temporal), int(height), int(width)
+            # Only the learned position table used xy indexing in Glimmer 1.0.
+            # Glimmer 1.5 samples it in the same row-major order as the patches.
+            if not self.use_ij_pos_encoding:
+                height, width = width, height
             h_grid = (np.arange(height, dtype=np.float32) + 0.5) * (side / height) - 0.5
             w_grid = (np.arange(width, dtype=np.float32) + 0.5) * (side / width) - 0.5
             h0, w0 = (
@@ -236,6 +239,7 @@ class VisionModel(nn.Module):
     def __init__(self, config: VisionConfig):
         super().__init__()
         self.config = config
+        self.video_pool_factor = video_pool_factor(config.video_compression_ratio)
         self.patch_embedder = PatchEmbedder(config)
         self.ln_pre = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
         self.layers = [VisionBlock(config) for _ in range(config.num_hidden_layers)]
@@ -261,7 +265,12 @@ class VisionModel(nn.Module):
         freqs = mx.concatenate((freq_w, freq_h, freq_w, freq_h), axis=-1)
         return mx.cos(freqs), mx.sin(freqs)
 
-    def _pixel_shuffle(self, hidden_states: mx.array, grid: Sequence[Sequence[int]]):
+    def _pixel_shuffle(
+        self,
+        hidden_states: mx.array,
+        grid: Sequence[Sequence[int]],
+        pool_factor: int = 1,
+    ):
         merge = self.config.merge_size
         dim = hidden_states.shape[-1]
         outputs = []
@@ -270,7 +279,21 @@ class VisionModel(nn.Module):
             temporal, height, width = int(temporal), int(height), int(width)
             count = temporal * height * width
             chunk = hidden_states[offset : offset + count]
-            chunk = chunk.reshape(temporal, height, width, dim)
+            if height % (merge * pool_factor) or width % (merge * pool_factor):
+                raise ValueError(
+                    "Patch grid must be divisible by the pooling and merge factors."
+                )
+            if pool_factor > 1:
+                height //= pool_factor
+                width //= pool_factor
+                chunk = chunk.reshape(
+                    temporal, height, pool_factor, width, pool_factor, dim
+                )
+                chunk = (
+                    chunk.astype(mx.float32)
+                    .mean(axis=(2, 4))
+                    .astype(hidden_states.dtype)
+                )
             chunk = chunk.reshape(
                 temporal,
                 height // merge,
@@ -283,8 +306,7 @@ class VisionModel(nn.Module):
             offset += count
         return mx.concatenate(outputs, axis=0)
 
-    def __call__(self, pixel_values: mx.array, grid_thw: mx.array) -> mx.array:
-        grid = grid_thw.tolist()
+    def _encode(self, pixel_values, grid, pool_factor):
         full_split_points = _cu_seqlens(grid)[1:-1]
         window_side = self.config.pos_emb_height
         window_index, window_cu = _window_index(grid, window_side)
@@ -308,4 +330,30 @@ class VisionModel(nn.Module):
         if window_index is not None:
             hidden_states = hidden_states[mx.argsort(window_index)]
         hidden_states = self.ln_post(hidden_states)
-        return self._pixel_shuffle(hidden_states, grid)
+        return self._pixel_shuffle(hidden_states, grid, pool_factor)
+
+    def __call__(
+        self, pixel_values: mx.array, grid_thw: mx.array, *, is_video=False
+    ) -> mx.array:
+        grid = grid_thw.tolist()
+        pool = self.video_pool_factor if is_video else 1
+        # Temporal groups attend independently. Bound the ViT working set to
+        # roughly one full-resolution image, even for long clips.
+        max_patches = 16384
+        if pixel_values.shape[0] <= max_patches:
+            return self._encode(pixel_values, grid, pool)
+
+        outputs = []
+        offset = 0
+        for temporal, height, width in grid:
+            step = max(1, max_patches // (height * width))
+            for start in range(0, temporal, step):
+                groups = min(step, temporal - start)
+                end = offset + groups * height * width
+                features = self._encode(
+                    pixel_values[offset:end], [(groups, height, width)], pool
+                )
+                mx.eval(features)
+                outputs.append(features)
+                offset = end
+        return mx.concatenate(outputs)

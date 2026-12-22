@@ -5,8 +5,8 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ..base import masked_scatter
 from ..qwen3_5 import Model as Qwen3_5Model
-from ..qwen3_vl.qwen3_vl import masked_scatter
 
 QUESTION_TYPES = {"noul": 0, "choice": 1, "score": 2}
 

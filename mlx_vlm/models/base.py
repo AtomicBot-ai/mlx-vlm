@@ -92,19 +92,28 @@ def masked_scatter_mlx(
     features: mx.array,
     *,
     allow_truncation: bool = False,
+    cycle_features: bool = False,
 ) -> mx.array:
-    """Scatter packed feature rows using a token mask without a host read.
+    """Scatter feature rows using a token mask without a host read.
 
     By default the caller must have checked that the feature and token counts
-    match. Mage-VL allows tokenization to truncate the image block.
+    match. With allow_truncation, some or all placeholders may be missing.
+    With cycle_features, extra placeholders reuse rows from the beginning.
     """
     width = embeddings.shape[-1]
     rows = embeddings.reshape(-1, width)
+    features = features.reshape(-1, width)
     count = features.shape[0]
-    features = features.reshape(count, width)
     token_mask = token_mask.reshape(-1)
-    if token_mask.size == 0:
-        return rows.reshape(embeddings.shape)
+    if token_mask.size == 0 or count == 0:
+        return embeddings
+
+    if cycle_features:
+        # Each placeholder takes the next row, wrapping across the whole batch.
+        feature_ids = mx.cumsum(token_mask, inclusive=False) % count
+        return mx.where(token_mask[:, None], features[feature_ids], rows).reshape(
+            embeddings.shape
+        )
 
     if allow_truncation:
         # Apply MLX's boolean assignment to one integer per token. It consumes

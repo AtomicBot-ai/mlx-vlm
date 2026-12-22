@@ -112,7 +112,7 @@ class ClusterManager:
         self.last_refresh = 0
         self.bootstrapped = False
         self.transfers = None
-        self.transfer_stops = {}
+        self.operation_stops = {}
         path = self.root / "registry.json"
         if path.exists():
             data = json.loads(path.read_text())
@@ -627,8 +627,8 @@ class ClusterManager:
             )
             self.current = operation.id
             self.operations[operation.id] = operation
-            if kind == "prepare_model":
-                self.transfer_stops[operation.id] = threading.Event()
+            if kind == "prepare_model" or (kind == "start" and body.mode == "attach"):
+                self.operation_stops[operation.id] = threading.Event()
             if key:
                 self.idempotency[key] = [signature, operation.id]
             self.save()
@@ -663,7 +663,11 @@ class ClusterManager:
             else:
                 operation.error = ClusterError(
                     code=(
-                        "preparation_cancelled"
+                        (
+                            "start_cancelled"
+                            if operation.kind == "start"
+                            else "preparation_cancelled"
+                        )
                         if isinstance(error, InterruptedError)
                         else "transition_failed"
                     ),
@@ -676,7 +680,7 @@ class ClusterManager:
             if isinstance(error, asyncio.CancelledError):
                 raise
         finally:
-            self.transfer_stops.pop(operation.id, None)
+            self.operation_stops.pop(operation.id, None)
 
     async def prepare_model(self, operation, body):
         targets = body.node_ids if body.node_ids is not None else self.selected
@@ -715,7 +719,7 @@ class ClusterManager:
             body.revision,
             validate_sharding=False,
             transport=body.transport,
-            stop=self.transfer_stops[operation.id],
+            stop=self.operation_stops[operation.id],
         )
         operation.result = {
             "model": body.model,
@@ -740,6 +744,8 @@ class ClusterManager:
         }
 
     async def stage_model(self, operation, stager, model, revision, **options):
+        if operation.id in self.operation_stops:
+            options.setdefault("stop", self.operation_stops[operation.id])
         loop = asyncio.get_running_loop()
 
         async def progress(phase, data):
@@ -829,6 +835,9 @@ class ClusterManager:
                             "nodes": nodes,
                         },
                     )
+                    # Cancelling the relay invokes its per-request all-rank
+                    # cancel and drain. Keep ownership until the relay returns.
+                    self.check_start_cancelled(operation)
                     if task.done():
                         return await task
                     await asyncio.wait({task}, timeout=0.5)
@@ -836,6 +845,11 @@ class ClusterManager:
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+    def check_start_cancelled(self, operation):
+        stop = self.operation_stops.get(operation.id)
+        if stop is not None and stop.is_set():
+            raise InterruptedError("Cluster start cancelled")
 
     async def start(self, operation, body):
         await self.refresh()
@@ -933,6 +947,8 @@ class ClusterManager:
                         "External ranks must present the same nonempty MLX_VLM_GROUP_ID.",
                         action="Launch all selected workers together with a fresh shared group ID.",
                     )
+                coordinator.attached_group_id = next(iter(group_ids))
+            self.check_start_cancelled(operation)
             await self.phase(operation, "attaching")
             async with httpx.AsyncClient(trust_env=False, timeout=10) as client:
                 await coordinator._health(client)
@@ -982,6 +998,7 @@ class ClusterManager:
                         )
                     coordinator.draft = draft.model_copy(update={"kind": kind})
                     coordinator.draft_path = draft_path
+                self.check_start_cancelled(operation)
                 _, status = await self.load_model(operation, coordinator, body, staged)
                 if status >= 400:
                     fail(
@@ -989,6 +1006,9 @@ class ClusterManager:
                         "Worker model load failed; inspect authenticated worker health.",
                         502,
                     )
+            self.check_start_cancelled(operation)
+            # Close the cancellation window before publishing a ready group.
+            self.operation_stops.pop(operation.id, None)
         except BaseException:
             # Only this attempt's resources are eligible for cleanup. Existing
             # launchers (including CLI-owned groups) must remain untouched.
@@ -1014,6 +1034,11 @@ class ClusterManager:
 
     async def stop(self, operation, body):
         coordinator = runtime.distributed_coordinator
+        group_id = body.shutdown_group_id
+        if group_id and group_id != getattr(coordinator, "attached_group_id", None):
+            fail(
+                "group_identity_mismatch", "The requested group is no longer attached."
+            )
         previous_state = self.state
         was_draining = coordinator.draining if coordinator else False
         destructive = False
@@ -1070,6 +1095,29 @@ class ClusterManager:
                         await coordinator.expire_continuations(
                             client, all_sessions=True
                         )
+            if group_id:
+                # A partially drained group must never resume admission. The
+                # owner can retry with the same ID even after a lost response.
+                destructive = True
+                await self.phase(operation, "draining_workers")
+                try:
+                    await asyncio.wait_for(
+                        coordinator.drain_workers(group_id), body.drain_timeout_seconds
+                    )
+                except asyncio.TimeoutError:
+                    fail(
+                        "drain_timeout",
+                        "Workers have not acknowledged GPU cleanup.",
+                        retryable=True,
+                    )
+                operation.result = {
+                    **(operation.result or {}),
+                    "state": "stopped",
+                    "members": [],
+                    "group_id": group_id,
+                    "quiescent": True,
+                    "external_processes_stopped": False,
+                }
             launcher = coordinator.launcher if coordinator else None
             if launcher:
                 await self.phase(operation, "stopping_owned_workers")
@@ -1097,7 +1145,7 @@ class ClusterManager:
             raise
 
     async def close(self):
-        for stop in self.transfer_stops.values():
+        for stop in self.operation_stops.values():
             stop.set()
         for task in self.tasks:
             task.cancel()
@@ -1201,7 +1249,7 @@ def router(authenticate):
         status_code=202,
         response_model=Operation,
     )
-    async def cancel_preparation(operation_id: str):
+    async def cancel_operation(operation_id: str):
         control = manager()
         async with control.lock:
             operation = control.operations.get(operation_id)
@@ -1214,11 +1262,11 @@ def router(authenticate):
                     "cancellation_too_late",
                     "Verified snapshot publication has already started.",
                 )
-            stop = control.transfer_stops.get(operation_id)
+            stop = control.operation_stops.get(operation_id)
             if stop is None:
                 fail(
                     "cancellation_unavailable",
-                    "This operation cannot be cancelled through the transfer API.",
+                    "This operation cannot be cancelled at its current phase.",
                 )
             stop.set()
             await control.phase(operation, "cancelling")

@@ -8,10 +8,11 @@ import mlx.nn as nn
 from ..base import (
     LanguageModelOutput,
     create_attention_mask,
+    masked_scatter_mlx,
     scaled_dot_product_attention,
 )
 from ..cache import KVCache, RotatingKVCache, StaticPrefixKVCache
-from ..gemma4.gemma4 import MultimodalEmbedder, masked_scatter
+from ..gemma4.gemma4 import MultimodalEmbedder
 from ..gemma4.language import RMSNormNoScale
 from ..gemma4.vision import VisionModel
 from ..rope_utils import initialize_rope
@@ -656,10 +657,9 @@ class EncoderModel(nn.Module):
         )
         if pixel_values is not None:
             features = self.get_image_features(pixel_values).astype(inputs_embeds.dtype)
-            mask_expanded = mx.broadcast_to(
-                mx.expand_dims(vision_mask, -1), inputs_embeds.shape
+            inputs_embeds = masked_scatter_mlx(
+                inputs_embeds, vision_mask, features, cycle_features=True
             )
-            inputs_embeds = masked_scatter(inputs_embeds, mask_expanded, features)
         return inputs_embeds
 
     def _vision_block_overlay(self, mm_token_type_ids, seq_len):

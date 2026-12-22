@@ -824,7 +824,15 @@ def test_dspark_admits_requests_while_batch_is_active(cancel, sampling, phased, 
 
 @parametrize(
     "family",
-    ["dflash2", "ricursive-dflash2", "dspark-lfm2", "mistral", "gemma", "inkling2"],
+    [
+        "dflash2",
+        "ricursive-dflash2",
+        "glimmer-dflash2",
+        "dspark-lfm2",
+        "mistral",
+        "gemma",
+        "inkling2",
+    ],
 )
 @parametrize("pause_after", [1, 8])
 @parametrize("sampling", [False, True])
@@ -859,18 +867,18 @@ def test_speculative_row_resume_preserves_state_and_other_requests(
     )
     prompts = [[1, 3, 5, 7], [2, 4]]
     outputs = [[], []]
-    embed = getattr(target.model, "embed", target.model.embed_tokens)
+
+    def embed(ids):
+        if family == "glimmer-dflash2":
+            return target.model.embed_norm(target.model.embed_tokens(ids))
+        project = getattr(target.model, "embed", target.model.embed_tokens)
+        return project(ids) * getattr(target.model, "embed_scale", 1)
+
     generator.insert(
         prompts,
         max_tokens=32,
         resumable=True,
-        prompt_kwargs=[
-            {
-                "inputs_embeds": embed(mx.array([p]))
-                * getattr(target.model, "embed_scale", 1)
-            }
-            for p in prompts
-        ],
+        prompt_kwargs=[{"inputs_embeds": embed(mx.array([p]))} for p in prompts],
     )
 
     def step():
@@ -1788,7 +1796,12 @@ def dflash_target(family):
                 layer_types=["sliding_attention", "full_attention"],
                 layer_rope_theta=[10000.0, 0],
             ),
-            vision_config=DATA["glimmer_vision"],
+            vision_config=DATA["glimmer_vision"]
+            | (
+                dict(use_ij_pos_encoding=True, video_compression_ratio=4)
+                if family == "glimmer-dflash2"
+                else {}
+            ),
             image_token_id=7,
             video_token_id=6,
             out_hidden_size=32,
@@ -1810,7 +1823,7 @@ def dflash_drafter(family):
     arch, name = get_model_and_args(config)
     expected = (
         "dflash2"
-        if family in ("dflash2", "ricursive-dflash2")
+        if family.endswith("dflash2")
         else "muse_glimmer_assistant" if family == "glimmer" else "dspark"
     )
     assert name == expected
@@ -1981,6 +1994,7 @@ def generated(target, drafter=None, *, seed=41, temperature=0, prefill_step_size
     [
         "dflash2",
         "ricursive-dflash2",
+        "glimmer-dflash2",
         "glimmer",
         "dspark-lfm2",
         "dspark-lfm2-moe",
@@ -2002,6 +2016,22 @@ def test_generation_and_request_reset(family, temperature, seed):
         assert 999 not in drafter.accept_lens + drafter.draft_lens
         drafter.accept_lens.append(999)
         drafter.draft_lens.append(999)
+
+
+def test_muse_glimmer_dflash2_keeps_full_capture_with_last_logit():
+    mx.random.seed(37)
+    target = dflash_target("glimmer-dflash2")
+    draft = dflash_drafter("glimmer-dflash2")
+    draft.bind(target)
+    assert draft.embed_tokens is target.language_model.model.embed_tokens
+    assert draft.lm_head is target.language_model.lm_head
+    ids = mx.array([[1, 2, 3]])
+    output = target(
+        ids, capture_layer_ids=draft.config.target_layer_ids, logits_to_keep=1
+    )
+    assert output.logits.shape == (1, 1, 64)
+    assert [h.shape for h in output.hidden_states] == [(1, 3, 16)] * 2
+    assert generated(target, draft, prefill_step_size=2) == generated(target)
 
 
 def test_ricursive_dflash_capture_order_and_shared_weights():
@@ -2112,8 +2142,8 @@ def test_ricursive_dflash_verification_and_rotating_rollback(
         )
 
 
-@parametrize("family", ["dflash2", "ricursive-dflash2"])
-@parametrize("batch", [1, 2, 4])
+@parametrize("family", ["dflash2", "ricursive-dflash2", "glimmer-dflash2"])
+@parametrize("batch", [1, 2, 4, 8])
 def test_dflash2_batched_drafting_keeps_independent_caches(family, batch):
     mx.random.seed(103)
     target, draft = dflash_target(family), dflash_drafter(family)
@@ -2147,11 +2177,99 @@ def test_dflash2_batched_drafting_keeps_independent_caches(family, batch):
                 equal(actual_cache.state, expected_cache.state, atol=2e-5, rtol=2e-5)
 
 
+def test_glimmer_dflash2_window_matches_full_context_projection():
+    mx.random.seed(104)
+    draft = dflash_drafter("glimmer-dflash2")
+    draft.bind(dflash_target("glimmer-dflash2"))
+    width = draft.config.hidden_size * len(draft.config.target_layer_ids)
+    hidden = mx.random.normal((1, 31, width))
+    reference, windowed = draft.make_cache(), draft.make_cache()
+    # The unmodified attention layers trim the context after projection.
+    inputs = mx.array([[1, draft.config.mask_token_id, draft.config.mask_token_id]])
+    draft._hidden(inputs, hidden, reference)
+    draft.draft_block(1, hidden, windowed, 3, greedy)
+    for actual, expected in zip(windowed, reference):
+        assert actual.offset == expected.offset == hidden.shape[1]
+        equal(actual.state, expected.state, atol=2e-5, rtol=2e-5)
+
+
+def test_glimmer_acceptance_requires_per_row_caches():
+    model = dflash_target("glimmer-dflash2").language_model
+    uniform = module("speculative.common")._requires_uniform_batch_acceptance
+    draft = dflash_drafter("glimmer-dflash2")
+    batch = _make_cache(model, [0, 3])
+    assert not uniform(draft, model, batch)
+    assert uniform(draft, model, model.make_cache())
+    batch[model.model.full_attention_idx] = module("models.cache").BatchKVCache([0, 3])
+    assert uniform(draft, model, batch)
+
+
+def test_glimmer_nvfp4_batch_block_ceiling(monkeypatch):
+    draft = dflash_drafter("glimmer-dflash2")
+    choose = module("speculative.dflash")._dflash_next_block_size
+    draft.accept_lens = draft.draft_lens = [2] * 8
+    monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    assert choose(draft, 5, 128, batch_size=8) == 5
+    draft.lm_head = NS(mode="nvfp4")
+    assert choose(draft, 5, 128, batch_size=8) == 4
+    assert choose(draft, 5, 128, batch_size=4) == 5
+    assert choose(draft, 5, 2, batch_size=8) == 2
+
+
+def test_glimmer_short_single_verification_preserves_attention(monkeypatch):
+    glimmer = module("models.muse_glimmer.language")
+    args = glimmer.TextConfig(
+        **values(
+            "glimmer",
+            num_attention_heads=16,
+            num_key_value_heads=1,
+            head_dim=128,
+            layer_types=["sliding_attention", "full_attention"],
+            layer_rope_theta=[10000.0, 0],
+        )
+    )
+    attention = glimmer.Attention(args, 1)
+    attention.set_dtype(mx.bfloat16)
+    x = mx.random.normal((1, 4, args.hidden_size)).astype(mx.bfloat16)
+    grouped = Mock(wraps=glimmer._verify_attention)
+    monkeypatch.setattr(glimmer, "_verify_attention", grouped)
+    expected = attention(x, mask="causal")
+    actual = attention(x, mask="causal", verify_block=True)
+    assert mx.array_equal(actual, expected).item()
+    grouped.assert_not_called()
+
+
+@parametrize("prefix,length", [(19, 3), (2048, 5), (8192, 4), (8192, 5)])
+def test_glimmer_verify_attention_preserves_per_row_masks(prefix, length):
+    glimmer = module("models.muse_glimmer.language")
+    mx.random.seed(123)
+    q = mx.random.normal((2, 32, length, 128))
+    k, v = mx.random.normal((2, 2, 2, prefix + length, 128))
+    scale = 128**-0.5
+    mask = glimmer.create_causal_mask(
+        length, offset=prefix, left_padding=mx.array([0, 5])
+    )
+    for m in (mask, "causal"):
+        actual = glimmer._verify_attention(q, k, v, scale, m)
+        expected = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=m)
+        equal(actual, expected, atol=3e-5, rtol=3e-5)
+
+
 @parametrize("prefix,padding", [(0, 0), (3, 0), (3, 2), (9, 0), (9, 2)])
-def test_ricursive_ragged_verification_matches_independent_requests(prefix, padding):
+@parametrize("family", ["ricursive-dflash2", "glimmer-dflash2"])
+def test_ragged_verification_matches_independent_requests(prefix, padding, family):
     mx.random.seed(127)
-    model = dflash_target("ricursive-dflash2").language_model
+    model = dflash_target(family).language_model
     model.set_dtype(mx.float32)
+    capture = [0, 2, 4] if family == "ricursive-dflash2" else [0, 1]
+
+    def visible_state(entry):
+        # A block append can temporarily retain extra, masked window entries.
+        if family == "glimmer-dflash2" and hasattr(entry, "max_size"):
+            return tuple(x[..., -entry.max_size :, :] for x in entry.state)
+        return entry.state
+
     cache = _make_cache(model, [0, padding])
     if prefix:
         mx.eval(model(mx.random.randint(1, 30, (2, prefix)), cache=cache).logits)
@@ -2170,7 +2288,7 @@ def test_ricursive_ragged_verification_matches_independent_requests(prefix, padd
             ]
             expected.append(mx.concatenate(outputs, axis=1))
         actual = model(
-            ids, cache=cache, capture_layer_ids=[0, 2, 4], speculative_verify=True
+            ids, cache=cache, capture_layer_ids=capture, speculative_verify=True
         )
         equal(actual.logits, mx.concatenate(expected), atol=3e-5, rtol=3e-5)
         actual.gdn_states.commit(accepted)
@@ -2180,7 +2298,7 @@ def test_ricursive_ragged_verification_matches_independent_requests(prefix, padd
             for a, e in zip(cache, row):
                 a, e = a.extract(i), e.extract(0)
                 assert a.offset == e.offset
-                equal(a.state, e.state, atol=3e-5, rtol=3e-5)
+                equal(visible_state(a), visible_state(e), atol=3e-5, rtol=3e-5)
 
 
 @parametrize("window", [None, 8])
@@ -3058,7 +3176,15 @@ def test_split_and_requantize_checkpoint(tmp_path, family, quant):
 
 
 @parametrize(
-    "family", ["dflash2", "ricursive-dflash2", "glimmer", "dspark-lfm2", "dspark-qwen"]
+    "family",
+    [
+        "dflash2",
+        "ricursive-dflash2",
+        "glimmer-dflash2",
+        "glimmer",
+        "dspark-lfm2",
+        "dspark-qwen",
+    ],
 )
 def test_checkpoint_routing_and_validation(tmp_path, family):
     settings = dflash_config(family)
@@ -4181,6 +4307,55 @@ def test_speculative_prefill_filter_keeps_hidden_chunks_aligned():
     prefill.append(output)
     prefill.filter([])
     assert prefill.chunks == []
+
+
+@parametrize("chunks", [(12,), (3, 5, 3, 1), (10, 2)])
+def test_glimmer_dflash2_prefill_bounds_features_and_preserves_positions(chunks):
+    mx.random.seed(42)
+    target = dflash_target("glimmer-dflash2")
+    draft = dflash_drafter("glimmer-dflash2")
+    prefill = speculative.SpeculativePrefill("dflash", draft)
+    features = [mx.random.normal((2, 12, 16)) for _ in range(2)]
+    start = 0
+    for size in chunks:
+        output = NS(hidden_states=[h[:, start : start + size] for h in features])
+        start += size
+        if start < 12:
+            prefill.append(output)
+            assert sum(chunk[0].shape[1] for chunk in prefill.chunks) <= 7
+    result = prefill.finish(output)
+    equal(result.hidden_states, [h[:, -7:] for h in features])
+    assert not prefill.chunks
+
+    cache = BatchKVCache([0, 7])
+    kv = mx.zeros((2, 1, 12, 4))
+    cache.update_and_fetch(kv, kv)
+    batch = speculative.make_speculative_batch(
+        target,
+        draft,
+        [cache],
+        speculative.speculative_hidden_state("dflash", result),
+        draft_kind="dflash",
+        first_bonus=mx.array([1, 2]),
+        sampler=greedy,
+        greedy_sampling=True,
+    )
+    assert [row.shape[1] for row in batch.hidden] == [7, 5]
+    for caches, start in zip(batch.draft_caches, (5, 0)):
+        assert all(c.offset == start for c in caches)
+    batch_tokens = draft.draft_batch(
+        [1, 2], batch.hidden, batch.draft_caches, 3, greedy, mx.int32
+    )
+    full = mx.concatenate(features, axis=-1)
+    for i, length in enumerate([12, 5]):
+        reference = draft.make_cache()
+        tokens = draft.draft_block(
+            i + 1, full[i : i + 1, -length:], reference, 3, greedy
+        )
+        equal(batch_tokens[i], tokens[0])
+        for actual, expected in zip(batch.draft_caches[i], reference):
+            assert actual.offset == expected.offset == length
+            equal(actual.state, expected.state, atol=2e-5, rtol=2e-5)
 
 
 @parametrize("padding", [[5, 0], [5, 5]])
@@ -6120,3 +6295,106 @@ def test_granite_docling_mtp_generation_matches_autoregressive(
     prompt_ids, prompt_hidden = prefill.call_args.args[:2]
     assert prompt_ids.tolist() == ids.tolist()
     assert prompt_hidden.shape[1] == ids.shape[1]
+
+
+def test_mistral5_ragged_rollback(mistral5_params):
+    from mlx_vlm.models.mistral5 import LanguageModel, TextConfig
+    from mlx_vlm.models.mistral5.config import from_consolidated
+
+    mx.random.seed(19)
+    lm = LanguageModel(
+        TextConfig.from_dict(from_consolidated(mistral5_params)["text_config"])
+    )
+    lm.eval()
+    cache = [
+        ArraysCache(2, [1, 0]) if l.is_linear else BatchKVCache([1, 0])
+        for l in lm.layers
+    ]
+    prompt = mx.array([[0, 1, 3], [1, 4, 5]])
+    lm(prompt, cache=cache)
+    block = mx.array([[8, 9, 10, 11], [12, 13, 14, 15]])
+    hidden, _, states = lm.speculative_verify_hidden(block, cache)
+    assert hidden.shape == (2, 4, 64)
+    lm.rollback_speculative_cache(cache, states, [0, 2], 4)
+    actual = lm(mx.array([[16], [17]]), cache=cache).logits
+    for i, expected in enumerate(([1, 3, 8, 16], [1, 4, 5, 12, 13, 14, 17])):
+        fresh = lm(mx.array([expected])).logits[:, -1:]
+        assert mx.allclose(actual[i : i + 1], fresh, atol=2e-5).item()
+
+
+@pytest.mark.parametrize("shortcut", [True, False])
+def test_mistral5_native_drafter(tmp_path, mistral5_params, shortcut):
+    from mlx_vlm.models.mistral5 import Model, ModelConfig
+    from mlx_vlm.models.mistral5.config import from_consolidated
+    from mlx_vlm.speculative.drafters.mistral5_mtp import Model as Mistral5MTPDraftModel
+    from mlx_vlm.speculative.drafters.mistral5_mtp import (
+        ModelConfig as Mistral5MTPConfig,
+    )
+
+    mistral5_params["mtp"]["shortcut_moe"] = shortcut
+    (tmp_path / "params.json").write_text(json.dumps(mistral5_params))
+    config = ModelConfig.from_dict(from_consolidated(mistral5_params))
+    target = Model(config)
+    original = Mistral5MTPDraftModel(Mistral5MTPConfig(config.text_config, 4))
+    source = {"tok_embeddings.weight": mx.zeros((96, 64))}
+    roots = {
+        "pre_fc_norm_embedding": "mtp_norm_e",
+        "pre_fc_norm_hidden": "mtp_norm_h",
+        "fc": "mtp_linear",
+        "norm": "mtp_norm",
+    }
+    for key, v in tree_flatten(original.parameters()):
+        root, rest = key.split(".", 1)
+        if root in roots:
+            source[f"{roots[root]}.{rest}"] = v
+        elif ".experts." in key:
+            _, _, _, _, fc, field = key.split(".")
+            for i in range(4):
+                name = "weight" if field == "weight" else "weight_scale"
+                source[f"mtp_layers.0.experts.{i}.w{fc[-1]}.{name}"] = v[i].view(
+                    mx.uint8
+                )
+        else:
+            source["mtp_layers." + rest.replace(".ffn.", ".")] = v
+    mx.save_safetensors(
+        str(tmp_path / "consolidated-00001-of-00001.safetensors"), source
+    )
+    draft, kind = load_drafter(str(tmp_path))
+    assert kind == resolve_drafter_kind(tmp_path) == "mtp"
+    assert draft.config.block_size == 4
+    standalone = split_mtp(str(tmp_path), str(tmp_path / "draft"))
+    extracted, extracted_kind = load_drafter(str(standalone))
+    assert extracted_kind == "mtp"
+    expected = dict(tree_flatten(original.parameters()))
+    for model in (draft, extracted):
+        for name, value in tree_flatten(model.parameters()):
+            assert mx.array_equal(value, expected[name]).item(), name
+    inputs = mx.array([[1, 2, 3, 4]])
+    hidden = target.language_model(inputs, return_hidden=True).hidden_states[-1]
+
+    def run():
+        draft.reset(target)
+        draft.prefill_from_target_hidden(inputs, hidden, 5, None, greedy=True)
+        return draft.draft_block(5, hidden[:, -1:], None, 4, None, greedy=True)
+
+    tokens = run()
+    assert tokens.shape == (1, 3)
+    assert mx.array_equal(tokens, run()).item()
+
+    def decode(**options):
+        return [
+            int(token)
+            for token, _ in generate_step(
+                inputs,
+                target,
+                None,
+                None,
+                max_tokens=8,
+                temperature=0,
+                prefill_step_size=2,
+                **options,
+            )
+        ]
+
+    target.eval()
+    assert decode(draft_model=draft, draft_kind=kind) == decode()

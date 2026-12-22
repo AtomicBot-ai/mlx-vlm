@@ -33,7 +33,12 @@ class DiarizedTranscriptionPayload(SpeakerTaskPayload):
 
 
 async def response(request):
-    from .audio import AudioTranscriptionRequest, _audio_analysis_events, _form_bool
+    from .audio import (
+        AudioTranscriptionRequest,
+        _audio_analysis_events,
+        _form_bool,
+        _form_transcript_mode,
+    )
 
     form = await request.form()
     model = form.get("model")
@@ -60,6 +65,7 @@ async def response(request):
         model=model,
         language=form.get("language"),
         prompt=form.get("prompt"),
+        transcript_mode=_form_transcript_mode(form),
         word_timestamps=True,
         stream=False,
     )

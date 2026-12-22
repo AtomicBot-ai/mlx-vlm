@@ -55,7 +55,7 @@ All schemas are in `/openapi.json`. Management operations are serialized.
 | `POST /v1/cluster/start` | Attach a compatible existing collective or launch with the configured SSH launcher; optional model loads before readiness |
 | `POST /v1/cluster/stop` | Drain, dispose retained sessions if explicitly requested, stop owned processes or detach external processes |
 | `GET /v1/cluster/operations/{operation_id}` | Long-operation phase, progress/result, and terminal status/error |
-| `POST /v1/cluster/operations/{operation_id}/cancel` | Cancel a model preparation before publication; keep verified partial chunks for retry |
+| `POST /v1/cluster/operations/{operation_id}/cancel` | Cancel preparation before publication or an attached group start, including model loading |
 | `GET /v1/cluster/events` | Throttled SSE snapshots, connection/telemetry, membership, and operation updates |
 
 `start`, `stop`, and `models/prepare` return **202** with an `Operation`. Use
@@ -344,8 +344,13 @@ cancelled preparation finishes as `failed` with `preparation_cancelled`; a retry
 needs a new idempotency key. Publication is a commit point: cancellation after
 that point is rejected with `cancellation_too_late`. Already completed operations
 are returned unchanged. Explicit SSH/rsync, RDMA and automatic preparations all
-support cancellation, including while waiting for the staging lock. This endpoint
-does not cancel inference or other lifecycle operations (`cancellation_unavailable`).
+support cancellation, including while waiting for the staging lock.
+
+An attached `start` can also be cancelled while the model loads. The coordinator
+signals all ranks and waits for the loading request to finish before accepting
+a retry. Watch for `start_cancelled` on the original operation, then use a new
+idempotency key. Cancellation of inference, SSH launch and stop operations is
+unavailable through this endpoint.
 
 The first snapshot still pays the initial hash/copy cost. Manifest reuse and warm
 helpers remove repeated work, not that initial verification. Published benchmark
@@ -408,8 +413,13 @@ A failed collective cannot acknowledge cache disposal. Explicit discard then
 invalidates coordinator handles, preserves the failure marker, and reports
 `collective_disposal_acknowledged: false`; external owners also receive
 `external_restart_required: true`. Fresh rank processes are required to recover.
-Only processes launched by this server are stopped; externally managed workers
-are detached and remain running. Local inference remains independent.
+By default, the server stops processes it launched and detaches external workers.
+An external owner can pass `shutdown_group_id` on `stop` to prepare an attached
+group for termination. The ID must match the current group. Each worker stops
+accepting work and waits for its loading and generation threads to finish GPU
+cleanup. The owner can terminate the processes after the operation succeeds with
+`quiescent: true`. A timeout leaves the group closed to new requests. Retry
+with the same group ID and a new idempotency key. Local inference is independent.
 
 A lost rank/semantic divergence marks the group failed. Replace the entire
 affected collective, then start/attach again. Recovery checks fresh process

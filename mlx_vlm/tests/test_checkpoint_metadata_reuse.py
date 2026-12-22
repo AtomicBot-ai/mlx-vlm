@@ -127,6 +127,42 @@ def test_cold_pipeline_seeds_verified_weights_by_expected_digest(snapshots, tmp_
     assert hashes["tokenizer_config.json"] == [None]
 
 
+def test_stream_local_weights_compare_chunks_and_preserve_partial(snapshots, tmp_path):
+    source, names, old, previous = snapshots
+    name = "weights.safetensors"
+    payload = (source / name).read_bytes()
+    (source / name).write_bytes(b"X" * 1024 + payload[1024:])
+    _, manifest = updated(snapshots, tmp_path / "sender")
+    receiver = store.SnapshotStore(old.parent, partial_id="b" * 64)
+    layout = {
+        "chunk_bytes": 1024,
+        "files": {
+            n: {"size": record["size"], "expected_sha256": None}
+            for n, record in manifest["files"].items()
+        },
+    }
+    receiver.seed_partial(layout["files"], 1024)
+    partial = receiver.partial(None)
+    candidates = worker.partial_hashes(partial, layout, lambda **kw: None)
+    assert (
+        candidates["tokenizer_config.json"]
+        == previous["files"]["tokenizer_config.json"]["chunks"]
+    )
+    assert (
+        candidates["tokenizer_config.json"]
+        != manifest["files"]["tokenizer_config.json"]["chunks"]
+    )
+    hashes = candidates[name]
+    sent = manifest["files"][name]["chunks"]
+    assert hashes == previous["files"][name]["chunks"]
+    assert hashes[0] != sent[0] and hashes[1:] == sent[1:]
+    assert not receiver.reused_signatures
+    (partial / name).write_bytes(b"X" * 1024)
+    receiver.seed_partial(layout["files"], 1024)
+    assert (partial / name).read_bytes() == b"X" * 1024
+    assert (old / name).read_bytes() == payload
+
+
 @pytest.mark.parametrize("mutation", ["bytes", "symlink", "receipt", "chunks"])
 def test_invalid_donor_is_not_reused(snapshots, tmp_path, mutation):
     _, _, old, previous = snapshots
