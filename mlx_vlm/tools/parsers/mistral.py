@@ -10,19 +10,36 @@ import regex as re
 #   - v11/tekken tokenizer: ``name[ARGS]{json}`` (Mistral-Small-3.x, Devstral)
 #   - classic v3 tokenizer: a JSON array ``[{"name": ..., "arguments": ...}]``
 #     (Mistral-7B-v0.3, Mixtral, Ministral-8B)
-_tool_call_regex = re.compile(r"\s*(\w+)\[ARGS\]\s*(\{.*\})", re.DOTALL)
+_tool_header = re.compile(r"\s*([\w.-]+)\[ARGS\]\s*")
 
 tool_call_start = "[TOOL_CALLS]"
 tool_call_end = ""
 
 
 def parse_tool_call(text: str, tools: Any | None = None):
-    match = _tool_call_regex.search(text)
+    text = text.strip().removeprefix(tool_call_start).removesuffix("</s>").rstrip()
+    match = _tool_header.match(text)
     if match is not None:
-        return dict(name=match.group(1), arguments=json.loads(match.group(2)))
+        # Tekken can put several calls on one line. Only look for the next
+        # marker after a complete JSON object, since strings may contain it.
+        decoder = json.JSONDecoder()
+        calls = []
+        while match is not None:
+            arguments, end = decoder.raw_decode(text, match.end())
+            if not isinstance(arguments, dict):
+                raise ValueError("Mistral tool arguments must be an object")
+            calls.append(dict(name=match.group(1), arguments=arguments))
+            tail = text[end:].lstrip()
+            if not tail:
+                return calls[0] if len(calls) == 1 else calls
+            if not tail.startswith(tool_call_start):
+                break
+            text = tail.removeprefix(tool_call_start)
+            match = _tool_header.match(text)
+        raise ValueError(f"Invalid continuation of Mistral tool call: {tail}")
 
     try:
-        parsed = json.loads(text.strip())
+        parsed = json.loads(text)
     except json.JSONDecodeError as exc:
         raise ValueError(f"Could not parse tool call from: {text}") from exc
 

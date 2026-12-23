@@ -7,9 +7,16 @@ from ..activations import swiglu
 from ..base import (
     LanguageModelOutput,
     create_attention_mask,
+    project_logits,
     scaled_dot_product_attention,
 )
-from ..cache import KVCache, RotatingKVCache
+from ..cache import (
+    BatchRotatingKVCache,
+    RaggedBatchKVCache,
+    RaggedKVCache,
+    RotatingKVCache,
+    create_causal_mask,
+)
 from ..rope_utils import initialize_rope
 from .config import TextConfig
 
@@ -94,6 +101,36 @@ class MLP(nn.Module):
         return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
 
 
+def _verify_attention(q, k, v, scale, mask):
+    """Keep short verification blocks on fused Metal attention for 16:1 GQA."""
+    batch, heads, length, dim = q.shape
+    if isinstance(mask, str):
+        mask = create_causal_mask(length, offset=k.shape[2] - length)
+    # Adjacent heads share a KV head. Fold eight into the query axis and
+    # repeat their mask, without expanding keys or values.
+    if k.shape[2] <= 8192:
+        grouped = q.reshape(batch, heads // 8, 8 * length, dim)
+        repeated = None if mask is None else mx.tile(mask, (8, 1))
+        return mx.fast.scaled_dot_product_attention(
+            grouped, k, v, scale=scale, mask=repeated
+        ).reshape(q.shape)
+    # For long prefixes avoid tiling the mask. MLX's vector kernel handles
+    # at most 32 queries per KV head, i.e. two positions at a time here.
+    return mx.concatenate(
+        [
+            mx.fast.scaled_dot_product_attention(
+                q[:, :, i : i + 2],
+                k,
+                v,
+                scale=scale,
+                mask=None if mask is None else mask[..., i : i + 2, :],
+            )
+            for i in range(0, length, 2)
+        ],
+        axis=2,
+    )
+
+
 class Attention(nn.Module):
     def __init__(self, args: TextConfig, layer_idx: int):
         super().__init__()
@@ -104,6 +141,7 @@ class Attention(nn.Module):
         self.qk_scale_factor = args.qk_scale_factor
         self.use_rope = bool(args.layer_rope_theta[layer_idx])
         self.is_sliding = args.layer_types[layer_idx] == "sliding_attention"
+        self.sliding_window = args.sliding_window
 
         dim = args.hidden_size
         self.q_proj = nn.Linear(
@@ -147,6 +185,7 @@ class Attention(nn.Module):
         x: mx.array,
         mask: Optional[mx.array] = None,
         cache: Optional[Any] = None,
+        verify_block: bool = False,
     ) -> mx.array:
         batch, length, _ = x.shape
         queries = self.q_proj(x).reshape(batch, length, self.n_heads, self.head_dim)
@@ -169,14 +208,24 @@ class Attention(nn.Module):
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
 
-        output = scaled_dot_product_attention(
-            queries,
-            keys,
-            values,
-            cache=cache,
-            scale=self.scale,
-            mask=mask,
-        )
+        if (
+            verify_block
+            and 3 <= length <= 8
+            and self.n_heads == 16 * self.n_kv_heads
+            and self.head_dim == 128
+            and isinstance(keys, mx.array)
+            # Preserve the original BF16 reduction for short single requests.
+            # Grouping changes rounding and can flip a close greedy choice.
+            and (batch > 1 or keys.shape[2] > self.sliding_window)
+            and not hasattr(cache, "bits")
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+        ):
+            output = _verify_attention(queries, keys, values, self.scale, mask)
+        else:
+            output = scaled_dot_product_attention(
+                queries, keys, values, cache=cache, scale=self.scale, mask=mask
+            )
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
         output = output * mx.sigmoid(self.gate_proj(x))
         return self.o_proj(output)
@@ -204,9 +253,12 @@ class DecoderLayer(nn.Module):
         x: mx.array,
         mask: Optional[mx.array] = None,
         cache: Optional[Any] = None,
+        verify_block: bool = False,
     ) -> mx.array:
         residual = x
-        x = self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
+        x = self.self_attn(
+            self.input_layernorm(x), mask=mask, cache=cache, verify_block=verify_block
+        )
         residual, mlp_input = _prepare_mlp_input(
             residual,
             x,
@@ -248,6 +300,7 @@ class TextModel(nn.Module):
         inputs_embeds: Optional[mx.array] = None,
         capture_layer_ids: Optional[list[int]] = None,
         hidden_sink: Optional[list[mx.array]] = None,
+        verify_block: bool = False,
     ) -> mx.array:
         hidden_states = inputs_embeds
         if hidden_states is None:
@@ -267,15 +320,15 @@ class TextModel(nn.Module):
         capture_set = set(capture_layer_ids) if capture_layer_ids else set()
         for layer_idx, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
             mask = sliding_mask if layer.is_sliding else full_mask
-            hidden_states = layer(hidden_states, mask=mask, cache=layer_cache)
+            hidden_states = layer(
+                hidden_states, mask=mask, cache=layer_cache, verify_block=verify_block
+            )
             if hidden_sink is not None and layer_idx in capture_set:
                 hidden_sink.append(hidden_states)
         return self.norm(hidden_states)
 
 
 class LanguageModel(nn.Module):
-    requires_uniform_batch_acceptance = True
-
     def __init__(self, args: TextConfig):
         super().__init__()
         self.args = args
@@ -285,6 +338,13 @@ class LanguageModel(nn.Module):
         self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
         self.final_logit_softcapping = args.final_logit_softcapping
         self.output_multiplier = args.output_multiplier
+
+    def requires_uniform_batch_acceptance(self, cache=None):
+        # A caller may still supply a rectangular or quantized cache. Only
+        # relax the common prefix when every layer can commit per request.
+        return not cache or not all(
+            isinstance(c, (RaggedBatchKVCache, BatchRotatingKVCache)) for c in cache
+        )
 
     def chunked_prefill_policy(
         self,
@@ -313,6 +373,14 @@ class LanguageModel(nn.Module):
     ) -> LanguageModelOutput:
         if inputs is None:
             inputs = kwargs.get("input_ids")
+        if kwargs.pop("speculative_verify", False):
+            from ...speculative.common import verify_forward
+
+            output, transaction = verify_forward(
+                self, inputs, cache, verify_block=True, **kwargs
+            )
+            output.gdn_states = transaction
+            return output
         capture_layer_ids = kwargs.pop("capture_layer_ids", None)
         hidden_sink: Optional[list[mx.array]] = (
             [] if capture_layer_ids is not None else None
@@ -323,8 +391,12 @@ class LanguageModel(nn.Module):
             inputs_embeds=inputs_embeds,
             capture_layer_ids=capture_layer_ids,
             hidden_sink=hidden_sink,
+            verify_block=kwargs.get("verify_block", False),
         )
-        logits = self.lm_head(hidden_states) * self.output_multiplier
+        logits = project_logits(
+            hidden_states, self.lm_head, kwargs.get("logits_to_keep")
+        )
+        logits = logits * self.output_multiplier
         softcap = self.final_logit_softcapping
         logits = mx.tanh(logits / softcap) * softcap
         return LanguageModelOutput(logits=logits, hidden_states=hidden_sink)
@@ -336,46 +408,9 @@ class LanguageModel(nn.Module):
         accepted: Any,
         block_size: int,
     ) -> int:
-        """Rewind target KV caches to the accepted speculative prefix."""
+        from ...speculative.cache_state import rollback_speculative_cache
 
-        del gdn_states
-        if isinstance(accepted, int):
-            accepted = mx.array([accepted])
-        if isinstance(accepted, (list, tuple)):
-            accepted = mx.array(accepted, dtype=mx.int32)
-
-        max_accepted = int(accepted.max().item())
-        retained = max_accepted + 1
-        trim = block_size - retained
-        is_batch = accepted.size > 1
-        valid_ends = accepted + 1
-
-        for cache in caches:
-            if cache is None:
-                continue
-            if trim > 0 and hasattr(cache, "trim"):
-                cache.trim(trim)
-            if (
-                is_batch
-                and hasattr(cache, "_idx")
-                and cache.keys is not None
-                and max_accepted > 0
-            ):
-                cache_length = cache._idx
-                verify_start = cache_length - retained
-                if any(
-                    verify_start + int(valid_end) < cache_length
-                    for valid_end in valid_ends.tolist()
-                ):
-                    raise RuntimeError(
-                        "Muse Glimmer batched speculative rollback requires uniform "
-                        f"per-row acceptance; got ragged accepts {accepted.tolist()}. "
-                        "Zeroing a rejected row's KV tail leaves phantom keys "
-                        "attended (issue #1962); set "
-                        "requires_uniform_batch_acceptance on the drafter or target "
-                        "so accepts are clamped before rollback."
-                    )
-        return max_accepted
+        return rollback_speculative_cache(caches, gdn_states, accepted, block_size)
 
     @property
     def layers(self):
@@ -394,7 +429,7 @@ class LanguageModel(nn.Module):
             (
                 RotatingKVCache(max_size=self.args.sliding_window)
                 if layer.is_sliding
-                else KVCache()
+                else RaggedKVCache()
             )
             for layer in self.layers
         ]

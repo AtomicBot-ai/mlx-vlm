@@ -18,7 +18,7 @@ from collections import deque
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock, Thread
 
 from fastapi import HTTPException
 from starlette.responses import StreamingResponse
@@ -549,6 +549,36 @@ class Coordinator:
                 if not self.active:
                     self.file_lock.__exit__(None, None, None)
                 self.condition.notify_all()
+
+    async def drain_workers(self, group_id):
+        """Close admission on every attached rank and await its owning threads."""
+        import httpx
+
+        async def drain(client, worker):
+            while True:
+                response = await client.post(
+                    worker.url.rstrip("/") + "/internal/distributed/shutdown",
+                    headers=worker.headers(),
+                    json={"group_id": group_id},
+                )
+                response.raise_for_status()
+                result = response.json()
+                if result.get("group_id") != group_id or result.get("error"):
+                    raise RuntimeError("Worker rejected distributed shutdown")
+                if result.get("quiescent") is True:
+                    return
+                await asyncio.sleep(0.1)
+
+        key = os.environ.get(self.config.api_key_env)
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        async with httpx.AsyncClient(
+            trust_env=False, headers=headers, timeout=5
+        ) as client:
+            results = await asyncio.gather(
+                *(drain(client, w) for w in self.config.workers), return_exceptions=True
+            )
+            if any(isinstance(result, BaseException) for result in results):
+                raise RuntimeError("Not all workers acknowledged GPU cleanup")
 
     async def _cancel(self, client, request_id):
         replies = await asyncio.gather(
@@ -1135,6 +1165,11 @@ class DistributedWorker:
         self.load_progress = None
         self._cancel_lock = Lock()
         self._cancelled_requests = set()
+        self.shutdown_requested = Event()
+        self.shutdown_complete = Event()
+        self.shutdown_error = None
+        self._shutdown_thread = None
+        self._generators = set()
         digest = hashlib.sha256()
         package = Path(__file__).parent.parent
         for source in sorted(package.rglob("*.py")):
@@ -1146,6 +1181,82 @@ class DistributedWorker:
     def remember_cancellations(self, request_ids):
         with self._cancel_lock:
             self._cancelled_requests.update(request_ids)
+
+    def track_generator(self, generator):
+        with self._cancel_lock:
+            self._generators.add(generator)
+
+    def generator_drained(self, generator):
+        with self._cancel_lock:
+            self._generators.discard(generator)
+
+    def request_shutdown(self, drain):
+        """Close admission before requesting a safe, asynchronous GPU drain.
+
+        A timeout in the caller is not permission to kill an active GPU loader.
+        Keep this worker owned until the owner threads report completion.
+        """
+        with self._cancel_lock:
+            self.shutdown_requested.set()
+            if self._shutdown_thread is None:
+
+                def run():
+                    try:
+                        drain()
+                    except Exception as error:
+                        self.shutdown_error = str(error)
+                    else:
+                        self.shutdown_complete.set()
+
+                self._shutdown_thread = Thread(target=run, daemon=True)
+                self._shutdown_thread.start()
+        return {
+            "group_id": os.environ.get("MLX_VLM_GROUP_ID"),
+            "quiescent": self.shutdown_complete.is_set(),
+            "error": self.shutdown_error,
+        }
+
+    def drain_generators(self):
+        with self._cancel_lock:
+            generators = list(self._generators)
+        for generator in generators:
+            generator.stop_and_join(timeout=None)
+            if not generator._gpu_drained:
+                raise RuntimeError("The generation thread did not complete GPU cleanup")
+
+    def check_loading_cancelled(self, request_id=None):
+        from ..load_progress import ModelLoadCancelled
+
+        with self._cancel_lock:
+            cancelled = request_id in self._cancelled_requests
+        if self.shutdown_requested.is_set() or cancelled:
+            raise ModelLoadCancelled("Distributed model loading cancelled")
+
+    def finish_loading(self, error, draft):
+        """All ranks rendezvous once, including cancelled/failed loaders.
+
+        No rank may enter the scheduler while another rank aborts initialization.
+        This CPU-only exchange runs after the loader's GPU work completes.
+        """
+        from ..load_progress import ModelLoadCancelled
+        from .distributed_schedule import gather_json
+
+        states = gather_json(
+            self.group,
+            {
+                "phase": "model_initialization",
+                "error": str(error) if error is not None else None,
+                "cancelled": isinstance(error, ModelLoadCancelled),
+                "draft": draft,
+            },
+        )
+        if any(state.get("cancelled") for state in states):
+            raise ModelLoadCancelled("Distributed model loading cancelled")
+        failure = next((s["error"] for s in states if s.get("error") is not None), None)
+        if failure is not None:
+            raise RuntimeError("Distributed model loading failed: " + failure)
+        if any(state != states[0] for state in states):
+            raise RuntimeError("Distributed initialization configurations differ")
 
     def cancelled_requests(self):
         with self._cancel_lock:
@@ -1212,43 +1323,24 @@ class DistributedWorker:
         return result
 
     def load_drafter(self, target, path, kind, block_size):
-        """Load replicated draft weights and agree on success before scheduling."""
+        """Load replicated draft weights before the joint initialization barrier."""
         import mlx.core as mx
 
         from ..speculative.drafters import load_drafter, validate_drafter_compatibility
-        from .distributed_schedule import gather_json
 
-        draft = None
-        error = None
-        try:
-            path = Path(path).resolve()
-            if path.parent != self.model_dir or not (path / MANIFEST).is_file():
-                raise ValueError("Draft must be a coordinator-staged checkpoint")
-            draft, kind = load_drafter(str(path), kind=kind)
-            if kind not in {"dflash", "mtp"}:
-                raise ValueError("Distributed drafting supports DFlash/DSpark and MTP")
-            validate_drafter_compatibility(target, draft, kind)
-            mx.eval(draft.parameters())
-            draft.eval()
-        except Exception as exc:
-            error = str(exc)
-        states = gather_json(
-            self.group,
-            {
-                "phase": "draft_loading",
-                "snapshot": Path(path).name,
-                "kind": kind,
-                "block_size": block_size,
-                "error": error,
-            },
-        )
-        if any(state.get("error") for state in states):
-            raise ValueError(
-                "Distributed draft loading failed: "
-                + next(state["error"] for state in states if state.get("error"))
-            )
-        if any(state != states[0] for state in states):
-            raise ValueError("Distributed draft configurations differ")
+        path = Path(path).resolve()
+        if path.parent != self.model_dir or not (path / MANIFEST).is_file():
+            raise ValueError("Draft must be a coordinator-staged checkpoint")
+        self.check_loading_cancelled()
+        draft, kind = load_drafter(str(path), kind=kind)
+        if kind not in {"dflash", "mtp"}:
+            raise ValueError("Distributed drafting supports DFlash/DSpark and MTP")
+        validate_drafter_compatibility(target, draft, kind)
+        mx.eval(draft.parameters())
+        draft.eval()
+        self.check_loading_cancelled()
+        # Target, drafter and cancellation outcomes share one rendezvous in
+        # ResponseGenerator; a target-load failure cannot strand draft ranks.
         return draft, kind
 
     def _load(self, model_path, adapter_path, trust_remote_code, report):
@@ -1290,6 +1382,4 @@ class DistributedWorker:
         model.shard(self.group)
         evaluate_model(model, report.update, clear_cache=True)
         model.eval()
-        report("synchronizing")
-        mx.eval(mx.distributed.all_sum(mx.array(1.0), group=self.group, stream=mx.cpu))
         return model, processor

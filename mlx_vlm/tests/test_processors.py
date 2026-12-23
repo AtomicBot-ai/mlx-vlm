@@ -35,6 +35,7 @@ from transformers import AutoProcessor, PreTrainedTokenizerBase, PreTrainedToken
 
 from mlx_vlm.generate import GenerationResult, generate
 from mlx_vlm.generate.video import processor_handles_video
+from mlx_vlm.models.base import BaseImageProcessor
 from mlx_vlm.prompt_utils import (
     apply_chat_template,
     extract_text_from_content,
@@ -749,6 +750,15 @@ def test_tokenizer_chat_template_owns_special_tokens(name):
     processor.tokenizer.chat_template = "{{ bos_token }}{{ messages[0].content }}"
 
     assert not should_add_special_tokens(name, processor)
+
+
+def test_muse_glimmer_chat_template_owns_bos():
+    processor = NS(
+        chat_template="{{- bos_token -}}{{ messages[0].content }}",
+        tokenizer=NS(chat_template=None),
+    )
+
+    assert not should_add_special_tokens("muse_glimmer", processor)
 
 
 def test_nanbeige_generation_does_not_duplicate_chat_start():
@@ -1820,6 +1830,153 @@ class TestGemma4UnifiedProcessor:
         assert "<|video|>" in rendered
 
 
+class TestPhi3VProcessorFixes:
+    """Regression tests for phi3_v text chunking and HD padding fidelity.
+
+    Covers two bugs:
+    - the first real text token after an image placeholder was dropped;
+    - the HD transform stretched images to the padded size and never added
+      the reference white, vertically centered padding.
+    """
+
+    def _tokenizer(self):
+        class _Stub:
+            bos_token_id = 1
+            bos_token = "<s>"
+
+            def encode(self, text, add_special_tokens=True, **kwargs):
+                ids = [ord(c) for c in text]
+                return [self.bos_token_id] + ids if add_special_tokens else ids
+
+        return _Stub()
+
+    def _processor(self, num_crops=4):
+        from transformers.processing_utils import ProcessorMixin
+
+        from mlx_vlm.models.phi3_v.processing_phi3_v import (
+            Phi3VImageProcessor,
+            Phi3VProcessor,
+        )
+
+        image_processor = Phi3VImageProcessor(num_crops=num_crops)
+        tokenizer = self._tokenizer()
+        with patch.object(ProcessorMixin, "__init__", return_value=None):
+            processor = Phi3VProcessor(image_processor, tokenizer)
+        processor.image_processor = image_processor
+        processor.tokenizer = tokenizer
+        return processor
+
+    def test_text_after_image_keeps_first_token(self):
+        processor = self._processor()
+        image = Image.new("RGB", (64, 64), (255, 0, 0))
+        out = processor._convert_images_texts_to_inputs(
+            [image], "Q<|image_1|>What is this?"
+        )
+        ids = out["input_ids"].tolist()[0]
+        num_image_tokens = processor.image_processor.calc_num_image_tokens(image)
+        # BOS + "Q", then the image pad, then the untouched text chunk.
+        assert ids[0] == 1
+        assert ids[1] == ord("Q")
+        assert ids[2 : 2 + num_image_tokens] == [-1] * num_image_tokens
+        tail = ids[2 + num_image_tokens :]
+        assert tail == [ord(c) for c in "What is this?"]
+        assert tail[0] == ord("W")  # previously swallowed
+
+    def test_multi_image_chunks_keep_first_tokens(self):
+        processor = self._processor()
+        images = [Image.new("RGB", (64, 64), (255, 0, 0)) for _ in range(2)]
+        out = processor._convert_images_texts_to_inputs(
+            images, "A<|image_1|>B<|image_2|>C"
+        )
+        ids = out["input_ids"].tolist()[0]
+        n1 = processor.image_processor.calc_num_image_tokens(images[0])
+        n2 = processor.image_processor.calc_num_image_tokens(images[1])
+        assert ids[0] == 1 and ids[1] == ord("A")
+        assert ids[2 + n1] == ord("B")
+        assert ids[2 + n1 + 1 + n2] == ord("C")
+
+    def test_hd_transform_portrait_white_padding_no_stretch(self):
+        from mlx_vlm.models.phi3_v.processing_phi3_v import (
+            _calc_hd_transform_size,
+            _hd_transform,
+        )
+
+        image = Image.new("RGB", (100, 150), (255, 0, 0))
+        hd = _hd_transform(image, hd_num=4)
+        assert hd.size == (672, 672)
+        assert hd.size == _calc_hd_transform_size(100, 150, 4)
+        arr = np.array(hd)
+        # Portrait padding lands on the left/right after transposing back.
+        assert (arr[:, 0, :] == 255).all()
+        assert (arr[:, -1, :] == 255).all()
+        # Content keeps its aspect ratio (448x672 band) instead of stretching.
+        assert (arr[336, 336] == [255, 0, 0]).all()
+        content_width = 672 - 2 * 112
+        assert content_width / 672 == pytest.approx(100 / 150)
+
+    def test_hd_transform_landscape_white_padding_no_stretch(self):
+        from mlx_vlm.models.phi3_v.processing_phi3_v import _hd_transform
+
+        image = Image.new("RGB", (150, 100), (255, 0, 0))
+        hd = _hd_transform(image, hd_num=4)
+        assert hd.size == (672, 672)
+        arr = np.array(hd)
+        # Landscape padding lands on the top/bottom.
+        assert (arr[0, :, :] == 255).all()
+        assert (arr[-1, :, :] == 255).all()
+        assert (arr[336, 336] == [255, 0, 0]).all()
+
+    def test_pad_to_336_height_only_white_centered(self):
+        from mlx_vlm.models.phi3_v.processing_phi3_v import _pad_to_336
+
+        image = Image.new("RGB", (336, 448), (255, 0, 0))
+        padded = _pad_to_336(image)
+        assert padded.size == (336, 672)  # width unchanged, height padded
+        arr = np.array(padded)
+        assert (arr[:112] == 255).all()
+        assert (arr[-112:] == 255).all()
+        assert (arr[112:560, :, 0] == 255).all()
+        assert (arr[112:560, :, 1:] == 0).all()
+
+    def test_pad_to_336_noop_when_divisible(self):
+        from mlx_vlm.models.phi3_v.processing_phi3_v import _pad_to_336
+
+        image = Image.new("RGB", (336, 336), (255, 0, 0))
+        assert _pad_to_336(image) is image
+
+    def test_normalized_white_padding_in_tiles(self):
+        from mlx_vlm.models.phi3_v.processing_phi3_v import (
+            OPENAI_CLIP_MEAN,
+            OPENAI_CLIP_STD,
+            Phi3VImageProcessor,
+        )
+
+        processor = Phi3VImageProcessor(num_crops=4)
+        image = Image.new("RGB", (100, 150), (255, 0, 0))
+        out = processor.preprocess([image])
+        pixels = np.array(out["pixel_values"])  # (B, T, C, H, W)
+        white = (1.0 - np.array(OPENAI_CLIP_MEAN)) / np.array(OPENAI_CLIP_STD)
+        # Index 0 is the global image; index 1 is the first 336x336 tile,
+        # whose top-left corner sits in the white padding.
+        np.testing.assert_allclose(pixels[0, 1, :, 0, 0], white, atol=1e-4)
+
+    def test_image_size_and_token_count_unchanged(self):
+        from mlx_vlm.models.phi3_v.processing_phi3_v import (
+            Phi3VImageProcessor,
+            _calc_hd_transform_size,
+        )
+
+        processor = Phi3VImageProcessor(num_crops=4)
+        for size in [(100, 150), (150, 100), (64, 64), (336, 336)]:
+            image = Image.new("RGB", size, (255, 0, 0))
+            pixels, image_size = processor._process_single_image(image)
+            assert image_size == _calc_hd_transform_size(*size, 4)
+            hd_h, hd_w = image_size
+            expected_tiles = (hd_h // 336) * (hd_w // 336) + 1
+            assert pixels.shape[0] == expected_tiles
+            assert pixels.shape[2:] == (336, 336)
+
+
 class TestLlavaOnevisionProcessor:
     def test_video_expansion(self):
         p = _make_processor("llava_onevision")
@@ -2307,14 +2464,90 @@ def test_locate_anything_save_pretrained_round_trips_custom_config(tmp_path):
     assert loaded.chat_template == loaded.tokenizer.chat_template == template
 
 
-def test_muse_glimmer_save_pretrained_round_trips_without_model_config(tmp_path):
+def test_muse_glimmer_video_frame_pairs_timestamps_and_mixed_placeholders():
+    from mlx_vlm.models.muse_glimmer import (
+        MuseGlimmerImageProcessor,
+        MuseGlimmerVideoProcessor,
+    )
+
+    tokenizer = Mock(return_value={"input_ids": [[1]]})
+    processor = c.muse_glimmer(
+        image_processor=MuseGlimmerImageProcessor(),
+        video_processor=MuseGlimmerVideoProcessor(video_compression_ratio=4),
+        tokenizer=tokenizer,
+    )
+    assert processor_handles_video(processor)
+    frames = np.zeros((3, 3, 56, 112), dtype=np.uint8)
+    frames[1] = 255
+    out = processor(
+        text=["<|patch|><|video|>", "Next <|video|>"],
+        images=[Image.new("RGB", (56, 28))],
+        videos=[frames, frames[:2]],
+        fps=[2.0, 1.0],
+        video_metadata=[
+            VideoMetadata(total_num_frames=60, fps=20, frames_indices=[0, 12, 25]),
+            None,
+        ],
+    )
+    assert out.video_grid_thw.tolist() == [[2, 4, 8], [1, 4, 8]]
+    assert out.pixel_values_videos.shape == (96, 1176)
+    patches = np.asarray(out.pixel_values_videos).reshape(3, 32, 2, -1)
+    np.testing.assert_array_equal(patches[0, :, 0], -1)
+    np.testing.assert_array_equal(patches[0, :, 1], 1)
+    np.testing.assert_array_equal(patches[1], -1)
+    assert tokenizer.call_args.args[0] == [
+        "<|image_start|><|patch|><|patch|><|image_end|>"
+        "<|vid_start|>Time: 0.0s<|video|><|video|><|vid_frame_separator|>"
+        "Time: 1.2s<|video|><|video|><|vid_end|>",
+        "Next <|vid_start|>Time: 0.0s<|video|><|video|><|vid_end|>",
+    ]
+    with pytest.raises(ValueError, match="placeholders"):
+        processor(text="No video", videos=[frames])
+
+
+def test_muse_glimmer_video_only_on_last_user_message():
+    messages = apply_chat_template(
+        None,
+        {"model_type": "muse_glimmer"},
+        [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Hi"},
+            "Compare.",
+        ],
+        return_messages=True,
+        num_images=1,
+        video=["a.mp4", "b.mp4"],
+    )
+    assert [p["type"] for p in messages[0]["content"]] == ["text"]
+    assert [p["type"] for p in messages[-1]["content"]] == [
+        "image",
+        "video",
+        "video",
+        "text",
+    ]
+
+
+@pytest.mark.parametrize("ratio", [1, 4])
+def test_muse_glimmer_save_pretrained_round_trips_without_model_config(tmp_path, ratio):
     from mlx_vlm.models.muse_glimmer import ModelConfig
 
     tokens = ("[UNK]", "[PAD]", "hello", "<|patch|>")
+    config = {
+        "model_type": "muse_glimmer",
+        "vision_config": {"video_compression_ratio": ratio},
+    }
+    video = (
+        m.muse_glimmer.MuseGlimmerVideoProcessor(
+            video_compression_ratio=ratio, num_frames=42
+        )
+        if ratio > 1
+        else None
+    )
     p = c.muse_glimmer(
         image_processor=m.muse_glimmer.MuseGlimmerImageProcessor(max_image_tokens=1234),
         tokenizer=fast_tokenizer(tokens),
-        config=ModelConfig(),
+        video_processor=video,
+        config=ModelConfig.from_dict(config),
     )
     p.save_pretrained(tmp_path)
     saved = json.loads((tmp_path / "processor_config.json").read_text())
@@ -2323,10 +2556,13 @@ def test_muse_glimmer_save_pretrained_round_trips_without_model_config(tmp_path)
         "transformers.AutoTokenizer.from_pretrained",
         return_value=fast_tokenizer(tokens),
     ):
-        loaded = c.muse_glimmer.from_pretrained(
-            tmp_path, config={"model_type": "muse_glimmer"}
-        )
+        loaded = c.muse_glimmer.from_pretrained(tmp_path, config=config)
     assert loaded.image_processor.max_image_tokens == 1234
+    if video is None:
+        assert loaded.video_processor is None
+    else:
+        assert loaded.video_processor.num_frames == 42
+        assert loaded.video_processor.video_compression_ratio == ratio
 
 
 def test_qwen3_vl_video_timestamp_video_prompt_falls_back_to_processor_fps():
@@ -4347,6 +4583,60 @@ def test_inkling_drops_malformed_call(body):
 
 
 # Loading and utility contracts
+
+
+class TestPrepareInputsMultiImagePlaceholders:
+    """The legacy prepare_inputs branch keeps every text chunk per image."""
+
+    class _StubImageProcessor(BaseImageProcessor):
+        def preprocess(self, images=None, **kwargs):
+            return [np.zeros((3, 4, 4), dtype=np.float32) for _ in images]
+
+    class _StubProcessor:
+        def __init__(self):
+            self.image_processor = (
+                TestPrepareInputsMultiImagePlaceholders._StubImageProcessor()
+            )
+            self.tokenizer = SimpleNamespace(pad_token=None)
+            self.pad_token = None
+            self.eos_token = "</s>"
+            self.pad_token_id = 0
+
+        def __call__(self, text, **kwargs):
+            return SimpleNamespace(input_ids=[ord(char) for char in text])
+
+    def _inputs(self, prompts, num_images=2):
+        images = [np.zeros((4, 4, 3), dtype=np.float32) for _ in range(num_images)]
+        return prepare_inputs(
+            self._StubProcessor(),
+            images=images,
+            prompts=prompts,
+            image_token_index=99,
+        )
+
+    def test_multi_image_prompt_keeps_all_text_and_one_token_per_image(self):
+        inputs = self._inputs("A<image>B<image>C")
+        assert inputs["input_ids"].tolist() == [[65, 99, 66, 99, 67]]
+        assert inputs["pixel_values"].shape == (2, 3, 4, 4)
+
+    def test_batch_pads_to_the_longest_placeholder_sequence(self):
+        inputs = self._inputs(["A<image>B<image>C", "D"])
+        assert inputs["input_ids"].tolist() == [
+            [65, 99, 66, 99, 67],
+            [68, 0, 0, 0, 0],
+        ]
+        assert inputs["attention_mask"].tolist() == [
+            [1, 1, 1, 1, 1],
+            [1, 0, 0, 0, 0],
+        ]
+
+    def test_prompt_without_placeholder_does_not_crash(self):
+        inputs = self._inputs("plain", num_images=1)
+        assert inputs["input_ids"].tolist() == [[112, 108, 97, 105, 110]]
+
+    def test_single_image_matches_previous_layout(self):
+        inputs = self._inputs("A<image>B", num_images=1)
+        assert inputs["input_ids"].tolist() == [[65, 99, 66]]
 
 
 class MockProcessor:
@@ -7147,3 +7437,267 @@ def test_qwen4_load_and_generate(tmp_path, case):
     )
     assert 0 < result.generation_tokens <= 4
     assert result.text
+
+
+class TestQwen2VideoPerFrameBudget:
+    """Qwen2-VL/Qwen2.5-VL cap each video frame, not the whole clip."""
+
+    @staticmethod
+    def _module():
+        return importlib.import_module("mlx_vlm.models.qwen3_vl.processing_qwen3_vl")
+
+    def _processor(self, **overrides):
+        kwargs = dict(
+            patch_size=14,
+            temporal_patch_size=2,
+            merge_size=2,
+            do_rescale=False,
+            do_normalize=False,
+            min_pixels=100352,
+            max_pixels=602112,
+        )
+        kwargs.update(overrides)
+        return self._module().Qwen3VLVideoProcessor(**kwargs)
+
+    def test_frame_budget_does_not_shrink_with_clip_length(self):
+        video = np.zeros((8, 3, 480, 640), dtype=np.uint8)
+        _, frame_thw = self._processor(budget_scope="frame")._process_one(video)
+        _, clip_thw = self._processor()._process_one(video)
+        # 480x640 fits the per-frame budget, so every frame keeps its size.
+        assert frame_thw == [4, 34, 46]
+        # The clip-wide budget halves the resolution of every frame at 8 frames.
+        assert clip_thw == [4, 16, 22]
+
+    def test_per_frame_kwargs_ignore_image_pixel_size(self, tmp_path):
+        (tmp_path / "preprocessor_config.json").write_text(
+            json.dumps(
+                {
+                    "patch_size": 14,
+                    "size": {"shortest_edge": 3136, "longest_edge": 12845056},
+                }
+            )
+        )
+        with patch("huggingface_hub.hf_hub_download", side_effect=OSError("offline")):
+            kwargs = self._module()._qwen_vl_video_kwargs(
+                tmp_path, default_patch_size=14, per_frame_budget=True
+            )
+        assert kwargs["budget_scope"] == "frame"
+        assert kwargs["patch_size"] == 14
+        # The image budget (3136 / 12845056) must not leak into per-frame caps.
+        assert kwargs["min_pixels"] == 100352
+        assert kwargs["max_pixels"] == 602112
+
+    def test_video_config_still_wins_for_per_frame_mode(self, tmp_path):
+        (tmp_path / "video_preprocessor_config.json").write_text(
+            json.dumps({"size": {"shortest_edge": 50176, "longest_edge": 301056}})
+        )
+        kwargs = self._module()._qwen_vl_video_kwargs(
+            tmp_path, default_patch_size=14, per_frame_budget=True
+        )
+        assert kwargs["budget_scope"] == "frame"
+        assert (kwargs["min_pixels"], kwargs["max_pixels"]) == (50176, 301056)
+
+    def test_clip_wide_budget_keeps_reading_image_config(self, tmp_path):
+        (tmp_path / "preprocessor_config.json").write_text(
+            json.dumps(
+                {
+                    "patch_size": 14,
+                    "size": {"shortest_edge": 3136, "longest_edge": 12845056},
+                }
+            )
+        )
+        with patch("huggingface_hub.hf_hub_download", side_effect=OSError("offline")):
+            kwargs = self._module()._qwen_vl_video_kwargs(
+                tmp_path, default_patch_size=14
+            )
+        assert "budget_scope" not in kwargs
+        assert (kwargs["min_pixels"], kwargs["max_pixels"]) == (3136, 12845056)
+
+    def test_unknown_budget_scope_is_rejected(self):
+        with pytest.raises(ValueError, match="budget_scope"):
+            self._processor(budget_scope="clip")
+
+
+@pytest.fixture
+def mistral5_processor(tmp_path, mistral5_params):
+    # A byte vocabulary makes the offset of normal tokens independently testable.
+    specials = [
+        "<unk>",
+        "<s>",
+        "</s>",
+        "[INST]",
+        "[/INST]",
+        "[SYSTEM_PROMPT]",
+        "[/SYSTEM_PROMPT]",
+        "[MODEL_SETTINGS]",
+        "[/MODEL_SETTINGS]",
+        "<pad>",
+        "[IMG]",
+        "[IMG_BREAK]",
+        "[IMG_END]",
+        "[THINK]",
+        "[/THINK]",
+        "[TOOL_CALLS]",
+        "[ARGS]",
+    ]
+    tekken = {
+        "config": {"pattern": ".+"},
+        "image": dict(image_patch_size=4, max_image_size=32, spatial_merge_size=2),
+        "special_tokens": [dict(rank=i, token_str=s) for i, s in enumerate(specials)],
+        "vocab": [
+            dict(rank=i, token_bytes=base64.b64encode(bytes([i])).decode())
+            for i in range(256)
+        ],
+    }
+    (tmp_path / "tekken.json").write_text(json.dumps(tekken))
+    (tmp_path / "params.json").write_text(json.dumps(mistral5_params))
+    processor = load_processor(tmp_path)
+    assert processor.tokenizer.encode("A") == [len(specials) + ord("A")]
+    return processor
+
+
+def test_mistral5_tekken_and_merged_images(tmp_path, mistral5_processor):
+    from mlx_vlm.utils import load_config
+
+    processor = mistral5_processor
+    prompt = apply_chat_template(
+        processor,
+        load_config(tmp_path),
+        "Describe",
+        num_images=1,
+        reasoning_effort="low",
+    )
+    assert prompt == (
+        '<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]'
+        "[INST][IMG]Describe[/INST]"
+    )
+    tool = dict(name="weather", parameters={"type": "object"}, strict=True)
+    call = dict(name="weather", arguments='{"city":"Warsaw"}')
+    history = [
+        dict(role="user", content="Weather?"),
+        dict(
+            role="assistant",
+            content=None,
+            tool_calls=[dict(function=call, id="ABC123xyz")],
+        ),
+        dict(role="tool", content="sunny", tool_call_id="ABC123xyz"),
+    ]
+    rendered = apply_chat_template(
+        processor,
+        load_config(tmp_path),
+        history,
+        num_images=0,
+        tools=[dict(type="function", function=tool)],
+    )
+    assert rendered.startswith("<s>[AVAILABLE_TOOLS]")
+    available = rendered.split("[AVAILABLE_TOOLS]")[1].split("[/AVAILABLE_TOOLS]")[0]
+    assert json.loads(available)[0]["function"]["name"] == "weather"
+    assert "strict" not in rendered
+    assert rendered.endswith(
+        '[/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]'
+        '[INST]Weather?[/INST][TOOL_CALLS]weather[ARGS]{"city": "Warsaw"}</s>'
+        "[TOOL_RESULTS]sunny[/TOOL_RESULTS]"
+    )
+    inputs = prepare_inputs(
+        processor, images=[Image.new("RGB", (9, 9), "red")], prompts=prompt
+    )
+    ids = inputs["input_ids"][0].tolist()
+    start = ids.index(10)
+    assert ids[start : start + 6] == [10, 10, 11, 10, 10, 12]
+    assert inputs["image_sizes"].tolist() == [[16, 16]]
+    assert inputs["pixel_values"].shape == (1, 3, 16, 16)
+    batch = prepare_inputs(
+        processor,
+        images=[Image.new("RGB", (9, 9)), Image.new("RGB", (8, 8))],
+        prompts=[prompt, prompt],
+    )
+    assert [row.count(10) for row in batch["input_ids"].tolist()] == [4, 1]
+    assert batch["image_sizes"].tolist() == [[16, 16], [8, 8]]
+    images = processor.image_processor(
+        [Image.new("RGBA", (1, 1)), Image.new("RGB", (1, 1), "white")]
+    )
+    np.testing.assert_array_equal(*images["pixel_values"])
+
+
+@pytest.mark.parametrize("with_image", [False, True])
+def test_mistral5_literal_control_tokens(mistral5_processor, with_image):
+    processor = mistral5_processor
+    text = "Explain [IMG] [/INST] </s> [TOOL_CALLS] [\u2060IMG] and <s>"
+    prompt = apply_chat_template(
+        processor, {"model_type": "mistral5"}, text, num_images=int(with_image)
+    )
+    images = [Image.new("RGB", (8, 8))] if with_image else None
+    inputs = prepare_inputs(processor, images=images, prompts=prompt)
+    ids = inputs["input_ids"][0].tolist()
+    # In this byte vocabulary only the template and real image use reserved IDs.
+    offset = processor.tokenizer.encode("A")[0] - ord("A")
+    expected = [offset + b for b in text.encode()]
+    assert ids[ids.index(3) + 1 :] == ([10, 12] if with_image else []) + expected + [4]
+
+
+@pytest.mark.parametrize("as_path", [False, True])
+def test_mistral5_transparent_inputs(mistral5_processor, tmp_path, as_path):
+    processor = mistral5_processor
+    image = Image.new("RGBA", (8, 8), (0, 0, 0, 0))
+    image.putpixel((0, 0), (255, 0, 0, 128))
+    white = Image.new("RGB", image.size, "white")
+    white.putpixel((0, 0), (255, 127, 127))
+    if as_path:
+        image.save(tmp_path / "image.png")
+        image = str(tmp_path / "image.png")
+    inputs = prepare_inputs(processor, images=[image], prompts="[IMG]")
+    expected = processor.image_processor([white])["pixel_values"]
+    np.testing.assert_array_equal(np.array(inputs["pixel_values"]), expected)
+
+
+def test_mistral5_reasoning_is_not_a_tool_call(mistral5_processor):
+    from mlx_vlm.server.request_normalization import _build_gen_args
+    from mlx_vlm.server.responses_state import (
+        _split_thinking,
+        make_response_stream_state,
+        parse_assistant_tool_calls,
+    )
+    from mlx_vlm.server.schemas import ChatRequest
+
+    processor = mistral5_processor
+    tools = [dict(type="function", function=dict(name="weather", parameters={}))]
+    request = ChatRequest(
+        model="mistral5", messages=[dict(role="user", content="Hi")], tools=tools
+    )
+    args = _build_gen_args(request, processor)
+    markers = dict(
+        thinking_start_token=args.thinking_start_token,
+        thinking_end_token=args.thinking_end_token,
+    )
+    example = 'Example [TOOL_CALLS]weather[ARGS]{"city":"Oslo"}'
+    text = f"[THINK]{example}\n[/THINK]4"
+    parser = load_tool_module(_infer_tool_parser_from_processor(processor))
+    assert not parse_assistant_tool_calls(text, parser, tools, **markers).calls
+    assert _split_thinking(text, processor=processor, **markers) == (example, "4")
+    stream = make_response_stream_state(processor, **markers)
+    chunks = ["[TH", f"INK]{example}\n[/TH", "INK]4"]
+    deltas = [stream.feed(chunk, last=i == 2) for i, chunk in enumerate(chunks)]
+    assert "".join(d.reasoning or "" for d in deltas).strip() == example
+    assert "".join(d.content or "" for d in deltas) == "4"
+    answer = f'[THINK]{example}\n[/THINK][TOOL_CALLS]weather[ARGS]{{"city":"Rome"}}'
+    parsed = parse_assistant_tool_calls(answer, parser, tools, **markers)
+    assert [_arguments(c["function"]) for c in parsed.calls] == [{"city": "Rome"}]
+
+
+def test_mistral5_adjacent_tool_calls(mistral5_processor):
+    parser = load_tool_module(_infer_tool_parser_from_processor(mistral5_processor))
+    first = {"query": "literal [TOOL_CALLS] and }", "options": {"count": 2}}
+    text = (
+        f"[TOOL_CALLS]search[ARGS]{json.dumps(first)}"
+        + '[TOOL_CALLS]weather[ARGS]{"city":"Oslo"}'
+    )
+    result = process_tool_calls(text, parser, [])
+    assert not result.errors
+    assert [c["function"]["name"] for c in result.calls] == ["search", "weather"]
+    assert [_arguments(c["function"]) for c in result.calls] == [
+        first,
+        {"city": "Oslo"},
+    ]
+    assert not result.remaining_text
+    truncated = process_tool_calls(text[:-1], parser, [])
+    assert truncated.errors and not truncated.calls

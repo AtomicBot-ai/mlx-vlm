@@ -3,43 +3,12 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from ..base import InputEmbeddingsFeatures
+from ..base import InputEmbeddingsFeatures, masked_scatter_mlx
 from . import processing_gemma3n  # noqa: F401
 from .audio import AudioModel
 from .config import ModelConfig, TextConfig
 from .language import Gemma3nRMSNorm, LanguageModel
 from .vision import VisionModel
-
-
-def masked_scatter(input_tensor, mask, source):
-    """MLX implementation of PyTorch's masked_scatter"""
-
-    # Convert mask to boolean once
-    mask = mask.astype(mx.bool_)
-
-    # Early exit
-    if not mask.any():
-        return mx.broadcast_to(input_tensor, mask.shape)
-
-    # Flatten everything once
-    input_shape = mask.shape
-    result_flat = mx.broadcast_to(input_tensor, input_shape).flatten()
-    mask_flat = mask.flatten()
-    source_flat = source.flatten()
-
-    # Create selection indices using cumulative sum
-    selection_mask = mx.cumsum(mask_flat.astype(mx.int32)) - 1
-
-    # Bound check and create source selection
-    source_len = len(source_flat)
-    bounded_indices = selection_mask % source_len
-
-    # Vectorized selection from source
-    selected_values = source_flat[bounded_indices]
-
-    result_flat = mx.where(mask_flat, selected_values, result_flat)
-
-    return result_flat.reshape(input_shape)
 
 
 class Gemma3nMultimodalEmbedder(nn.Module):
@@ -274,9 +243,9 @@ class Model(nn.Module):
     def merge_multimodal_and_text(
         inputs_embeds, features, special_modality_mask, modality="image"
     ):
-        # Count special tokens by summing the mask
-        modality_tokens_in_text = special_modality_mask.sum()
-        feature_tokens = features.size
+        token_mask = special_modality_mask[..., 0]
+        modality_tokens_in_text = token_mask.sum()
+        feature_tokens = features.size // inputs_embeds.shape[-1]
 
         if modality_tokens_in_text != feature_tokens:
             raise ValueError(
@@ -284,10 +253,9 @@ class Model(nn.Module):
                 f"Got {modality_tokens_in_text} {modality} tokens in the text and "
                 f"{feature_tokens} tokens from {modality} embeddings."
             )
-        features = features.astype(inputs_embeds.dtype)
-
-        inputs_embeds = masked_scatter(inputs_embeds, special_modality_mask, features)
-        return inputs_embeds
+        return masked_scatter_mlx(
+            inputs_embeds, token_mask, features.astype(inputs_embeds.dtype)
+        )
 
     def __call__(
         self,

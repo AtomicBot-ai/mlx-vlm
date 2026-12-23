@@ -149,14 +149,25 @@ class DistributedBatchScheduler:
         ]
         running = sum(len(rows) for _, rows in groups.values())
         capacity = None if limit is None else max(0, limit - running)
+        shutting_down = self.worker.shutdown_requested.is_set()
         states = self.exchange(
             {
                 "phase": "schedule",
                 "ready": list(self.signatures.items()),
                 "active": active,
                 "cancelled": sorted(generator._drain_cancellations()),
-                "cancelled_requests": self.worker.cancelled_requests(),
-                "stop": generator._stop,
+                "cancelled_requests": self.worker.cancelled_requests()
+                + (
+                    [
+                        info["request_id"].split(":", 1)[0]
+                        for _, rows in groups.values()
+                        for info in rows.values()
+                    ]
+                    + [request_id.split(":", 1)[0] for request_id in self.pending]
+                    if shutting_down
+                    else []
+                ),
+                "stop": generator._stop or shutting_down,
                 "error": self.error,
             }
         )

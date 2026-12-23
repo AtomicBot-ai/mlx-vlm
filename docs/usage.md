@@ -588,10 +588,12 @@ for i in range(B):
 | `Qwen/Qwen3.5-4B` | `z-lab/Qwen3.5-4B-DFlash` | Text + image. ~2.5× speedup on code/reasoning. |
 | `LiquidAI/LFM2.5-2.6B` | `LiquidAI/LFM2.5-2.6B-DSpark` | Text. Nine Markov-corrected proposals with exact LFM2 target verification. |
 | `meta-models/Muse-Glimmer-30B` | `meta-models/Muse-Glimmer-30B-assistant` | Text + image. Native 5-layer, 16-token DFlash assistant. |
+| `meta-models/Muse-Glimmer-1.5-30B` | `meta-models/Muse-Glimmer-1.5-30B-assistant` | Text, image, and video. DFlash-2 with a 16-token trained block. |
 | `MiniMaxAI/MiniMax-M3` | `Inferact/MiniMax-M3-EAGLE3` | Text, image, and video target. Uses `--draft-kind eagle3`. |
 
-The drafter is loaded via the shared `load_model` path. DFlash checkpoints are
-detected from `dflash_config` or the `muse_glimmer_assistant` model type;
+The shared `load_model` path recognizes DFlash-2 by its `DFlash2DraftModel`
+architecture, even when the checkpoint lists `qwen3` as its model type. It detects
+DFlash from `dflash_config` or the `muse_glimmer_assistant` model type.
 EAGLE-3 checkpoints are detected from
 `speculators_model_type` or EAGLE-3 architecture metadata. Native MTP sidecars
 for supported model families are detected from their `model_type`.

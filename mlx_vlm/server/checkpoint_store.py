@@ -227,11 +227,20 @@ class SnapshotStore:
         self.partial_id = partial_id
         self.reused_signatures = {}
 
-    def reusable_files(self, files, chunk):
-        """Locate content in unchanged sealed snapshots, never by filename alone."""
+    def reusable_files(self, files, chunk, *, stream_candidates=False):
+        """Find verified donors, and optionally candidates for chunk comparison."""
         wanted = {
             (r.get("sha256") or r.get("expected_sha256"), r["size"])
             for r in files.values()
+        }
+        # A local (non-Hub) source may have no digest until the sender reads it.
+        # Only the streaming path rehashes partial bytes and compares each chunk.
+        candidates = {
+            (name, r["size"])
+            for name, r in files.items()
+            if stream_candidates
+            and not r.get("expected_sha256")
+            and not r.get("sha256")
         }
         found = {}
         for receipt in sorted(self.receipts.glob("*.json")):
@@ -249,16 +258,20 @@ class SnapshotStore:
                     n: r
                     for n, r in manifest["files"].items()
                     if (r["sha256"], r["size"]) in wanted
+                    or (n, r["size"]) in candidates
                 }
                 final = self.root / receipt.stem
                 if not matches or saved["signature"] != tree_signature(final):
                     continue
                 for name, record in matches.items():
-                    found[(record["sha256"], record["size"])] = (
+                    donor = (
                         safe_path(final, name),
                         record,
                         saved["signature"][name],
                     )
+                    found[(record["sha256"], record["size"])] = donor
+                    if (name, record["size"]) in candidates:
+                        found[(None, name, record["size"])] = donor
             except (OSError, ValueError, KeyError, TypeError):
                 continue
         return found
@@ -273,24 +286,27 @@ class SnapshotStore:
                 if not stat.S_ISREG(signature(scratch)[-1]):
                     raise ValueError("Non-file checkpoint reuse scratch")
                 scratch.unlink()
-        donors = self.reusable_files(files, chunk)
+        donors = self.reusable_files(files, chunk, stream_candidates=manifest is None)
         self.reused_signatures = {}
         for name, record in files.items():
             cancelled(stop)
-            donor = donors.get(
-                (record.get("sha256") or record.get("expected_sha256"), record["size"])
-            )
+            digest = record.get("sha256") or record.get("expected_sha256")
+            key = (digest, record["size"]) if digest else (None, name, record["size"])
+            donor = donors.get(key)
             if not donor or ("chunks" in record and record != donor[1]):
                 continue
             target = safe_path(partial, name)
             if target.exists() and not target.is_file():
                 raise ValueError("Non-file checkpoint target")
+            if not digest and target.exists():
+                continue  # Preserve real transfer progress on a retry.
             target.parent.mkdir(parents=True, exist_ok=True)
             scratch = target.with_name(".reuse-" + uuid.uuid4().hex)
             try:
                 copy_verified_file(*donor, scratch, chunk, stop=stop)
                 os.replace(scratch, target)
-                self.reused_signatures[name] = signature(target)
+                if digest:
+                    self.reused_signatures[name] = signature(target)
             finally:
                 scratch.unlink(missing_ok=True)
 

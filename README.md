@@ -35,6 +35,7 @@
   - [Speculative Decoding](#speculative-decoding)
     - [DFlash, DFlash2, and DSpark](#dflash-dflash2-and-dspark)
     - [Bundled native heads](#bundled-native-heads)
+    - [Mistral 5 MTP](#mistral-5-mtp)
     - [Gemma 4 MTP](#gemma-4-mtp)
     - [Gemma 4 EAGLE-3](#gemma-4-eagle-3)
     - [MiniMax M3 EAGLE-3](#minimax-m3-eagle-3)
@@ -354,7 +355,8 @@ The loader handles nested Speculators configs, reduced draft vocabularies,
 checkpoint-owned output heads, and each checkpoint's anchor convention.
 See [official checkpoint support](docs/speculative-decoding.md#official-checkpoint-support).
 
-Muse Glimmer's published assistant checkpoint is auto-detected as DFlash:
+MLX-VLM detects the original Muse Glimmer DFlash assistant and the Glimmer 1.5
+DFlash-2 assistant automatically. Pair each target with its matching version.
 
 ```sh
 mlx_vlm.generate --model meta-models/Muse-Glimmer-30B \
@@ -364,6 +366,13 @@ mlx_vlm.generate --model meta-models/Muse-Glimmer-30B \
 
 mlx_vlm.server --model meta-models/Muse-Glimmer-30B \
   --draft-model meta-models/Muse-Glimmer-30B-assistant
+
+# Glimmer 1.5 accepts text, images, and video
+mlx_vlm.generate --model meta-models/Muse-Glimmer-1.5-30B \
+  --draft-model meta-models/Muse-Glimmer-1.5-30B-assistant \
+  --video examples/videos/car_video.mp4 \
+  --prompt "Describe the vehicle and its surroundings." \
+  --max-tokens 256 --temperature 0
 ```
 
 DFlash draft-cache windowing is available from the Python API. During
@@ -410,6 +419,20 @@ mlx_vlm.generate --model JetBrains/Mellum2.1-12B-A2.5B-Thinking-MTP \
 
 This also applies to DeepSeek V4.1's bundled DSpark stages. Use
 `mlx_vlm.convert --mtp` to extract a native head alongside a converted target.
+
+#### Mistral 5 MTP
+
+MLX-VLM loads both native [Mistral 5](https://huggingface.co/collections/mistralai/mistral-5) checkpoints directly, including their packed MXFP4 experts and Pixtral vision encoder. Nano and Flash use BF16 projection activations by default in both the target and the bundled prediction head. Checkpoint weight scales and the separate FP8 settings for the indexer and KV cache are preserved.
+
+Use the same repository or local directory for both arguments to enable the bundled prediction head. Omit `--draft-model` for standard decoding.
+
+```sh
+MODEL=mistralai/NemoChonk-Nano-95B-A7B-Preview
+mlx_vlm.generate --model "$MODEL" --draft-model "$MODEL" \
+  --prompt "What is 2 + 2?" --max-tokens 256 --temperature 0
+```
+
+For Flash, set `MODEL=mistralai/NemoChonk-Flash-422B-A24B-Preview`. Add `--image photo.jpg` and a matching prompt for vision input.
 
 #### Gemma 4 MTP
 
@@ -1657,6 +1680,12 @@ curl -X POST "http://localhost:8080/v1/audio/transcriptions" \
   -F file=@/path/to/audio.mp3 \
   -F response_format=json
 ```
+
+Models whose `generate()` method explicitly declares a `transcript_mode`
+keyword argument, including Cohere Transcribe 2 and Nano, support
+`-F transcript_mode=clean` to reduce fillers and repetitions or
+`-F transcript_mode=verbatim` to retain them. This also works with
+`response_format=diarized_json`. Omitting the field keeps the model's default.
 
 Models with instruction-based audio tasks can also receive `task`, `prompt`, and
 `system_prompt` as multipart fields. For example, with Nemotron Transcribe support

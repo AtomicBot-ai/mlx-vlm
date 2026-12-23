@@ -831,7 +831,9 @@ def test_worker_uses_native_lazy_loader_before_sharding(
 
     monkeypatch.setattr(mx, "eval", evaluate)
     monkeypatch.setattr(mx, "clear_cache", lambda: None)
-    monkeypatch.setattr(mx.distributed, "all_sum", lambda *a, **k: "barrier")
+    monkeypatch.setattr(
+        mx.distributed, "all_sum", lambda *a, **k: pytest.fail("premature barrier")
+    )
     monkeypatch.setattr(mx.metal, "is_available", lambda: metal_available)
     device_info = Mock(return_value={"max_recommended_working_set_size": 123})
     set_wired_limit = Mock(side_effect=lambda n: calls.append(f"wire:{n}"))
@@ -862,13 +864,12 @@ def test_worker_uses_native_lazy_loader_before_sharding(
         "layer-parameters",
         "all-parameters-including-vision",
         "eval-mode",
-        "barrier",
     ]
     assert measurements[0]["stage"] == "evaluating_layers"
     assert measurements[0]["completed_layers"] == 0  # Not counted before mx.eval.
     assert measurements[0]["total_layers"] == 1
     assert measurements[0]["stage_percent"] == 0.0
-    assert measurements[-1]["stage"] == "synchronizing"
+    assert measurements[-1]["stage"] == "evaluating_remaining_parameters"
     assert worker.load_progress["stage"] == "ready"
     assert events[-1] == worker.load_progress
     assert any(e.get("completed_layers") == 1 for e in events)
@@ -1776,6 +1777,9 @@ def test_worker_draft_loading_agrees_before_scheduling(cluster, monkeypatch, fai
     worker = DistributedWorker.__new__(DistributedWorker)
     worker.model_dir = cluster.model_dir
     worker.group = object()
+    worker.shutdown_requested = threading.Event()
+    worker._cancel_lock = threading.Lock()
+    worker._cancelled_requests = set()
     draft = nn.Linear(2, 2)
     loader = Mock(return_value=(draft, "dflash"))
     if failure == "local":
@@ -1789,23 +1793,40 @@ def test_worker_draft_loading_agrees_before_scheduling(cluster, monkeypatch, fai
         if failure == "peer":
             peer["error"] = "peer draft is missing"
         if failure == "different":
-            peer["block_size"] = 8
+            peer["draft"] = {**state["draft"], "block_size": 8}
         return [state, peer]
 
     monkeypatch.setattr(distributed_schedule, "gather_json", exchange)
-    if failure:
-        with pytest.raises(ValueError, match="Distributed draft"):
-            worker.load_drafter(object(), str(path), "dflash", 3)
-    else:
-        assert worker.load_drafter(object(), str(path), "dflash", 3) == (
-            draft,
-            "dflash",
+    gen = generation.ResponseGenerator.__new__(generation.ResponseGenerator)
+    gen.draft_model_path, gen.draft_block_size = str(path), 3
+
+    def initialize():
+        gen.draft_model, gen.draft_kind = worker.load_drafter(
+            object(), str(path), "dflash", 3
         )
-        assert observed[0]["error"] is None
+
+    gen._initialize_model = initialize
+    if failure:
+        with pytest.raises(
+            RuntimeError,
+            match="Distributed (model loading failed|initialization configurations differ)",
+        ):
+            gen._initialize_distributed(worker)
+    else:
+        gen._initialize_distributed(worker)
+        assert gen.draft_model is draft and gen.draft_kind == "dflash"
         assert not draft.training
         mx.eval(draft.parameters())
-    assert observed[0]["snapshot"] == path.name
-    assert observed[0]["block_size"] == 3
+    assert len(observed) == 1
+    assert observed[0]["phase"] == "model_initialization"
+    if failure == "local":
+        assert observed[0]["error"] == "incompatible weights"
+    else:
+        assert observed[0]["draft"] == {
+            "snapshot": path.name,
+            "kind": "dflash",
+            "block_size": 3,
+        }
 
 
 def test_worker_never_resolves_unstaged_draft_from_hub(cluster, monkeypatch):
@@ -1834,7 +1855,9 @@ def test_worker_generator_uses_only_coordinated_draft_settings(
 
     target, draft = NS(), NS()
     processor, config = NS(tokenizer=NS()), NS(eos_token_id=[])
-    worker = NS(load_drafter=Mock(return_value=(draft, "dflash")))
+    worker = NS(
+        track_generator=Mock(), load_drafter=Mock(return_value=(draft, "dflash"))
+    )
     monkeypatch.setattr(runtime, "distributed_worker", worker)
     monkeypatch.setenv("MLX_VLM_DRAFT_MODEL", "unrelated/local-model")
     monkeypatch.setenv("MLX_VLM_DRAFT_KIND", "eagle3")
@@ -1870,7 +1893,11 @@ def test_worker_model_cache_reloads_when_draft_settings_change(monkeypatch):
     from mlx_vlm.tests.test_server import _reset_runtime
 
     _reset_runtime(monkeypatch, model_cache={})
-    monkeypatch.setattr(runtime, "distributed_worker", NS(load_drafter=Mock()))
+    monkeypatch.setattr(
+        runtime,
+        "distributed_worker",
+        NS(shutdown_requested=threading.Event(), load_drafter=Mock()),
+    )
     resources = NS(), NS(), NS(model_type="test")
     created, stopped = [], []
 
@@ -1915,7 +1942,10 @@ def test_worker_draft_failure_does_not_fall_back_to_ar(monkeypatch):
     monkeypatch.setattr(
         runtime,
         "distributed_worker",
-        NS(load_drafter=Mock(side_effect=ValueError("incompatible draft"))),
+        NS(
+            track_generator=Mock(),
+            load_drafter=Mock(side_effect=ValueError("incompatible draft")),
+        ),
     )
     monkeypatch.setattr(
         generation,

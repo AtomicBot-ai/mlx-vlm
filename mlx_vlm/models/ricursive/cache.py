@@ -53,78 +53,11 @@ class KVCache(base.KVCache):
         return self.merge(rows)
 
 
-class BatchKVCache(base.BatchKVCache):
-    """Roll back a row's cursor without relocating its accepted keys."""
-
-    def __init__(self, left_padding):
-        super().__init__(left_padding)
-        self._ragged = False
-
-    def update_and_fetch(self, keys, values):
-        if not self._ragged:
-            return super().update_and_fetch(keys, values)
-        length = keys.shape[2]
-        end = self._idx + length
-        if end > self.keys.shape[2]:
-            capacity = ((end + self.step - 1) // self.step) * self.step
-            pad = [(0, 0), (0, 0), (0, capacity - self.keys.shape[2]), (0, 0)]
-            self.keys, self.values = mx.pad(self.keys, pad), mx.pad(self.values, pad)
-        positions = (self.offset + self.left_padding)[:, None] + mx.arange(length)
-        positions = positions[:, None, :, None]
-        self.keys = mx.put_along_axis(self.keys, positions, keys, axis=2)
-        self.values = mx.put_along_axis(self.values, positions, values, axis=2)
-        self.offset += length
-        self._idx = end
-        return self.keys[..., :end, :], self.values[..., :end, :]
-
-    def make_mask(self, N, **kwargs):
-        if not self._ragged:
-            return super().make_mask(N, **kwargs)
-        rows = (self.offset + self.left_padding)[:, None] + mx.arange(N)
-        columns = mx.arange(self._idx + N)
-        return (
-            (columns <= rows[..., None]) & (columns >= self.left_padding[:, None, None])
-        )[:, None]
+class BatchKVCache(base.RaggedBatchKVCache):
+    single_type = KVCache
 
     def fetch_verification_block(self, keys, values):
         return _append_block(self, keys, values, self.make_mask(keys.shape[2]))
-
-    def trim_right(self, padding):
-        self.offset -= mx.array(padding, mx.int32)
-        self._ragged = True
-
-    def extend(self, other):
-        super().extend(other)
-        self._ragged = self._ragged or other._ragged
-
-    def extract(self, idx):
-        result = KVCache()
-        if idx < 0:
-            idx += self.batch_size
-        if not 0 <= idx < self.batch_size:
-            raise IndexError("BatchKVCache row index out of range")
-        if self.keys is not None:
-            start, length = self.left_padding[idx].item(), self.offset[idx].item()
-            result.keys = mx.contiguous(
-                self.keys[idx : idx + 1, :, start : start + length]
-            )
-            result.values = mx.contiguous(
-                self.values[idx : idx + 1, :, start : start + length]
-            )
-            result.offset = length
-        return result
-
-    @classmethod
-    def merge(cls, caches):
-        result = cls([0] * len(caches))
-        result.__dict__.update(base.BatchKVCache.merge(caches).__dict__)
-        return result
-
-    @base.BatchKVCache.state.setter
-    def state(self, value):
-        base.BatchKVCache.state.fset(self, value)
-        self._ragged = self.keys is not None
-        self._right_padding = None
 
 
 class _RingTransactions:

@@ -371,7 +371,7 @@ def _speculative_walk_batch_uniform_acceptance(
 
 
 def _requires_uniform_batch_acceptance(
-    draft_model: nn.Module, target_model: Optional[nn.Module] = None
+    draft_model: nn.Module, target_model: Optional[nn.Module] = None, cache=None
 ) -> bool:
     """Whether ragged per-row acceptance must be clamped to a uniform count.
 
@@ -383,7 +383,8 @@ def _requires_uniform_batch_acceptance(
     """
     if getattr(draft_model, "requires_uniform_batch_acceptance", False):
         return True
-    return bool(getattr(target_model, "requires_uniform_batch_acceptance", False))
+    policy = getattr(target_model, "requires_uniform_batch_acceptance", False)
+    return bool(policy(cache) if callable(policy) else policy)
 
 
 def _record_speculative_round(
