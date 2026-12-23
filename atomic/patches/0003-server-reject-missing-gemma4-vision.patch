@@ -1,0 +1,59 @@
+From: Atomic Chat <noreply@atomic.chat>
+Subject: [PATCH] server: reject images when Gemma 4 has no vision weights
+
+Atomic-Chat #534 reports a TypeError during streaming with the Uncensored
+MAX 4-bit Gemma 4 E2B conversion. Its config includes an image token, but
+all 1,236 tensors belong to language_model. The loader correctly drops the
+unweighted vision_tower and embed_vision. Reject visual inputs before
+opening the stream so the client gets an actionable HTTP 400. Text requests
+and Gemma 4 Unified (a different encoder layout) remain unaffected.
+
+Drop when upstream validates visual inputs against the loaded Gemma 4
+modules before streaming on Chat Completions and Responses. Check both
+endpoints with and without streaming, then send text on the same server.
+
+diff --git a/mlx_vlm/server/openai.py b/mlx_vlm/server/openai.py
+index 9c42d9f..0efc9d4 100644
+--- a/mlx_vlm/server/openai.py
++++ b/mlx_vlm/server/openai.py
+@@ -220,6 +220,24 @@ def _ensure_effective_input(messages, *, images=None, audio=None):
+     raise HTTPException(status_code=400, detail=_MISSING_INPUT_DETAIL)
+ 
+ 
++def _validate_gemma4_vision(model, images, videos=None):
++    # Text-only conversions can retain image token IDs. Check the modules
++    # that survived weight loading before opening a streaming response.
++    if not (images or videos) or getattr(model, "model_type", None) != "gemma4":
++        return
++    if (
++        getattr(model, "vision_tower", None) is None
++        or getattr(model, "embed_vision", None) is None
++    ):
++        raise HTTPException(
++            status_code=400,
++            detail=(
++                "This Gemma 4 model is missing vision weights. Remove the image "
++                "or video, or choose a model with vision support."
++            ),
++        )
++
++
+ def _runtime_cache_get(key, default=None, *, kind=None):
+     cache = runtime.model_cache
+     try:
+@@ -1172,6 +1190,7 @@ async def responses_endpoint(request: Request):
+             _adapter_path_or_inherit(openai_request),
+         )
+ 
++        _validate_gemma4_vision(model, images)
+         chat_tools, tool_registry = _response_tool_registry(openai_request.tools)
+         tool_parser_type = _infer_tool_parser_from_processor(
+             processor, override=openai_request.tool_parser
+@@ -2199,6 +2218,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
+             get_cached_model, request.model, adapter_path
+         )
+ 
++        _validate_gemma4_vision(model, images, videos)
+         video_resolution = resolve_video_inputs(
+             processor,
+             videos,
